@@ -219,15 +219,15 @@ const DashboardLayout = ({ children }) => {
           </svg>
         </div>
 
-        <div className="flex flex-col flex-grow pt-5 min-h-0 relative z-10">
+        <div className="flex flex-col flex-grow min-h-0 relative z-10">
           {/* Logo */}
           <div
             className={cn(
-              "flex items-center gap-2 px-4 pb-4 transition-all duration-300",
-              sidebarCollapsed && "px-2 justify-center"
+              "flex items-center gap-2 px-4 py-4 transition-all duration-300 bg-gray-100 mb-2",
+              sidebarCollapsed && "px-2 justify-center "
             )}
           >
-            <div className="w-full h-14 flex items-center justify-start shrink-0 overflow-hidden">
+            <div className="w-full h-14 flex items-center justify-start shrink-0 overflow-hidden ">
               <img
                 src={settings?.logo || logo}
                 alt="Logo"

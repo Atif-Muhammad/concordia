@@ -2,13 +2,14 @@ import React from "react";
 import { useLocation } from "react-router-dom";
 import DashboardLayout from "@/components/DashboardLayout";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { FileText, BookOpen, Award, Trophy } from "lucide-react";
+import { FileText, BookOpen, Award, Trophy, Sliders } from "lucide-react";
 import { getRouteSubmoduleId } from "@/lib/navigation.jsx";
 import {
   ExamsTab,
   MarksEntryTab,
   ResultsTab,
   PositionsTab,
+  GradingSetupTab,
 } from "./examination/index.js";
 import ModuleReportsHub from "@/components/reports/ModuleReportsHub";
 import { MODULE_REPORT_LISTS } from "@/components/reports/moduleReportConfigs";
@@ -46,6 +47,9 @@ const Examination = () => {
             <TabsTrigger value="positions" className="gap-2">
               <Trophy className="w-4 h-4" />Positions
             </TabsTrigger>
+            <TabsTrigger value="grading" className="gap-2">
+              <Sliders className="w-4 h-4" />Grading Setup
+            </TabsTrigger>
             <TabsTrigger value="reports" className="gap-2">
               <FileText className="w-4 h-4" />Reports
             </TabsTrigger>
@@ -65,6 +69,10 @@ const Examination = () => {
 
           <TabsContent value="positions">
             <PositionsTab />
+          </TabsContent>
+
+          <TabsContent value="grading">
+            <GradingSetupTab />
           </TabsContent>
 
           <TabsContent value="reports">

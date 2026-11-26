@@ -69,7 +69,8 @@ class ExaminationController {
   async bulkMarks(req, res, next) {
     try {
       const payload = req.body?.records || req.body?.marks || req.body;
-      const result = await examinationService.bulkCreateMarks(payload);
+      const studentRemarks = req.body?.studentRemarks || req.body?.remarks || null;
+      const result = await examinationService.bulkCreateMarks(payload, studentRemarks);
       res.json(result);
     } catch (err) {
       next(err);
@@ -120,7 +121,8 @@ class ExaminationController {
     try {
       const examId = req.query.examId || req.body.examId;
       const classId = req.query.classId || req.body.classId;
-      const results = await examinationService.generateResults(examId, classId);
+      const studentRemarks = req.body?.studentRemarks || req.body?.remarks || null;
+      const results = await examinationService.generateResults(examId, classId, studentRemarks);
       res.json(results);
     } catch (err) {
       next(err);
@@ -160,6 +162,53 @@ class ExaminationController {
       const id = req.params.id || req.query.id;
       await examinationService.deleteResult(id);
       res.json({ message: 'Result deleted' });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  // Grade Schemes
+  async getGradeSchemes(req, res, next) {
+    try {
+      const schemes = await examinationService.getGradeSchemes(req.query);
+      res.json(schemes);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async getGradeSchemeById(req, res, next) {
+    try {
+      const scheme = await examinationService.getGradeSchemeById(req.params.id);
+      if (!scheme) return res.status(404).json({ message: 'Grade scheme not found' });
+      res.json(scheme);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async createGradeScheme(req, res, next) {
+    try {
+      const scheme = await examinationService.createGradeScheme(req.body);
+      res.status(201).json(scheme);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async updateGradeScheme(req, res, next) {
+    try {
+      const scheme = await examinationService.updateGradeScheme(req.params.id, req.body);
+      res.json(scheme);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async deleteGradeScheme(req, res, next) {
+    try {
+      await examinationService.deleteGradeScheme(req.params.id);
+      res.json({ message: 'Grade scheme deleted' });
     } catch (err) {
       next(err);
     }

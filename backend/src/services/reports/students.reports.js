@@ -10,6 +10,10 @@ const {
   ExtraChallan,
   ExamResult,
   FrontOfficeInquiry,
+  HostelRegistration,
+  HostelChallan,
+  Staff,
+  User,
 } = require('../../models');
 const {
   ACTIVE_STUDENT_FILTER,
@@ -99,13 +103,78 @@ function resolveStatusFilter(rawStatus, defaultActive = true) {
   };
 }
 
+function parseClassSectionFilter(query = {}) {
+  let programId = query.programId;
+  let classId = query.classId;
+  let sectionId = query.sectionId;
+  const raw = query.classSection || query.programClassSection;
+  if (raw && typeof raw === 'string' && raw !== 'all') {
+    const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
+    for (const part of parts) {
+      if (part.startsWith('sec:')) {
+        sectionId = sectionId ? `${sectionId},${part.slice(4)}` : part.slice(4);
+      } else if (part.startsWith('cls:')) {
+        classId = classId ? `${classId},${part.slice(4)}` : part.slice(4);
+      } else if (part.startsWith('prg:')) {
+        programId = programId ? `${programId},${part.slice(4)}` : part.slice(4);
+      } else if (mongoose.Types.ObjectId.isValid(part)) {
+        sectionId = sectionId ? `${sectionId},${part}` : part;
+      }
+    }
+  }
+  return { programId, classId, sectionId };
+}
+
 async function resolveSelectedStudentFilters(query = {}, extra = {}) {
   const out = [];
+
+  if (query.classSection && query.classSection !== 'all') {
+    const raw = String(query.classSection).trim();
+    if (raw.startsWith('sec:')) {
+      const sId = raw.slice(4);
+      if (mongoose.Types.ObjectId.isValid(sId)) {
+        const secDoc = await Section.findById(sId).populate({ path: 'classId', populate: { path: 'programId', select: 'name' } }).lean();
+        if (secDoc) {
+          const clsDoc = secDoc.classId;
+          const prgDoc = clsDoc?.programId;
+          out.push({
+            label: 'Program / Class / Section',
+            value: `${prgDoc?.name || 'Program'} - ${clsDoc?.name || 'Class'} - ${secDoc.name}`,
+          });
+        }
+      }
+    } else if (raw.startsWith('cls:')) {
+      const cId = raw.slice(4);
+      if (mongoose.Types.ObjectId.isValid(cId)) {
+        const clsDoc = await Class.findById(cId).populate('programId', 'name').lean();
+        if (clsDoc) {
+          out.push({
+            label: 'Program / Class / Section',
+            value: `${clsDoc.programId?.name || 'Program'} - ${clsDoc.name} (All Sections)`,
+          });
+        }
+      }
+    } else if (raw.startsWith('prg:')) {
+      const pId = raw.slice(4);
+      if (mongoose.Types.ObjectId.isValid(pId)) {
+        const prgDoc = await Program.findById(pId).select('name').lean();
+        if (prgDoc) {
+          out.push({
+            label: 'Program / Class / Section',
+            value: `${prgDoc.name} (All Classes)`,
+          });
+        }
+      }
+    }
+  }
+
   const lookups = [
     ['sessionId', AcademicSession, 'Session'],
-    ['programId', Program, 'Program'],
-    ['classId', Class, 'Class'],
-    ['sectionId', Section, 'Section'],
+    ...(!query.classSection ? [
+      ['programId', Program, 'Program'],
+      ['classId', Class, 'Class'],
+      ['sectionId', Section, 'Section'],
+    ] : []),
   ];
   await Promise.all(
     lookups.map(async ([key, Model, label]) => {
@@ -116,6 +185,14 @@ async function resolveSelectedStudentFilters(query = {}, extra = {}) {
       out.push({ label, value: docs.map((d) => d.name).join(', ') || String(query[key]) });
     })
   );
+
+  if (query.staffId && query.staffId !== 'all' && mongoose.Types.ObjectId.isValid(query.staffId)) {
+    const stDoc = await Staff.findById(query.staffId).select('name').lean();
+    if (stDoc) {
+      out.push({ label: 'Staff / Actor', value: stDoc.name });
+    }
+  }
+
   if (query.dateFrom || query.dateTo) {
     out.push({
       label: 'Date Range',
@@ -143,7 +220,7 @@ function toPlainDocsMap(rawDocs) {
 }
 
 // =============================================================================
-// Page 7: Students — Master Student Register
+// Page 7: Student admission and withdrawl register
 // =============================================================================
 async function runMasterRegister(query = {}, ctxOrUser = null) {
   const { permCtx } = await resolveCtx(query, ctxOrUser);
@@ -152,10 +229,11 @@ async function runMasterRegister(query = {}, ctxOrUser = null) {
   const sessCond = buildSessionCondition(query.sessionId);
   if (sessCond) andConds.push(sessCond);
 
+  const { programId, classId, sectionId } = parseClassSectionFilter(query);
   const idFilter = {};
-  applyMultiIdFilter(idFilter, 'programId', query.programId);
-  applyMultiIdFilter(idFilter, 'classId', query.classId);
-  applyMultiIdFilter(idFilter, 'sectionId', query.sectionId);
+  applyMultiIdFilter(idFilter, 'programId', programId);
+  applyMultiIdFilter(idFilter, 'classId', classId);
+  applyMultiIdFilter(idFilter, 'sectionId', sectionId);
   if (Object.keys(idFilter).length > 0) andConds.push(idFilter);
 
   const genderCond = {};
@@ -168,16 +246,26 @@ async function runMasterRegister(query = {}, ctxOrUser = null) {
   if (statusCond) andConds.push(statusCond);
 
   const canReadPrivate = canViewPrivateData(permCtx, 'Students', 'records', 'read');
+  let searchCond = null;
   if (query.search && String(query.search).trim()) {
     const extraFields = canReadPrivate
       ? ['parentOrGuardianPhone', 'studentCnic', 'admissionFormNumber']
       : ['admissionFormNumber'];
-    const searchCond = buildStudentSearchCondition(query.search, { extraFields });
+    searchCond = buildStudentSearchCondition(query.search, { extraFields });
     if (searchCond) andConds.push(searchCond);
   }
 
   const mongoQuery = andConds.length > 0 ? { $and: andConds } : {};
-  const [students, selectedFilters] = await Promise.all([
+
+  // Compute status counts across cohort (matching non-status filters)
+  const baseConds = [];
+  if (sessCond) baseConds.push(sessCond);
+  if (Object.keys(idFilter).length > 0) baseConds.push(idFilter);
+  if (Object.keys(genderCond).length > 0) baseConds.push(genderCond);
+  if (searchCond) baseConds.push(searchCond);
+  const baseMatch = baseConds.length > 0 ? { $match: { $and: baseConds } } : null;
+
+  const queries = [
     Student.find(mongoQuery)
       .populate('programId', 'name')
       .populate('classId', 'name')
@@ -188,8 +276,34 @@ async function runMasterRegister(query = {}, ctxOrUser = null) {
       gender: 'Gender',
       search: 'Search',
     }),
-  ]);
+  ];
+
+  if (mongoose.connection.readyState === 1 && typeof Student.aggregate === 'function') {
+    queries.push(
+      Student.aggregate([
+        ...(baseMatch ? [baseMatch] : []),
+        { $group: { _id: { $toUpper: '$status' }, count: { $sum: 1 } } },
+      ]).catch(() => [])
+    );
+  } else {
+    queries.push(Promise.resolve([]));
+  }
+
+  const [students, selectedFilters, statusAgg] = await Promise.all(queries);
   selectedFilters.push({ label: 'Status', value: statusLabel });
+
+  const statusCounts = {};
+  (statusAgg || []).forEach((item) => {
+    const k = String(item._id || '').toUpperCase();
+    if (k) statusCounts[k] = (statusCounts[k] || 0) + (item.count || 0);
+  });
+  if (Object.keys(statusCounts).length === 0 && students.length > 0) {
+    students.forEach((s) => {
+      const k = String(s.status || 'ACTIVE').toUpperCase();
+      statusCounts[k] = (statusCounts[k] || 0) + 1;
+    });
+  }
+
   let femaleCount = 0;
   let maleCount = 0;
   const programSet = new Set();
@@ -200,13 +314,26 @@ async function runMasterRegister(query = {}, ctxOrUser = null) {
     else if (/^male$/i.test(g)) maleCount += 1;
     if (s.programId?._id || s.programId) programSet.add(String(s.programId?._id || s.programId));
 
+    const sName = fullName(s) || '—';
+    const roll = s.rollNumber || '—';
+    const father = s.fatherOrguardian || '—';
+    const pName = s.programId?.name || '—';
+    const cName = s.classId?.name || '—';
+    const secName = s.sectionId?.name || 'Unassigned';
+    const comboProgClassSec = [pName, cName, secName].filter((v) => v && v !== '—').join(' - ') || '—';
+
     return {
       id: String(s._id),
-      rollNumber: s.rollNumber || '—',
-      studentName: fullName(s) || '—',
-      programName: s.programId?.name || '—',
-      className: s.classId?.name || '—',
-      sectionName: s.sectionId?.name || '—',
+      studentInfo: `${sName}\nRoll #: ${roll} • S/O: ${father}`,
+      rollNumber: roll,
+      studentName: sName,
+      fatherOrguardian: father,
+      programClassSection: comboProgClassSec,
+      programName: pName,
+      className: cName,
+      sectionName: secName,
+      decidedPackage: formatRs(s.tuitionFee || 0),
+      tuitionFee: s.tuitionFee || 0,
       gender: g || '—',
       guardianPhone: canReadPrivate
         ? (s.parentOrGuardianPhone || '—')
@@ -218,23 +345,39 @@ async function runMasterRegister(query = {}, ctxOrUser = null) {
   });
 
   const firstKpiLabel = isDefaultActive || statusLabel === 'ACTIVE' ? 'Active students' : 'Matching students';
+  const activeCount = isDefaultActive || statusLabel === 'ACTIVE'
+    ? rows.length
+    : (statusCounts.ACTIVE || statusCounts.Active || 0);
+
+  const statusSubtitle = [
+    `Active: ${formatNum(statusCounts.ACTIVE || activeCount || 0)}`,
+    statusCounts.EXPELLED ? `Expelled: ${formatNum(statusCounts.EXPELLED)}` : null,
+    statusCounts.STRUCK_OFF ? `Struck Off: ${formatNum(statusCounts.STRUCK_OFF)}` : null,
+    statusCounts.GRADUATED ? `Graduated: ${formatNum(statusCounts.GRADUATED)}` : null,
+    statusCounts.TRANSFERRED ? `Transferred: ${formatNum(statusCounts.TRANSFERRED)}` : null,
+    statusCounts.PENDING ? `Pending: ${formatNum(statusCounts.PENDING)}` : null,
+  ].filter(Boolean).join(' • ') || `Active: ${formatNum(rows.length)}`;
 
   return {
     selectedFilters,
     kpis: [
-      { label: firstKpiLabel, value: formatNum(rows.length) },
+      {
+        label: firstKpiLabel,
+        value: formatNum(rows.length),
+        subtitle: statusSubtitle,
+        subtext: statusSubtitle,
+      },
       { label: 'Female', value: formatNum(femaleCount) },
       { label: 'Male', value: formatNum(maleCount) },
       { label: 'Programs', value: formatNum(programSet.size) },
     ],
     columns: [
-      { key: 'rollNumber', label: 'Student ID' },
-      { key: 'studentName', label: 'Student name' },
-      { key: 'programName', label: 'Program' },
-      { key: 'className', label: 'Class' },
-      { key: 'sectionName', label: 'Section' },
+      { key: 'studentInfo', label: 'Student / Roll # / Father' },
+      { key: 'programClassSection', label: 'Program / Class / Section' },
+      { key: 'decidedPackage', label: 'Decided package', align: 'right' },
       { key: 'gender', label: 'Gender' },
       { key: 'guardianPhone', label: 'Guardian phone' },
+      { key: 'status', label: 'Status' },
     ],
     rows,
     totalsRow: null,
@@ -259,10 +402,11 @@ async function runClassStrength(query = {}, ctxOrUser = null) {
   const sessCond = buildSessionCondition(query.sessionId);
   if (sessCond) andConds.push(sessCond);
 
+  const { programId, classId, sectionId } = parseClassSectionFilter(query);
   const idFilter = {};
-  applyMultiIdFilter(idFilter, 'programId', query.programId);
-  applyMultiIdFilter(idFilter, 'classId', query.classId);
-  applyMultiIdFilter(idFilter, 'sectionId', query.sectionId);
+  applyMultiIdFilter(idFilter, 'programId', programId);
+  applyMultiIdFilter(idFilter, 'classId', classId);
+  applyMultiIdFilter(idFilter, 'sectionId', sectionId);
   if (Object.keys(idFilter).length > 0) andConds.push(idFilter);
 
   const { cond: statusCond, label: statusLabel } = resolveStatusFilter(query.status, true);
@@ -334,8 +478,10 @@ async function runClassStrength(query = {}, ctxOrUser = null) {
     )
     .map((b) => {
       const cap = b.capacityNum;
+      const combo = `${b.programName} - ${b.className} - ${b.sectionName}`;
       return {
         id: `${b.programId}-${b.classId}-${b.sectionId || 'none'}`,
+        programClassSection: combo,
         programName: b.programName,
         className: b.className,
         sectionName: b.sectionName,
@@ -371,9 +517,7 @@ async function runClassStrength(query = {}, ctxOrUser = null) {
       { label: 'Average per section', value: avgPerSection },
     ],
     columns: [
-      { key: 'programName', label: 'Program' },
-      { key: 'className', label: 'Class' },
-      { key: 'sectionName', label: 'Section' },
+      { key: 'programClassSection', label: 'Program / Class / Section' },
       { key: 'male', label: 'Male', align: 'right' },
       { key: 'female', label: 'Female', align: 'right' },
       { key: 'total', label: 'Total', align: 'right' },
@@ -383,6 +527,7 @@ async function runClassStrength(query = {}, ctxOrUser = null) {
     rows,
     totalsRow: rows.length > 0
       ? {
+          programClassSection: `Total (${rows.length} sections)`,
           programName: 'Total',
           className: '',
           sectionName: `${rows.length} section(s)`,
@@ -398,8 +543,10 @@ async function runClassStrength(query = {}, ctxOrUser = null) {
           type: 'bar',
           title: 'Section Strength Distribution',
           xKey: 'label',
-          data: rows.slice(0, 15).map((r) => ({
-            label: `${r.className}${r.sectionName !== 'Unassigned' ? ` (${r.sectionName})` : ''}`,
+          height: 290,
+          compact: true,
+          data: rows.slice(0, 30).map((r) => ({
+            label: r.programClassSection,
             male: r.male,
             female: r.female,
           })),
@@ -435,32 +582,15 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
       .populate('sectionId', 'name')
       .populate('sessionId', 'name')
       .lean();
-  } else {
-    const andConds = [ACTIVE_STUDENT_FILTER];
-    const sessCond = buildSessionCondition(query.sessionId);
-    if (sessCond) andConds.push(sessCond);
-    const idFilter = {};
-    applyMultiIdFilter(idFilter, 'programId', query.programId);
-    applyMultiIdFilter(idFilter, 'classId', query.classId);
-    applyMultiIdFilter(idFilter, 'sectionId', query.sectionId);
-    if (Object.keys(idFilter).length > 0) andConds.push(idFilter);
-
-    student = await Student.findOne({ $and: andConds })
-      .populate('programId', 'name')
-      .populate('classId', 'name')
-      .populate('sectionId', 'name')
-      .populate('sessionId', 'name')
-      .sort({ rollNumber: 1, createdAt: -1 })
-      .lean();
   }
 
   if (!student) {
     return {
       selectedFilters,
       kpis: [
-        { label: 'Attendance %', value: '0.0%' },
-        { label: 'Fee paid (Rs)', value: formatRs(0) },
-        { label: 'Fee balance (Rs)', value: formatRs(0) },
+        { label: 'Attendance %', value: '—' },
+        { label: 'Fee paid', value: formatRs(0) },
+        { label: 'Fee balance', value: formatRs(0) },
         { label: 'Latest exam %', value: '—' },
       ],
       columns: [
@@ -474,25 +604,25 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
       secondaryTables: [],
       insight: {
         severity: 'info',
-        message: 'No matching active student found. Use the Student or Class filters above to select a student for the 360° profile.',
+        message: 'Please search and select a student above to generate the Student 360° Profile.',
       },
     };
   }
 
   selectedFilters.unshift({
     label: 'Student',
-    value: `${fullName(student)} (${student.rollNumber || String(student._id).slice(-6)})`,
+    value: `${fullName(student)} • Roll #: ${student.rollNumber || '—'} • Father: ${student.fatherOrguardian || '—'}`,
   });
 
   const [attendanceRecs, feeChallans, extraChallans, examResults, linkedInquiry] = await Promise.all([
     Attendance.find({ studentId: student._id, role: { $regex: /^student$/i } })
-      .sort({ date: -1 })
+      .sort({ date: 1 })
       .lean(),
     FeeChallan.find({ studentId: student._id, status: { $nin: ['VOID', 'SUPERSEDED'] } })
-      .sort({ dueDate: -1 })
+      .sort({ dueDate: 1 })
       .lean(),
     ExtraChallan.find({ studentId: student._id, status: { $nin: ['VOID', 'SUPERSEDED'] } })
-      .sort({ dueDate: -1 })
+      .sort({ dueDate: 1 })
       .lean(),
     ExamResult.find({ studentId: student._id })
       .populate('examId', 'examName type startDate')
@@ -501,21 +631,72 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
     student.inquiryId ? FrontOfficeInquiry.findById(student.inquiryId).lean() : Promise.resolve(null),
   ]);
 
+  let hostelChallans = [];
+  if (mongoose.connection.readyState === 1) {
+    try {
+      const regDocs = await HostelRegistration.find({ studentId: student._id }).select('_id').lean();
+      const regIds = (regDocs || []).map((r) => r._id);
+      if (regIds.length > 0) {
+        hostelChallans = await HostelChallan.find({ registrationId: { $in: regIds }, status: { $nin: ['VOID', 'SUPERSEDED'] } })
+          .sort({ dueDate: 1 })
+          .lean();
+      }
+    } catch (e) {
+      hostelChallans = [];
+    }
+  }
+
   const showPrivate = canViewPrivateData(permCtx, 'Students', 'records');
 
   // Attendance calculation (exclude holidays / unmarked)
   let presentDays = 0;
   let absentDays = 0;
   let leaveDays = 0;
+  const monthMap = new Map();
+
   for (const a of attendanceRecs) {
     const st = String(a.status || '').toUpperCase();
     if (st === 'PRESENT' || st === 'LATE') presentDays += 1;
     else if (st === 'ABSENT') absentDays += 1;
     else if (st === 'LEAVE' || st === 'HALF_DAY') leaveDays += 1;
+
+    if (a.date) {
+      const d = new Date(a.date);
+      if (!Number.isNaN(d.getTime())) {
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        const label = d.toLocaleString('en-US', { month: 'short', year: 'numeric' });
+        let m = monthMap.get(key);
+        if (!m) {
+          m = { key, label, workingDays: 0, presents: 0, absents: 0, leaves: 0 };
+          monthMap.set(key, m);
+        }
+        if (st === 'PRESENT' || st === 'LATE') {
+          m.presents += 1;
+          m.workingDays += 1;
+        } else if (st === 'ABSENT') {
+          m.absents += 1;
+          m.workingDays += 1;
+        } else if (st === 'LEAVE' || st === 'HALF_DAY') {
+          m.leaves += 1;
+          m.workingDays += 1;
+        }
+      }
+    }
   }
   const markedDays = presentDays + absentDays + leaveDays;
   const attPctStr = formatPct(presentDays, markedDays);
-  const latestAttDate = attendanceRecs[0]?.date || '';
+  const latestAttDate = attendanceRecs[attendanceRecs.length - 1]?.date || '';
+
+  const monthlyAttendance = Array.from(monthMap.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([, m]) => {
+      const pct = m.workingDays > 0 ? Number(((m.presents / m.workingDays) * 100).toFixed(1)) : 0;
+      return {
+        ...m,
+        attendancePct: pct,
+        pctStr: `${pct.toFixed(1)}%`,
+      };
+    });
 
   // Fee calculation (consistent with dashboard.service.js)
   let feePaid = 0;
@@ -525,6 +706,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
   const allChallans = [
     ...feeChallans.map((c) => ({ ...c, _type: 'Fee Challan' })),
     ...extraChallans.map((c) => ({ ...c, _type: 'Extra Challan' })),
+    ...hostelChallans.map((c) => ({ ...c, _type: 'Boarding Challan' })),
   ];
 
   if (allChallans.length > 0) {
@@ -552,6 +734,111 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
     }
   }
 
+  // Itemized Fee History rows (Fee Challans first, then Extra, then Boarding, sorted asc by month/due date)
+  const feeChallanRows = (feeChallans || [])
+    .map((c) => {
+      const base = Number(c.basePayable ?? c.amount ?? 0);
+      const total = Number(c.totalAmount ?? c.netPayable ?? c.amount ?? 0);
+      const disc = Number(c.discountAmount ?? c.discount ?? 0);
+      const itemizedExtra =
+        Number(c.headsAmount || 0) +
+        Number(c.lateFeeAmount || c.fineAmount || 0) +
+        Number(c.arrearsAmount || 0) +
+        Number(c.absenteeFineAmount || 0);
+      const extra = itemizedExtra > 0 ? itemizedExtra : Math.max(0, total + disc - base);
+      const paid = Number(c.paidAmount || 0);
+      const dueStr = c.dueDate ? formatDate(c.dueDate) : '';
+      const mStr = c.month || '';
+      const monthDueDate = mStr && dueStr ? `${mStr} (${dueStr})` : mStr || dueStr || '—';
+      return {
+        _date: c.dueDate ? new Date(c.dueDate).getTime() : 0,
+        type: 'Fee Challan',
+        challanNo: c.challanNo || '—',
+        monthDueDate,
+        baseAmountNum: base,
+        extraAmountNum: extra,
+        discountAmountNum: disc,
+        totalAmountNum: total,
+        paidAmountNum: paid,
+        baseAmount: formatRs(base),
+        extraAmount: formatRs(extra),
+        discountAmount: formatRs(disc),
+        totalAmount: formatRs(total),
+        paidAmount: formatRs(paid),
+        status: c.status || 'PENDING',
+      };
+    })
+    .sort((a, b) => a._date - b._date);
+
+  const extraChallanRows = (extraChallans || [])
+    .map((c) => {
+      const base = Number(c.amount || 0);
+      const headsTotal = (c.heads || []).reduce((sum, h) => sum + Number(h.amount || 0), 0);
+      const extra = headsTotal + Number(c.lateFeeFine || c.fineAmount || 0) + Number(c.arrearsAmount || 0);
+      const disc = Number(c.discount || 0);
+      const total = Number(c.totalAmount ?? (base + extra - disc));
+      const paid = Number(c.paidAmount || 0);
+      const dueStr = c.dueDate ? formatDate(c.dueDate) : '';
+      const mStr = c.month || '';
+      const monthDueDate = mStr && dueStr ? `${mStr} (${dueStr})` : mStr || dueStr || '—';
+      return {
+        _date: c.dueDate ? new Date(c.dueDate).getTime() : 0,
+        type: 'Extra Challan',
+        challanNo: c.challanNo || '—',
+        monthDueDate,
+        baseAmountNum: base,
+        extraAmountNum: extra,
+        discountAmountNum: disc,
+        totalAmountNum: total,
+        paidAmountNum: paid,
+        baseAmount: formatRs(base),
+        extraAmount: formatRs(extra),
+        discountAmount: formatRs(disc),
+        totalAmount: formatRs(total),
+        paidAmount: formatRs(paid),
+        status: c.status || 'PENDING',
+      };
+    })
+    .sort((a, b) => a._date - b._date);
+
+  const boardingChallanRows = (hostelChallans || [])
+    .map((c) => {
+      const base = Number(c.hostelFee ?? c.amount ?? 0);
+      const headsTotal = (c.heads || []).reduce((sum, h) => sum + Number(h.amount || 0), 0);
+      const extra = headsTotal + Number(c.lateFeeFine || c.fineAmount || 0) + Number(c.arrearsAmount || 0);
+      const disc = Number(c.discount || 0);
+      const total = Number(c.totalAmount ?? (base + extra - disc));
+      const paid = Number(c.paidAmount || 0);
+      const dueStr = c.dueDate ? formatDate(c.dueDate) : '';
+      const mStr = c.month || '';
+      const monthDueDate = mStr && dueStr ? `${mStr} (${dueStr})` : mStr || dueStr || '—';
+      return {
+        _date: c.dueDate ? new Date(c.dueDate).getTime() : 0,
+        type: 'Boarding Challan',
+        challanNo: c.challanNo || c.challanNumber || '—',
+        monthDueDate,
+        baseAmountNum: base,
+        extraAmountNum: extra,
+        discountAmountNum: disc,
+        totalAmountNum: total,
+        paidAmountNum: paid,
+        baseAmount: formatRs(base),
+        extraAmount: formatRs(extra),
+        discountAmount: formatRs(disc),
+        totalAmount: formatRs(total),
+        paidAmount: formatRs(paid),
+        status: c.status || 'PENDING',
+      };
+    })
+    .sort((a, b) => a._date - b._date);
+
+  const combinedFeeRows = [...feeChallanRows, ...extraChallanRows, ...boardingChallanRows];
+  const totalBase = combinedFeeRows.reduce((sum, r) => sum + r.baseAmountNum, 0);
+  const totalExtra = combinedFeeRows.reduce((sum, r) => sum + r.extraAmountNum, 0);
+  const totalDiscount = combinedFeeRows.reduce((sum, r) => sum + r.discountAmountNum, 0);
+  const totalFeeAmount = combinedFeeRows.reduce((sum, r) => sum + r.totalAmountNum, 0);
+  const totalPaid = combinedFeeRows.reduce((sum, r) => sum + r.paidAmountNum, 0);
+
   // Documents breakdown
   const rawDocs = toPlainDocsMap(student.documents);
   const docKeys = Object.keys(rawDocs);
@@ -574,7 +861,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
     {
       id: 'personal',
       area: 'Personal',
-      details: `${fullName(student)} • ID: ${student.rollNumber || '—'} • Gender: ${student.gender || '—'} • DOB: ${formatDate(student.dob)}${showPrivate && student.studentCnic ? ` • CNIC: ${student.studentCnic}` : ''}`,
+      details: `${fullName(student)} • Roll #: ${student.rollNumber || '—'} • S/O: ${student.fatherOrguardian || '—'} • Gender: ${student.gender || '—'} • DOB: ${formatDate(student.dob)}${showPrivate && student.studentCnic ? ` • CNIC: ${student.studentCnic}` : ''}`,
       statusUpdate: `Status: ${student.status || 'ACTIVE'}`,
     },
     {
@@ -621,27 +908,62 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
   ];
 
   const secondaryTables = [];
-  if (allChallans.length > 0) {
+
+  // 1. Fee History (Fee first, then Extra, then Boarding)
+  if (combinedFeeRows.length > 0) {
     secondaryTables.push({
-      title: 'Fee Challan History',
+      title: 'Fee History',
       columns: [
-        { key: 'challanNo', label: 'Challan #' },
         { key: 'type', label: 'Type' },
-        { key: 'month', label: 'Month / Due Date' },
-        { key: 'total', label: 'Total (Rs)', align: 'right' },
-        { key: 'paid', label: 'Paid (Rs)', align: 'right' },
+        { key: 'challanNo', label: 'Challan #' },
+        { key: 'monthDueDate', label: 'Month / Due Date' },
+        { key: 'baseAmount', label: 'Base Amount (Rs)', align: 'right' },
+        { key: 'extraAmount', label: 'Extra Amount (Rs)', align: 'right' },
+        { key: 'discountAmount', label: 'Discount (Rs)', align: 'right' },
+        { key: 'totalAmount', label: 'Total (Rs)', align: 'right' },
+        { key: 'paidAmount', label: 'Paid (Rs)', align: 'right' },
         { key: 'status', label: 'Status' },
       ],
-      rows: allChallans.slice(0, 12).map((c) => ({
-        challanNo: c.challanNo || '—',
-        type: c._type,
-        month: c.month || formatDate(c.dueDate),
-        total: formatRs(c.totalAmount ?? c.netPayable ?? c.amount ?? 0),
-        paid: formatRs(c.paidAmount || 0),
-        status: c.status || 'PENDING',
-      })),
+      rows: combinedFeeRows,
+      totalsRow: {
+        type: 'Total',
+        challanNo: `${combinedFeeRows.length} challan(s)`,
+        monthDueDate: '—',
+        baseAmount: formatRs(totalBase),
+        extraAmount: formatRs(totalExtra),
+        discountAmount: formatRs(totalDiscount),
+        totalAmount: formatRs(totalFeeAmount),
+        paidAmount: formatRs(totalPaid),
+        status: '—',
+      },
     });
   }
+
+  // 2. Monthly Attendance Summary (before Examination History)
+  if (monthlyAttendance.length > 0) {
+    secondaryTables.push({
+      title: 'Monthly Attendance Summary',
+      columns: [
+        { key: 'label', label: 'Month' },
+        { key: 'workingDays', label: 'Working Days', align: 'right' },
+        { key: 'presents', label: 'Presents', align: 'right' },
+        { key: 'absents', label: 'Absents', align: 'right' },
+        { key: 'leaves', label: 'Leaves', align: 'right' },
+        { key: 'pctStr', label: 'Attendance %', align: 'right' },
+      ],
+      rows: monthlyAttendance,
+      totalsRow: {
+        label: 'Overall Total',
+        workingDays: markedDays,
+        presents: presentDays,
+        absents: absentDays,
+        leaves: leaveDays,
+        pctStr: attPctStr,
+      },
+    });
+  }
+
+  // 3. Examination History
   if (examResults.length > 0) {
     secondaryTables.push({
       title: 'Examination History',
@@ -663,9 +985,28 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
   }
 
   const alerts = [];
-  if (markedDays > 0 && (presentDays / markedDays) < 0.75) alerts.push(`low attendance (${attPctStr})`);
+  if (markedDays > 0 && presentDays / markedDays < 0.75) alerts.push(`low attendance (${attPctStr})`);
   if (feeBalance > 0) alerts.push(`outstanding balance of ${formatRs(feeBalance)}`);
   if (missingDocs.length > 0) alerts.push(`${missingDocs.length} pending document(s)`);
+
+  const charts = [];
+  if (monthlyAttendance.length > 0) {
+    charts.push({
+      type: 'line',
+      title: 'Monthly Attendance Trend',
+      xKey: 'month',
+      height: 200,
+      data: monthlyAttendance.map((m) => ({
+        month: m.label,
+        'Attendance %': m.attendancePct,
+        Presents: m.presents,
+        'Working Days': m.workingDays,
+      })),
+      series: [
+        { dataKey: 'Attendance %', label: 'Attendance %', color: '#16a34a' },
+      ],
+    });
+  }
 
   return {
     selectedFilters,
@@ -682,7 +1023,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
     ],
     rows,
     totalsRow: null,
-    charts: [],
+    charts,
     secondaryTables,
     insight: {
       severity: alerts.length > 0 ? 'warning' : 'info',
@@ -693,7 +1034,6 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
     },
   };
 }
-
 // =============================================================================
 // Page 10: Students — Status Movement & Withdrawals
 // =============================================================================
@@ -714,18 +1054,47 @@ function classifyMovementType(newStatus = '', action = '') {
 
 async function runStatusMovement(query = {}, ctxOrUser = null) {
   await resolveCtx(query, ctxOrUser);
+  const { programId, classId, sectionId } = parseClassSectionFilter(query);
   const stuQuery = {};
-  applyMultiIdFilter(stuQuery, 'programId', query.programId);
+  applyMultiIdFilter(stuQuery, 'programId', programId);
+  applyMultiIdFilter(stuQuery, 'classId', classId);
+  applyMultiIdFilter(stuQuery, 'sectionId', sectionId);
 
   const [students, selectedFilters] = await Promise.all([
     Student.find(stuQuery)
       .populate('programId', 'name')
+      .populate('statusHistory.changedBy', 'name username email')
+      .populate('assignedOfficerId', 'name')
       .lean(),
     resolveSelectedStudentFilters(query, {
       movementType: 'Movement Type',
       reason: 'Reason',
     }),
   ]);
+
+  // Batch query unsettled challans to determine clearance (yes = no pending/unsettled challans, no = has pending)
+  const studentIds = students.map((s) => s._id);
+  let unclearedStudentSet = new Set();
+  if (mongoose.connection.readyState === 1 && studentIds.length > 0) {
+    try {
+      const [unsettledFee, unsettledExtra] = await Promise.all([
+        FeeChallan.find({
+          studentId: { $in: studentIds },
+          status: { $nin: ['PAID', 'SETTLED', 'VOID', 'SUPERSEDED'] },
+        }).select('studentId').lean(),
+        ExtraChallan.find({
+          studentId: { $in: studentIds },
+          status: { $nin: ['PAID', 'SETTLED', 'VOID', 'SUPERSEDED'] },
+        }).select('studentId').lean(),
+      ]);
+      unclearedStudentSet = new Set([
+        ...(unsettledFee || []).map((c) => String(c.studentId)),
+        ...(unsettledExtra || []).map((c) => String(c.studentId)),
+      ]);
+    } catch (e) {
+      unclearedStudentSet = new Set();
+    }
+  }
 
   let dateStart = null;
   let dateEnd = null;
@@ -752,7 +1121,6 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
   let currentActive = 0;
   let withdrawnStruckExpelled = 0;
   let transferredGraduated = 0;
-  let pendingDecisions = 0;
 
   const events = [];
 
@@ -764,15 +1132,22 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
       withdrawnStruckExpelled += 1;
     } else if (['TRANSFERRED', 'GRADUATED', 'PASSED_OUT'].includes(upperCurStatus) || s.passedOut === true) {
       transferredGraduated += 1;
-    } else if (upperCurStatus === 'PENDING') {
-      pendingDecisions += 1;
     }
+
+    const sName = fullName(s) || '—';
+    const roll = s.rollNumber || '—';
+    const father = s.fatherOrguardian || '—';
+    const isCleared = !unclearedStudentSet.has(String(s._id));
+    const clearance = isCleared ? 'Yes' : 'No';
 
     const baseInfo = {
       studentId: String(s._id),
-      rollNumber: s.rollNumber || '—',
-      studentName: fullName(s) || '—',
+      studentInfo: `${sName}\nRoll #: ${roll} • S/O: ${father}`,
+      rollNumber: roll,
+      studentName: sName,
+      fatherOrguardian: father,
       programName: s.programId?.name || '—',
+      clearance,
     };
 
     const history = Array.isArray(s.statusHistory) ? s.statusHistory : [];
@@ -781,6 +1156,15 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
     for (const h of history) {
       const effectiveRaw = h.date || h.createdAt || s.statusDate || s.updatedAt;
       const newStatus = String(h.newStatus || s.status || 'ACTIVE').toUpperCase();
+      const actorName =
+        h.changedByName ||
+        h.changedBy?.name ||
+        h.changedBy?.username ||
+        s.assignedOfficerName ||
+        s.assignedOfficerId?.name ||
+        'Administration';
+      const actorId = String(h.changedBy?._id || h.changedBy || s.assignedOfficerId?._id || s.assignedOfficerId || '');
+
       events.push({
         ...baseInfo,
         id: `${s._id}-sh-${h._id || effectiveRaw}`,
@@ -790,6 +1174,8 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
         effectiveDate: formatDate(effectiveRaw),
         reason: h.reason || s.statusReason || h.action || 'Status updated',
         movementCategory: classifyMovementType(newStatus, h.action),
+        actor: actorName,
+        actorId,
       });
     }
 
@@ -804,6 +1190,9 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
       );
       if (dupInHistory) continue;
 
+      const actorName = ar.changedByName || s.assignedOfficerName || s.assignedOfficerId?.name || 'Administration';
+      const actorId = String(s.assignedOfficerId?._id || s.assignedOfficerId || '');
+
       events.push({
         ...baseInfo,
         id: `${s._id}-ar-${ar._id || i}`,
@@ -813,6 +1202,8 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
         effectiveDate: formatDate(effectiveRaw),
         reason: ar.reason || `Academic transition (${arStatus})`,
         movementCategory: classifyMovementType(arStatus, arStatus),
+        actor: actorName,
+        actorId,
       });
     }
 
@@ -828,6 +1219,9 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
             : effectiveNewStatus === 'PENDING'
               ? 'Pending admission decision'
               : 'Status changed';
+        const actorName = s.assignedOfficerName || s.assignedOfficerId?.name || 'Administration';
+        const actorId = String(s.assignedOfficerId?._id || s.assignedOfficerId || '');
+
         events.push({
           ...baseInfo,
           id: `${s._id}-fallback-status`,
@@ -837,12 +1231,17 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
           effectiveDate: formatDate(effectiveRaw),
           reason: s.statusReason || defaultReason,
           movementCategory: classifyMovementType(effectiveNewStatus, ''),
+          actor: actorName,
+          actorId,
         });
       }
 
       // Emit initial admission / joined event for active students (or when specifically filtering JOINED)
       if ((isStudentActive(s) || movementValues.includes('JOINED')) && (s.admissionDate || s.createdAt)) {
         const joinRaw = s.admissionDate || s.createdAt;
+        const actorName = s.assignedOfficerName || s.assignedOfficerId?.name || 'Admission Officer';
+        const actorId = String(s.assignedOfficerId?._id || s.assignedOfficerId || '');
+
         events.push({
           ...baseInfo,
           id: `${s._id}-joined`,
@@ -852,7 +1251,24 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
           effectiveDate: formatDate(joinRaw),
           reason: 'Admitted / Joined',
           movementCategory: 'JOINED',
+          actor: actorName,
+          actorId,
         });
+      }
+    }
+  }
+
+  // Resolve staff filtering if provided
+  let targetStaffId = null;
+  let targetStaffUserId = null;
+  let targetStaffNameLower = null;
+  if (query.staffId && query.staffId !== 'all') {
+    targetStaffId = String(query.staffId);
+    if (mongoose.Types.ObjectId.isValid(query.staffId)) {
+      const stDoc = await Staff.findById(query.staffId).select('name userId').lean().catch(() => null);
+      if (stDoc) {
+        targetStaffUserId = stDoc.userId ? String(stDoc.userId) : null;
+        targetStaffNameLower = stDoc.name?.toLowerCase();
       }
     }
   }
@@ -871,17 +1287,25 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
       if (reasonFilter && !String(ev.reason || '').toLowerCase().includes(reasonFilter)) {
         return false;
       }
+      if (targetStaffId) {
+        const matchId = ev.actorId === targetStaffId || (targetStaffUserId && ev.actorId === targetStaffUserId);
+        const matchName = targetStaffNameLower && String(ev.actor || '').toLowerCase().includes(targetStaffNameLower);
+        if (!matchId && !matchName) return false;
+      }
       return true;
     })
     .sort((a, b) => new Date(b.effectiveDateRaw || 0) - new Date(a.effectiveDateRaw || 0))
     .map((ev) => ({
       id: ev.id,
+      studentInfo: ev.studentInfo,
       rollNumber: ev.rollNumber,
       studentName: ev.studentName,
       programName: ev.programName,
       previousStatus: ev.previousStatus,
       newStatus: ev.newStatus,
+      actor: ev.actor,
       effectiveDate: ev.effectiveDate,
+      clearance: ev.clearance,
       reason: ev.reason,
       drilldownKey: 'students-profile-360',
       drilldownFilters: { studentId: ev.studentId },
@@ -893,15 +1317,15 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
       { label: 'Current active', value: formatNum(currentActive) },
       { label: 'Withdrawn/Struck Off/Expelled', value: formatNum(withdrawnStruckExpelled) },
       { label: 'Transferred/Graduated', value: formatNum(transferredGraduated) },
-      { label: 'Pending decisions', value: formatNum(pendingDecisions) },
     ],
     columns: [
-      { key: 'rollNumber', label: 'Student ID' },
-      { key: 'studentName', label: 'Student' },
+      { key: 'studentInfo', label: 'Student / Roll # / Father' },
       { key: 'programName', label: 'Program' },
       { key: 'previousStatus', label: 'Previous status' },
       { key: 'newStatus', label: 'New status' },
+      { key: 'actor', label: 'Actor' },
       { key: 'effectiveDate', label: 'Effective date' },
+      { key: 'clearance', label: 'Clearance' },
       { key: 'reason', label: 'Reason' },
     ],
     rows: filteredEvents,
@@ -909,8 +1333,8 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
     charts: [],
     secondaryTables: [],
     insight: {
-      severity: withdrawnStruckExpelled > 0 || pendingDecisions > 0 ? 'warning' : 'info',
-      message: `${filteredEvents.length} movement event(s) matched. Current population: ${currentActive} active, ${withdrawnStruckExpelled} withdrawn/struck off/expelled, ${transferredGraduated} transferred/graduated, ${pendingDecisions} pending.`,
+      severity: withdrawnStruckExpelled > 0 ? 'warning' : 'info',
+      message: `${filteredEvents.length} movement event(s) matched. Current population: ${currentActive} active, ${withdrawnStruckExpelled} withdrawn/struck off/expelled, ${transferredGraduated} transferred/graduated.`,
     },
   };
 }
@@ -923,13 +1347,17 @@ const CATALOG = [
     categoryKey: 'Students',
     rbacModule: 'Students',
     rbacSubModule: 'reports',
-    title: 'Students — Master Student Register',
+    title: 'Student admission and withdrawl register',
     purpose: 'Search and export the complete student list using combined filters.',
     filterSchema: [
       { key: 'sessionId', label: 'Academic Session', type: 'session' },
-      { key: 'programId', label: 'Program', type: 'program' },
-      { key: 'classId', label: 'Class', type: 'class' },
-      { key: 'sectionId', label: 'Section', type: 'section' },
+      {
+        key: 'classSection',
+        label: 'Program / Class / Section',
+        type: 'classSection',
+        searchable: true,
+        multi: false,
+      },
       {
         key: 'gender',
         label: 'Gender',
@@ -967,9 +1395,13 @@ const CATALOG = [
     purpose: 'Show enrollment count and gender distribution by program, class and section.',
     filterSchema: [
       { key: 'sessionId', label: 'Academic Session', type: 'session' },
-      { key: 'programId', label: 'Program', type: 'program' },
-      { key: 'classId', label: 'Class', type: 'class' },
-      { key: 'sectionId', label: 'Section', type: 'section' },
+      {
+        key: 'classSection',
+        label: 'Program / Class / Section',
+        type: 'classSection',
+        searchable: true,
+        multi: false,
+      },
       {
         key: 'status',
         label: 'Status',
@@ -994,11 +1426,7 @@ const CATALOG = [
     title: 'Students — Student 360° Profile',
     purpose: 'One printable profile bringing together admission, contact, attendance, fee and examination information.',
     filterSchema: [
-      { key: 'studentId', label: 'Student', type: 'student' },
-      { key: 'sessionId', label: 'Academic Session', type: 'session' },
-      { key: 'programId', label: 'Program', type: 'program' },
-      { key: 'classId', label: 'Class', type: 'class' },
-      { key: 'sectionId', label: 'Section', type: 'section' },
+      { key: 'studentId', label: 'Search Student', type: 'student', searchable: true },
     ],
     signatures: ['Class Advisor', 'Guardian', 'Principal'],
   },
@@ -1014,7 +1442,20 @@ const CATALOG = [
     filterSchema: [
       { key: 'dateFrom', label: 'Date From', type: 'date' },
       { key: 'dateTo', label: 'Date To', type: 'date' },
-      { key: 'programId', label: 'Program', type: 'program' },
+      {
+        key: 'classSection',
+        label: 'Program / Class / Section',
+        type: 'classSection',
+        searchable: true,
+        multi: false,
+      },
+      {
+        key: 'staffId',
+        label: 'Staff / Actor',
+        type: 'staff',
+        searchable: true,
+        multi: false,
+      },
       {
         key: 'movementType',
         label: 'Movement Type',

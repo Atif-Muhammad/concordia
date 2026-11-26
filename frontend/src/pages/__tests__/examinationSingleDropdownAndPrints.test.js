@@ -285,6 +285,19 @@ describe("Examination Single Dropdown & Print Overhaul Tests", () => {
   });
 
   describe("Dynamic UI Calculation for Student Marks, Percentage & Grades", () => {
+    const standard8TierScheme = {
+      bands: [
+        { grade: "A+", minPct: 90, maxPct: 100, gpa: 4.0 },
+        { grade: "A", minPct: 80, maxPct: 89.99, gpa: 3.7 },
+        { grade: "B+", minPct: 70, maxPct: 79.99, gpa: 3.3 },
+        { grade: "B", minPct: 60, maxPct: 69.99, gpa: 3.0 },
+        { grade: "C", minPct: 50, maxPct: 59.99, gpa: 2.5 },
+        { grade: "D", minPct: 40, maxPct: 49.99, gpa: 2.0 },
+        { grade: "E", minPct: 33, maxPct: 39.99, gpa: 1.0 },
+        { grade: "F", minPct: 0, maxPct: 32.99, gpa: 0.0 },
+      ],
+    };
+
     it("accurately sums obtained marks and computes percentage and grade across multiple subjects", () => {
       // Replicating user's exact scenario from screenshot:
       const marks = [
@@ -302,7 +315,7 @@ describe("Examination Single Dropdown & Print Overhaul Tests", () => {
       const roundedTotal = Math.round(totalMarks * 100) / 100;
       const roundedObtained = Math.round(obtainedMarks * 100) / 100;
       const percentage = roundedTotal > 0 ? (roundedObtained / roundedTotal) * 100 : 0;
-      const { grade } = calculateGrade(percentage);
+      const { grade } = calculateGrade(percentage, standard8TierScheme);
 
       expect(roundedTotal).toBe(180);
       expect(roundedObtained).toBe(141);
@@ -324,7 +337,7 @@ describe("Examination Single Dropdown & Print Overhaul Tests", () => {
       expect(totalMarks).toBe(45);
       expect(obtainedMarks).toBe(15);
       expect(percentage.toFixed(2)).toBe("33.33");
-      expect(calculateGrade(percentage).grade).toBe("E");
+      expect(calculateGrade(percentage, standard8TierScheme).grade).toBe("E");
     });
 
     it("falls back to stored result when subject marks array is empty", () => {
@@ -341,6 +354,94 @@ describe("Examination Single Dropdown & Print Overhaul Tests", () => {
 
       expect(totalMarks).toBe(100);
       expect(obtainedMarks).toBe(75);
+    });
+
+    it("formats absent subject percentage as 0.00% instead of NaN or negative", () => {
+      const mark = { totalMarks: 50, obtainedMarks: 0, isAbsent: true };
+      const pctDisplay = mark.isAbsent
+        ? "0.00%"
+        : (mark.totalMarks ? ((mark.obtainedMarks / mark.totalMarks) * 100).toFixed(2) : "0.00") + "%";
+      expect(pctDisplay).toBe("0.00%");
+    });
+
+    it("preserves unedited subject marks during bulk marks entry", () => {
+      // Simulate Bug 1 scenario: student has existing marks in Chemistry (26/30) and Maths (13/30)
+      const existingMarksForBulk = [
+        { studentId: "s1", subjectId: "sub_chem", totalMarks: 30, obtainedMarks: 26, isAbsent: false },
+        { studentId: "s1", subjectId: "sub_math", totalMarks: 30, obtainedMarks: 13, isAbsent: false },
+      ];
+      // User opens bulk entry for Maths and changes obtainedMarks to 20
+      const bulkMarksData = {
+        s1: { obtainedMarks: "20", isAbsent: false }
+      };
+      const activeSubjectId = "sub_math";
+
+      // When constructing payload for all subjects
+      const updatedMarks = existingMarksForBulk.map((existing) => {
+        if (existing.subjectId === activeSubjectId) {
+          const entry = bulkMarksData[existing.studentId];
+          return {
+            ...existing,
+            obtainedMarks: Number(entry.obtainedMarks),
+            isAbsent: entry.isAbsent
+          };
+        }
+        return existing;
+      });
+
+      const chemMark = updatedMarks.find((m) => m.subjectId === "sub_chem");
+      const mathMark = updatedMarks.find((m) => m.subjectId === "sub_math");
+
+      // Chemistry was NOT wiped or set to 0
+      expect(chemMark.obtainedMarks).toBe(26);
+      expect(mathMark.obtainedMarks).toBe(20);
+    });
+
+    it("ranks positions sequentially (1, 2, 3...) based on dynamically computed percentage", () => {
+      const rawPositions = [
+        { studentId: "s1", studentName: "Ali", totalMarks: 100, obtainedMarks: 65, percentage: 65 },
+        { studentId: "s2", studentName: "Sara", totalMarks: 100, obtainedMarks: 92, percentage: 92 },
+        { studentId: "s3", studentName: "Bilal", totalMarks: 100, obtainedMarks: 81, percentage: 81 },
+      ];
+
+      // Dynamic calculation & sorting
+      const sorted = [...rawPositions].sort((a, b) => (b.percentage || 0) - (a.percentage || 0));
+      const ranked = sorted.map((pos, idx) => ({
+        ...pos,
+        computedRank: idx + 1,
+        medal: idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : ""
+      }));
+
+      expect(ranked[0].studentName).toBe("Sara");
+      expect(ranked[0].computedRank).toBe(1);
+      expect(ranked[0].medal).toBe("🥇");
+
+      expect(ranked[1].studentName).toBe("Bilal");
+      expect(ranked[1].computedRank).toBe(2);
+      expect(ranked[1].medal).toBe("🥈");
+
+      expect(ranked[2].studentName).toBe("Ali");
+      expect(ranked[2].computedRank).toBe(3);
+      expect(ranked[2].medal).toBe("🥉");
+    });
+
+    it("verifies the 8-tier institutional grading scale across all threshold boundaries", () => {
+      expect(calculateGrade(95, standard8TierScheme).grade).toBe("A+");
+      expect(calculateGrade(90, standard8TierScheme).grade).toBe("A+");
+      expect(calculateGrade(89.9, standard8TierScheme).grade).toBe("A");
+      expect(calculateGrade(80, standard8TierScheme).grade).toBe("A");
+      expect(calculateGrade(79.9, standard8TierScheme).grade).toBe("B+");
+      expect(calculateGrade(70, standard8TierScheme).grade).toBe("B+");
+      expect(calculateGrade(69.9, standard8TierScheme).grade).toBe("B");
+      expect(calculateGrade(60, standard8TierScheme).grade).toBe("B");
+      expect(calculateGrade(59.9, standard8TierScheme).grade).toBe("C");
+      expect(calculateGrade(50, standard8TierScheme).grade).toBe("C");
+      expect(calculateGrade(49.9, standard8TierScheme).grade).toBe("D");
+      expect(calculateGrade(40, standard8TierScheme).grade).toBe("D");
+      expect(calculateGrade(39.9, standard8TierScheme).grade).toBe("E");
+      expect(calculateGrade(33, standard8TierScheme).grade).toBe("E");
+      expect(calculateGrade(32.9, standard8TierScheme).grade).toBe("F");
+      expect(calculateGrade(0, standard8TierScheme).grade).toBe("F");
     });
   });
 });

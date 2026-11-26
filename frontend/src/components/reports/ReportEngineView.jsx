@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   BarChart, Bar, LineChart, Line, PieChart, Pie, Cell,
@@ -19,7 +20,7 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
 import {
-  AlertTriangle, ArrowUpDown, FileDown, FileSpreadsheet,
+  AlertTriangle, ArrowLeft, ArrowUpDown, ExternalLink, FileDown, FileSpreadsheet,
   Info, Loader2, Play, Printer, RefreshCw, Wrench,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
@@ -50,8 +51,7 @@ import {
 } from "./reportExport";
 
 const CHART_PALETTE = [
-  "#F7941E",
-  MODERN_CHART_COLORS.primary,
+  MODERN_CHART_COLORS.primary || "hsl(28 100% 48%)",
   MODERN_CHART_COLORS.success,
   MODERN_CHART_COLORS.secondary,
   MODERN_CHART_COLORS.teal,
@@ -282,7 +282,7 @@ export function buildActionInitialForm(actionDef, row = null) {
 
 /**
  * Unified Concordia ERP Report Engine view reproducing the sample report book layout:
- * - Orange (#F7941E) & White header with Concordia branding & report purpose
+ * - Primary Theme & White header with Concordia branding & report purpose
  * - Interactive filter controls + FILTER / SELECTED VALUE table
  * - AT-A-GLANCE SUMMARY (4 KPI cards)
  * - Optional Recharts visualizations + custom extra slot
@@ -294,11 +294,13 @@ export const ReportEngineView = ({
   reportKey,
   initialFilters = {},
   onDrillDown,
+  onBack,
   extraSheets = [],
   renderExtraContent,
   compact = false,
 }) => {
   const { toast } = useToast();
+  const navigate = useNavigate();
 
   const [filters, setFilters] = useState(() => ({ ...initialFilters }));
   const [appliedFilters, setAppliedFilters] = useState(() => ({ ...initialFilters }));
@@ -334,6 +336,18 @@ export const ReportEngineView = ({
     enabled: schemaTypes.has("session"),
     staleTime: 5 * 60_000,
   });
+
+  // Preselect active academic session by default if not set
+  useEffect(() => {
+    if (schemaTypes.has("session") && sessions && sessions.length > 0 && !filters.sessionId) {
+      const active = sessions.find((s) => s.isActive === true || s.isActive === "true") || sessions[0];
+      if (active) {
+        const activeId = getId(active);
+        setFilters((prev) => (prev.sessionId ? prev : { ...prev, sessionId: activeId }));
+        setAppliedFilters((prev) => (prev.sessionId ? prev : { ...prev, sessionId: activeId }));
+      }
+    }
+  }, [schemaTypes, sessions, filters.sessionId]);
   const { data: exams = [] } = useQuery({
     queryKey: [
       "ref-exams",
@@ -364,7 +378,7 @@ export const ReportEngineView = ({
       getPrograms(filters.departmentId ? { departmentId: filters.departmentId } : {}).then((r) =>
         toArray(r)
       ),
-    enabled: schemaTypes.has("program") || schemaTypes.has("class"),
+    enabled: schemaTypes.has("program") || schemaTypes.has("class") || schemaTypes.has("classSection"),
     staleTime: 60_000,
   });
   const { data: classes = [] } = useQuery({
@@ -374,7 +388,7 @@ export const ReportEngineView = ({
         programId: effectiveProgramId || undefined,
         departmentId: filters.departmentId || undefined,
       }).then((r) => toArray(r)),
-    enabled: schemaTypes.has("class") || schemaTypes.has("section"),
+    enabled: schemaTypes.has("class") || schemaTypes.has("section") || schemaTypes.has("classSection"),
     staleTime: 60_000,
   });
   const { data: sections = [] } = useQuery({
@@ -384,7 +398,7 @@ export const ReportEngineView = ({
         classId: effectiveClassId || undefined,
         programId: effectiveProgramId || undefined,
       }).then((r) => toArray(r)),
-    enabled: schemaTypes.has("section"),
+    enabled: schemaTypes.has("section") || schemaTypes.has("classSection"),
     staleTime: 60_000,
   });
   const { data: subjects = [] } = useQuery({
@@ -425,12 +439,18 @@ export const ReportEngineView = ({
     enabled: schemaTypes.has("teacher"),
     staleTime: 60_000,
   });
+  const isAdmissionsModule = useMemo(() => {
+    const cat = payload?.report?.categoryKey || payload?.report?.module || "";
+    return /admissions|front office|students/i.test(cat) || String(reportKey || "").startsWith("admissions-") || String(reportKey || "").startsWith("students-");
+  }, [payload?.report?.categoryKey, payload?.report?.module, reportKey]);
+
   const { data: staffList = [] } = useQuery({
-    queryKey: ["ref-staff", filters.departmentId || ""],
+    queryKey: ["ref-staff", filters.departmentId || "", isAdmissionsModule],
     queryFn: () =>
-      getAllStaff(filters.departmentId ? { departmentId: filters.departmentId } : {}).then((r) =>
-        toArray(r, "staff")
-      ),
+      getAllStaff({
+        ...(filters.departmentId ? { departmentId: filters.departmentId } : {}),
+        ...(isAdmissionsModule ? { isNonTeaching: true, status: "ACTIVE" } : {}),
+      }).then((r) => toArray(r, "staff")),
     enabled: schemaTypes.has("staff") || schemaTypes.has("cashier"),
     staleTime: 60_000,
   });
@@ -456,18 +476,18 @@ export const ReportEngineView = ({
     queryKey: [
       "ref-student-search",
       studentQuery,
-      effectiveSessionId || "",
-      effectiveProgramId || "",
-      effectiveClassId || "",
-      filters.sectionId || "",
+      schemaTypes.has("session") ? (effectiveSessionId || "") : "",
+      schemaTypes.has("program") ? (effectiveProgramId || "") : "",
+      schemaTypes.has("class") ? (effectiveClassId || "") : "",
+      schemaTypes.has("section") ? (filters.sectionId || "") : "",
     ],
     queryFn: () =>
       searchStudents(studentQuery, {
-        sessionId: effectiveSessionId || undefined,
-        programId: effectiveProgramId || undefined,
-        classId: effectiveClassId || undefined,
-        sectionId: filters.sectionId || undefined,
-        limit: 25,
+        sessionId: schemaTypes.has("session") ? (effectiveSessionId || undefined) : undefined,
+        programId: schemaTypes.has("program") ? (effectiveProgramId || undefined) : undefined,
+        classId: schemaTypes.has("class") ? (effectiveClassId || undefined) : undefined,
+        sectionId: schemaTypes.has("section") ? (filters.sectionId || undefined) : undefined,
+        limit: 30,
       }).then((r) => toArray(r, "students")),
     enabled: schemaTypes.has("student"),
     staleTime: 30_000,
@@ -550,6 +570,38 @@ export const ReportEngineView = ({
     const extraOpts = payload?.rawExtra?.filterOptions?.[f.key];
     if (Array.isArray(extraOpts)) return extraOpts;
     switch (resolveFilterKind(f)) {
+      case "classSection": {
+        const list = [];
+        sections.forEach((sec) => {
+          const cls = classes.find((c) => getId(c) === (getId(sec.classId) || String(sec.classId)));
+          const prg = programs.find((p) => getId(p) === (getId(cls?.programId) || getId(sec.programId)));
+          const pName = prg?.name || "Program";
+          const cName = cls?.name || "Class";
+          const sName = sec.name || "Section";
+          list.push({
+            value: `sec:${getId(sec)}`,
+            label: `${pName} - ${cName} - ${sName}`,
+            keywords: `${pName} ${cName} ${sName}`,
+          });
+        });
+        classes.forEach((cls) => {
+          const prg = programs.find((p) => getId(p) === (getId(cls.programId) || String(cls.programId)));
+          const pName = prg?.name || "Program";
+          list.push({
+            value: `cls:${getId(cls)}`,
+            label: `${pName} - ${cls.name} (All Sections)`,
+            keywords: `${pName} ${cls.name}`,
+          });
+        });
+        programs.forEach((prg) => {
+          list.push({
+            value: `prg:${getId(prg)}`,
+            label: `${prg.name} (All Classes)`,
+            keywords: prg.name,
+          });
+        });
+        return list;
+      }
       case "session":
         return sessions.map((s) => ({ value: getId(s), label: s.name }));
       case "program":
@@ -635,19 +687,21 @@ export const ReportEngineView = ({
           <Input
             type="text"
             value={studentQuery}
-            placeholder="Search student name / ID..."
+            placeholder="Type name, roll #, guardian..."
             onChange={(e) => setStudentQuery(e.target.value)}
             className="h-8 text-xs"
           />
           <Select
-            value={val || "all"}
-            onValueChange={(v) => setFilterValue(f.key, v === "all" ? "" : v)}
+            value={val || "none"}
+            onValueChange={(v) => setFilterValue(f.key, v === "none" ? "" : v)}
           >
             <SelectTrigger className="h-8 text-xs">
-              <SelectValue placeholder="Select student" />
+              <SelectValue placeholder="Select student from results" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">Default / First Matching</SelectItem>
+              <SelectItem value="none" disabled>
+                {studentMatches.length > 0 ? "Select student..." : "Type above to search"}
+              </SelectItem>
               {studentMatches.map((s) => (
                 <SelectItem key={getId(s)} value={getId(s)}>
                   {s.rollNumber ? `${s.rollNumber} — ` : ""}{[s.fName, s.lName].filter(Boolean).join(" ") || s.name}
@@ -752,29 +806,41 @@ export const ReportEngineView = ({
   const insight = payload?.insight || {};
   const charts = payload?.charts || [];
   const secondaryTables = payload?.secondaryTables || [];
-  const reportActions = rep.inlineActions || [];
+  const reportActions = (rep.inlineActions || []).filter(
+    (a) => a.key !== "save-grade-scheme" && a.label?.toLowerCase() !== "grading setup"
+  );
 
   return (
     <div className="space-y-4">
-      {/* Branded Concordia Report Header (#F7941E Orange + White) */}
-      <Card className="overflow-hidden border-[#F7941E]/30 shadow-sm">
-        <div className="h-2 bg-[#F7941E]" />
+      {/* Top Back button when report is opened */}
+      {onBack && (
+        <div className="flex items-center justify-between pb-1">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onBack}
+            className="h-8 text-xs gap-1.5 border-border text-foreground hover:bg-muted/50 hover:text-foreground font-medium cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            Back to Reports
+          </Button>
+        </div>
+      )}
+
+      {/* Report Header */}
+      <Card className="overflow-hidden border-border shadow-sm">
         <CardHeader className="pb-3 bg-white">
           <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3">
             <div>
-              <div className="text-[11px] font-bold tracking-wider uppercase text-[#F7941E]">
-                {meta.brandTitle || "CONCORDIA COLLEGE PESHAWAR | ERP REPORT CENTRE"}
-              </div>
               <CardTitle className="text-xl font-bold text-slate-900 mt-0.5">
                 {rep.title || "Loading report..."}
               </CardTitle>
               <p className="text-xs text-slate-500 mt-1">
                 {rep.module || ""}
                 {meta.sessionLabel ? ` • ${meta.sessionLabel}` : ""}
-                {rep.pageNumber ? ` • Template #${rep.pageNumber}` : ""}
               </p>
               {rep.purpose ? (
-                <div className="mt-2.5 text-xs bg-orange-50/70 border-l-4 border-[#F7941E] px-3 py-1.5 text-slate-700 rounded-r">
+                <div className="mt-2.5 text-xs bg-primary/5 border-l-4 border-l-primary px-3 py-1.5 text-slate-700 rounded-r">
                   <span className="font-semibold text-slate-900">Purpose: </span>
                   {rep.purpose}
                 </div>
@@ -786,17 +852,17 @@ export const ReportEngineView = ({
               <Button
                 variant="outline"
                 size="sm"
-                className="h-8 text-xs gap-1.5 border-[#F7941E]/40 hover:bg-orange-50"
+                className="h-8 text-xs gap-1.5 border-primary/30 text-foreground hover:bg-primary/10 hover:text-primary"
                 disabled={isLoading || !payload}
                 onClick={() => printOrExportPdfReport(payload, { format: "PDF", toast })}
               >
-                <FileDown className="w-3.5 h-3.5 text-[#F7941E]" />
+                <FileDown className="w-3.5 h-3.5 text-primary" />
                 Export PDF
               </Button>
               <Button
                 variant="outline"
                 size="sm"
-                className="h-8 text-xs gap-1.5 border-emerald-300 hover:bg-emerald-50"
+                className="h-8 text-xs gap-1.5 border-emerald-300 text-foreground hover:bg-emerald-50 hover:text-emerald-900"
                 disabled={isLoading || !payload}
                 onClick={() => exportReportWorkbook(payload, { extraSheets, toast })}
               >
@@ -806,7 +872,7 @@ export const ReportEngineView = ({
               <Button
                 variant="outline"
                 size="sm"
-                className="h-8 text-xs gap-1.5"
+                className="h-8 text-xs gap-1.5 border-border text-foreground hover:bg-muted/50 hover:text-foreground"
                 disabled={isLoading || !payload}
                 onClick={() => printOrExportPdfReport(payload, { format: "PRINT", toast })}
               >
@@ -820,7 +886,7 @@ export const ReportEngineView = ({
         {/* Filter Bar + Report-level Inline Action Buttons */}
         <CardContent className="pt-0 pb-4 space-y-3 bg-white">
           {((rep.filterSchema || []).length > 0 || reportActions.filter((a) => a.scope !== "row").length > 0) && (
-            <div className="p-3 rounded-lg border border-orange-100 bg-orange-50/30 space-y-3">
+            <div className="p-3 rounded-lg border border-primary/20 bg-primary/5 space-y-3">
               {(rep.filterSchema || []).length > 0 && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   {(rep.filterSchema || []).map((f) => (
@@ -845,12 +911,12 @@ export const ReportEngineView = ({
                       size="sm"
                       onClick={applyFilters}
                       disabled={isFetching}
-                      className="h-8 bg-[#F7941E] hover:bg-[#e08212] text-white text-xs gap-1.5"
+                      className="h-8 bg-primary hover:bg-primary/90 text-primary-foreground text-xs gap-1.5"
                     >
                       {isFetching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
                       Apply Filters
                     </Button>
-                    <Button variant="ghost" size="sm" onClick={resetFilters} className="h-8 text-xs gap-1">
+                    <Button variant="ghost" size="sm" onClick={resetFilters} className="h-8 text-xs gap-1 text-muted-foreground hover:bg-muted/50 hover:text-foreground">
                       <RefreshCw className="w-3 h-3" /> Reset
                     </Button>
                   </div>
@@ -867,7 +933,7 @@ export const ReportEngineView = ({
                           key={resolveActionKey(act) || act.label}
                           size="sm"
                           variant="outline"
-                          className="h-8 text-xs gap-1 border-orange-300 text-orange-800 hover:bg-orange-100"
+                          className="h-8 text-xs gap-1 border-primary/30 text-primary hover:bg-primary/10 hover:text-primary font-medium"
                           onClick={() => openActionDialog(act, null)}
                         >
                           <Wrench className="w-3 h-3" />
@@ -882,17 +948,17 @@ export const ReportEngineView = ({
 
           {/* FILTER | SELECTED VALUE strip matching PDF template */}
           {(rep.selectedFilters || []).length > 0 && !compact && (
-            <div className="overflow-x-auto rounded border border-orange-100">
+            <div className="overflow-x-auto rounded border border-primary/20">
               <table className="w-full text-xs">
                 <thead>
-                  <tr className="bg-[#F7941E] text-white">
+                  <tr className="bg-primary text-primary-foreground">
                     <th className="text-left px-3 py-1.5 font-semibold w-1/3">FILTER</th>
                     <th className="text-left px-3 py-1.5 font-semibold">SELECTED VALUE</th>
                   </tr>
                 </thead>
                 <tbody>
                   {rep.selectedFilters.map((sf, i) => (
-                    <tr key={`${sf.label}-${i}`} className="border-t border-orange-50 odd:bg-orange-50/20">
+                    <tr key={`${sf.label}-${i}`} className="border-t border-primary/10 odd:bg-primary/5">
                       <td className="px-3 py-1 font-medium text-slate-700">{sf.label}</td>
                       <td className="px-3 py-1 text-slate-600">{sf.value}</td>
                     </tr>
@@ -907,7 +973,7 @@ export const ReportEngineView = ({
       {isLoading ? (
         <Card>
           <CardContent className="py-16 flex flex-col items-center justify-center text-muted-foreground gap-2">
-            <Loader2 className="w-6 h-6 animate-spin text-[#F7941E]" />
+            <Loader2 className="w-6 h-6 animate-spin text-primary" />
             <span className="text-sm">Compiling report data...</span>
           </CardContent>
         </Card>
@@ -916,21 +982,23 @@ export const ReportEngineView = ({
           {/* AT-A-GLANCE SUMMARY (4 KPI Cards) */}
           {kpis.length > 0 && (
             <div>
-              <div className="text-[11px] font-bold tracking-wider uppercase text-orange-700 mb-2">
+              <div className="text-[11px] font-bold tracking-wider uppercase text-primary mb-2">
                 AT-A-GLANCE SUMMARY
               </div>
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                 {kpis.slice(0, 4).map((kpi, idx) => (
                   <Card
                     key={`${kpi.label}-${idx}`}
-                    className={`border-t-4 border-t-[#F7941E] shadow-sm ${
-                      kpi.drilldownKey && onDrillDown ? "cursor-pointer hover:bg-orange-50/30 transition" : ""
-                    }`}
-                    onClick={() => kpi.drilldownKey && onDrillDown?.(kpi.drilldownKey, kpi.drilldownFilters || {})}
+                    className="border-t-2 border-t-primary shadow-xs"
                   >
-                    <CardContent className="p-4">
-                      <div className="text-2xl font-bold text-slate-900">{kpi.value}</div>
-                      <div className="text-xs text-slate-500 mt-1">{kpi.label}</div>
+                    <CardContent className="p-3 py-2.5">
+                      <div className="text-lg sm:text-xl font-bold text-foreground">{kpi.value}</div>
+                      <div className="text-xs text-muted-foreground mt-0.5">{kpi.label}</div>
+                      {(kpi.subtitle || kpi.subtext) && (
+                        <div className="text-[10px] text-muted-foreground mt-1 leading-snug line-clamp-2">
+                          {kpi.subtitle || kpi.subtext}
+                        </div>
+                      )}
                     </CardContent>
                   </Card>
                 ))}
@@ -943,6 +1011,9 @@ export const ReportEngineView = ({
             <div className={`grid grid-cols-1 ${charts.length > 1 ? "lg:grid-cols-2" : ""} gap-4`}>
               {charts.map((rawChart, idx) => {
                 const ch = normalizeChartSpec(rawChart);
+                const chartHeight = ch.height || (ch.compact ? 290 : 250);
+                const needsHorizontalScroll = Array.isArray(ch.data) && ch.data.length > 10;
+                const chartMinWidth = needsHorizontalScroll ? Math.max(680, ch.data.length * 52) : "100%";
                 return (
                   <ModernChartCard
                     key={`${ch.id || ch.title || "chart"}-${idx}`}
@@ -950,65 +1021,101 @@ export const ReportEngineView = ({
                     subtitle={ch.subtitle}
                     empty={ch.isEmpty}
                   >
-                    <div className="h-[240px] w-full min-w-0">
-                      <ResponsiveContainer width="100%" height={240} minWidth={0}>
-                        {ch.type === "pie" ? (
-                          <PieChart>
-                            <Pie
+                    <div className="w-full overflow-x-auto min-w-0 pb-1" style={{ height: chartHeight }}>
+                      <div style={{ minWidth: chartMinWidth, height: "100%" }}>
+                        <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                          {ch.type === "pie" ? (
+                            <PieChart>
+                              <Pie
+                                data={ch.data}
+                                dataKey={ch.dataKey}
+                                nameKey={ch.nameKey}
+                                outerRadius={80}
+                                label
+                              >
+                                {ch.data.map((entry, ci) => (
+                                  <Cell
+                                    key={ci}
+                                    fill={entry?.color || CHART_PALETTE[ci % CHART_PALETTE.length]}
+                                  />
+                                ))}
+                              </Pie>
+                              <Tooltip />
+                              <Legend verticalAlign="top" align="right" height={32} />
+                            </PieChart>
+                          ) : ch.type === "line" ? (
+                            <LineChart
                               data={ch.data}
-                              dataKey={ch.dataKey}
-                              nameKey={ch.nameKey}
-                              outerRadius={80}
-                              label
+                              margin={{ top: 10, right: 25, left: -10, bottom: ch.compact ? 65 : 20 }}
                             >
-                              {ch.data.map((entry, ci) => (
-                                <Cell
-                                  key={ci}
-                                  fill={entry?.color || CHART_PALETTE[ci % CHART_PALETTE.length]}
+                              <CartesianGrid strokeDasharray="3 3" />
+                              <XAxis
+                                dataKey={ch.xKey}
+                                tick={{ fontSize: 10 }}
+                                interval={0}
+                                angle={ch.compact ? -30 : 0}
+                                textAnchor={ch.compact ? "end" : "middle"}
+                                height={ch.compact ? 55 : 30}
+                                dx={ch.compact ? -4 : 0}
+                                dy={ch.compact ? 4 : 0}
+                              />
+                              <YAxis tick={{ fontSize: 11 }} />
+                              <Tooltip />
+                              <Legend verticalAlign="top" align="right" height={32} />
+                              {ch.series.map((s) => (
+                                <Line
+                                  key={s.dataKey}
+                                  type="monotone"
+                                  dataKey={s.dataKey}
+                                  name={s.label}
+                                  stroke={s.color}
+                                  strokeWidth={2}
+                                  dot={{ r: 3 }}
                                 />
                               ))}
-                            </Pie>
-                            <Tooltip />
-                            <Legend />
-                          </PieChart>
-                        ) : ch.type === "line" ? (
-                          <LineChart data={ch.data}>
-                            <CartesianGrid strokeDasharray="3 3" />
-                            <XAxis dataKey={ch.xKey} tick={{ fontSize: 11 }} />
-                            <YAxis tick={{ fontSize: 11 }} />
-                            <Tooltip />
-                            <Legend />
-                            {ch.series.map((s) => (
-                              <Line
-                                key={s.dataKey}
-                                type="monotone"
-                                dataKey={s.dataKey}
-                                name={s.label}
-                                stroke={s.color}
-                                strokeWidth={2}
-                                dot={{ r: 3 }}
+                            </LineChart>
+                          ) : (
+                            <BarChart
+                              data={ch.data}
+                              margin={{ top: 10, right: 25, left: -10, bottom: ch.compact ? 85 : 20 }}
+                            >
+                              <CartesianGrid strokeDasharray="3 3" />
+                              <XAxis
+                                dataKey={ch.xKey}
+                                tick={{ fontSize: 10 }}
+                                interval={0}
+                                angle={ch.compact ? -35 : 0}
+                                textAnchor={ch.compact ? "end" : "middle"}
+                                height={ch.compact ? 80 : 30}
+                                dx={ch.compact ? -6 : 0}
+                                dy={ch.compact ? 6 : 0}
+                                tickFormatter={(val) => {
+                                  if (typeof val !== "string") return val;
+                                  const shortened = val
+                                    .replace(/Pre-Engineering/gi, "Pre-Eng")
+                                    .replace(/Pre-Medical/gi, "Pre-Med")
+                                    .replace(/Computer Science/gi, "Comp Sci")
+                                    .replace(/1st year/gi, "1st Yr")
+                                    .replace(/2nd year/gi, "2nd Yr");
+                                  return shortened.length > 28 ? `${shortened.slice(0, 26)}…` : shortened;
+                                }}
                               />
-                            ))}
-                          </LineChart>
-                        ) : (
-                          <BarChart data={ch.data}>
-                            <CartesianGrid strokeDasharray="3 3" />
-                            <XAxis dataKey={ch.xKey} tick={{ fontSize: 11 }} />
-                            <YAxis tick={{ fontSize: 11 }} />
-                            <Tooltip />
-                            <Legend />
-                            {ch.series.map((s) => (
-                              <Bar
-                                key={s.dataKey}
-                                dataKey={s.dataKey}
-                                name={s.label}
-                                fill={s.color}
-                                radius={[4, 4, 0, 0]}
-                              />
-                            ))}
-                          </BarChart>
-                        )}
-                      </ResponsiveContainer>
+                              <YAxis tick={{ fontSize: 11 }} />
+                              <Tooltip />
+                              <Legend verticalAlign="top" align="right" height={32} />
+                              {ch.series.map((s) => (
+                                <Bar
+                                  key={s.dataKey}
+                                  dataKey={s.dataKey}
+                                  name={s.label}
+                                  fill={s.color}
+                                  radius={[4, 4, 0, 0]}
+                                />
+                              ))}
+                            </BarChart>
+                          )}
+                        </ResponsiveContainer>
+                      </div>
                     </div>
                   </ModernChartCard>
                 );
@@ -1023,7 +1130,7 @@ export const ReportEngineView = ({
           <Card className="shadow-sm">
             <CardHeader className="py-3 px-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b">
               <div className="flex items-center gap-2">
-                <span className="text-xs font-bold tracking-wider uppercase text-orange-700">
+                <span className="text-xs font-bold tracking-wider uppercase text-primary">
                   REPORT DETAILS
                 </span>
                 <Badge variant="secondary" className="text-[11px]">
@@ -1040,12 +1147,12 @@ export const ReportEngineView = ({
             <CardContent className="p-0 overflow-x-auto">
               <Table>
                 <TableHeader>
-                  <TableRow className="bg-[#F7941E] hover:bg-[#F7941E]">
+                  <TableRow className="bg-primary hover:bg-primary">
                     {visibleColumns.map((col) => (
                       <TableHead
                         key={col.key}
                         onClick={() => toggleSort(col.key)}
-                        className={`text-white font-semibold text-xs cursor-pointer select-none whitespace-nowrap ${
+                        className={`text-primary-foreground font-semibold text-xs cursor-pointer select-none whitespace-nowrap ${
                           col.align === "right" ? "text-right" : "text-left"
                         }`}
                       >
@@ -1056,7 +1163,7 @@ export const ReportEngineView = ({
                       </TableHead>
                     ))}
                     {reportActions.some((a) => a.scope === "row") && (
-                      <TableHead className="text-white font-semibold text-xs text-right">Action</TableHead>
+                      <TableHead className="text-primary-foreground font-semibold text-xs text-right">Action</TableHead>
                     )}
                   </TableRow>
                 </TableHeader>
@@ -1075,14 +1182,18 @@ export const ReportEngineView = ({
                       <TableRow
                         key={row.id || row._id || idx}
                         onClick={() => handleRowClick(row)}
-                        className={`${idx % 2 === 1 ? "bg-orange-50/20" : ""} ${
-                          row.drilldownKey ? "cursor-pointer hover:bg-orange-50/70" : ""
+                        className={`${idx % 2 === 1 ? "bg-primary/5" : ""} ${
+                          row.drilldownKey ? "cursor-pointer hover:bg-primary/10" : ""
                         }`}
                       >
                         {visibleColumns.map((col) => (
                           <TableCell
                             key={col.key}
-                            className={`text-xs py-2 whitespace-nowrap ${
+                            className={`text-xs py-2 ${
+                              typeof row[col.key] === "string" && row[col.key].includes("\n")
+                                ? "whitespace-pre-line leading-snug"
+                                : "whitespace-nowrap"
+                            } ${
                               col.align === "right" ? "text-right font-medium" : "text-left"
                             }`}
                           >
@@ -1101,15 +1212,31 @@ export const ReportEngineView = ({
                                 const isDisabled =
                                   Boolean(row.actionDisabled) ||
                                   (Array.isArray(row.disabledActions) && row.disabledActions.includes(actKey));
+                                const isNavigate =
+                                  act.type === "navigate" ||
+                                  actKey === "navigate-to-inquiry" ||
+                                  act.actionType === "navigate";
                                 return (
                                   <Button
                                     key={actKey || act.label}
                                     size="sm"
                                     variant="outline"
                                     disabled={isDisabled}
-                                    className="h-7 px-2 text-[11px] border-orange-300 text-orange-800 hover:bg-orange-100 disabled:opacity-40"
-                                    onClick={() => openActionDialog(act, row)}
+                                    className="h-7 px-2 text-[11px] border-primary/30 text-primary hover:bg-primary/10 hover:text-primary font-medium disabled:opacity-40 inline-flex items-center gap-1"
+                                    onClick={() => {
+                                      if (isNavigate) {
+                                        const targetPath =
+                                          row?.actionContext?.navigatePath ||
+                                          (row?.actionContext?.inquiryId
+                                            ? `/front-office/inquiry?inquiryId=${row.actionContext.inquiryId}&search=${encodeURIComponent(row.applicantName || row.studentName || row.actionContext.studentName || "")}`
+                                            : act.path || "/front-office/inquiry");
+                                        navigate(targetPath);
+                                        return;
+                                      }
+                                      openActionDialog(act, row);
+                                    }}
                                   >
+                                    {isNavigate && <ExternalLink className="w-3 h-3" />}
                                     {act.label}
                                   </Button>
                                 );
@@ -1120,7 +1247,7 @@ export const ReportEngineView = ({
                     ))
                   )}
                   {payload?.totalsRow && (
-                    <TableRow className="bg-orange-100/80 font-bold border-t-2 border-[#F7941E]">
+                    <TableRow className="bg-primary/10 font-bold border-t-2 border-primary">
                       {visibleColumns.map((col) => (
                         <TableCell
                           key={col.key}
@@ -1169,15 +1296,38 @@ export const ReportEngineView = ({
                         </TableCell>
                       </TableRow>
                     ) : (
-                      st.rows.map((r, ri) => (
-                        <TableRow key={ri}>
-                          {(st.columns || []).map((c) => (
-                            <TableCell key={c.key} className={`text-xs py-1.5 ${c.align === "right" ? "text-right" : "text-left"}`}>
-                              {r[c.key] ?? "—"}
-                            </TableCell>
-                          ))}
-                        </TableRow>
-                      ))
+                      <>
+                        {st.rows.map((r, ri) => (
+                          <TableRow key={ri}>
+                            {(st.columns || []).map((c) => (
+                              <TableCell
+                                key={c.key}
+                                className={`text-xs py-1.5 ${
+                                  typeof r[c.key] === "string" && r[c.key].includes("\n")
+                                    ? "whitespace-pre-line leading-tight"
+                                    : ""
+                                } ${c.align === "right" ? "text-right" : "text-left"}`}
+                              >
+                                {r[c.key] ?? "—"}
+                              </TableCell>
+                            ))}
+                          </TableRow>
+                        ))}
+                        {st.totalsRow && (
+                          <TableRow className="border-t-2 border-primary/20 bg-primary/5 font-bold">
+                            {(st.columns || []).map((c) => (
+                              <TableCell
+                                key={c.key}
+                                className={`text-xs py-2 font-bold ${
+                                  c.align === "right" ? "text-right font-bold" : "text-left font-bold"
+                                }`}
+                              >
+                                {st.totalsRow[c.key] ?? ""}
+                              </TableCell>
+                            ))}
+                          </TableRow>
+                        )}
+                      </>
                     )}
                   </TableBody>
                 </Table>
@@ -1187,29 +1337,20 @@ export const ReportEngineView = ({
 
           {/* MANAGEMENT INSIGHT / EXCEPTIONS */}
           {insight?.message && (
-            <div className="rounded-lg border border-orange-200 border-l-4 border-l-[#F7941E] bg-amber-50/90 p-3.5 text-xs text-amber-950 flex items-start gap-2.5">
+            <div className="rounded-lg border border-primary/20 border-l-4 border-l-primary bg-primary/5 p-3.5 text-xs text-slate-800 flex items-start gap-2.5">
               {insight.severity === "warning" ? (
-                <AlertTriangle className="w-4 h-4 text-[#F7941E] shrink-0 mt-0.5" />
+                <AlertTriangle className="w-4 h-4 text-primary shrink-0 mt-0.5" />
               ) : (
-                <Info className="w-4 h-4 text-[#F7941E] shrink-0 mt-0.5" />
+                <Info className="w-4 h-4 text-primary shrink-0 mt-0.5" />
               )}
               <div>
-                <div className="font-bold uppercase tracking-wider text-[10px] text-orange-800 mb-0.5">
+                <div className="font-bold uppercase tracking-wider text-[10px] text-primary mb-0.5">
                   MANAGEMENT INSIGHT / EXCEPTIONS
                 </div>
                 <p className="leading-relaxed">{insight.message}</p>
               </div>
             </div>
           )}
-
-          {/* Footer metadata */}
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[11px] text-slate-500 pt-1 px-1">
-            <span>
-              Generated on {meta.generatedAt ? new Date(meta.generatedAt).toLocaleString() : ""} | Generated by:{" "}
-              {meta.generatedBy || "Administrator"}
-            </span>
-            <span>{meta.disclaimer || "Confidential — for authorized institutional use only"}</span>
-          </div>
         </>
       )}
 
@@ -1262,7 +1403,7 @@ export const ReportEngineView = ({
               Cancel
             </Button>
             <Button
-              className="bg-[#F7941E] hover:bg-[#e08212] text-white"
+              className="bg-primary hover:bg-primary/90 text-primary-foreground"
               disabled={actionMutation.isPending}
               onClick={() =>
                 actionMutation.mutate({

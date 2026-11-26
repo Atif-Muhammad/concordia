@@ -2,20 +2,25 @@ const {
   FrontOfficeInquiry,
   FrontOfficeVisitor,
   FrontOfficeComplaint,
-  FrontOfficeContact
+  FrontOfficeContact,
+  Staff
 } = require('../models');
 
 class FrontOfficeService {
   // Inquiries
-  async getInquiries({ programInterest, page = 1, limit = 15 }) {
+  async getInquiries({ programInterest, sessionId, inquiryType, assignedOfficerId, page = 1, limit = 15 }) {
     const filter = {};
-    if (programInterest) filter.programInterest = programInterest;
+    if (programInterest && programInterest !== 'all') filter.programInterest = programInterest;
+    if (sessionId && sessionId !== 'all') filter.sessionId = sessionId;
+    if (inquiryType && inquiryType !== 'all') filter.inquiryType = inquiryType;
+    if (assignedOfficerId && assignedOfficerId !== 'all') filter.assignedOfficerId = assignedOfficerId;
 
     const skip = (page - 1) * limit;
     const total = await FrontOfficeInquiry.countDocuments(filter);
     const data = await FrontOfficeInquiry.find(filter)
       .populate('programInterest')
       .populate('sessionId')
+      .populate('assignedOfficerId', 'name staffId')
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(Number(limit));
@@ -29,7 +34,7 @@ class FrontOfficeService {
     };
   }
 
-  _sanitizeInquiryPayload(data) {
+  async _sanitizeInquiryPayload(data) {
     const payload = { ...data };
     if (!payload.programInterest) {
       delete payload.programInterest;
@@ -49,16 +54,29 @@ class FrontOfficeService {
     if (!Array.isArray(payload.followUps)) {
       delete payload.followUps;
     }
+
+    if (payload.assignedOfficerId && payload.assignedOfficerId !== 'none' && payload.assignedOfficerId !== '') {
+      if (!payload.assignedOfficerName) {
+        try {
+          const officer = await Staff.findById(payload.assignedOfficerId).select('name staffId');
+          if (officer) payload.assignedOfficerName = officer.name;
+        } catch (e) {}
+      }
+    } else if (payload.assignedOfficerId === '' || payload.assignedOfficerId === 'none' || payload.assignedOfficerId === null) {
+      payload.assignedOfficerId = null;
+      payload.assignedOfficerName = '';
+    }
+
     return payload;
   }
 
   async createInquiry(data) {
-    const sanitized = this._sanitizeInquiryPayload(data);
+    const sanitized = await this._sanitizeInquiryPayload(data);
     return FrontOfficeInquiry.create(sanitized);
   }
 
   async updateInquiry(id, data) {
-    const sanitized = this._sanitizeInquiryPayload(data);
+    const sanitized = await this._sanitizeInquiryPayload(data);
     return FrontOfficeInquiry.findByIdAndUpdate(id, sanitized, { new: true });
   }
 

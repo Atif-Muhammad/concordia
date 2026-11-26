@@ -51,7 +51,7 @@ export const MODULE_REPORT_LISTS = {
   Students: [
     {
       key: "students-master-register",
-      title: "Master Student Register",
+      title: "Student admission and withdrawl register",
       description: "Combined filtered directory across sessions, programs, classes, and gender.",
       icon: Users,
       badge: "#7",
@@ -213,13 +213,6 @@ export const MODULE_REPORT_LISTS = {
       description: "Student counts across configurable Grade Scheme bands.",
       icon: Layers,
       badge: "#25",
-    },
-    {
-      key: "exam-marks-verification",
-      title: "Marks Entry & Verification Status",
-      description: "Monitor expected, entered, missing, verified marks & result locks.",
-      icon: CheckSquare,
-      badge: "#26",
     },
     {
       key: "exam-attendance-absenteeism",

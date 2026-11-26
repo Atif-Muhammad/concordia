@@ -34,6 +34,7 @@ import { useToast } from "@/hooks/use-toast";
 import { getFeeStructures, getLatestRollNumbersBatch } from "@/services/api";
 import { getAllStaff } from "../../../config/apis";
 import { resolveFileUrl } from "@/lib/utils";
+import { getRequiredDocumentsForLevel } from "@/pages/students/studentDocumentUtils";
 
 const extractId = (val) => {
     if (!val) return "";
@@ -275,6 +276,10 @@ const StudentForm = ({
         if (!pId || !Array.isArray(programs)) return null;
         return programs.find(p => extractId(p) === pId) || null;
     }, [programs, formData.programId]);
+
+    const activeRequiredDocuments = useMemo(() => {
+        return getRequiredDocumentsForLevel(selectedProgram?.level, selectedProgram?.name);
+    }, [selectedProgram]);
 
     const availableClasses = useMemo(() => {
         if (selectedProgram?.classes && Array.isArray(selectedProgram.classes) && selectedProgram.classes.length > 0) {
@@ -1512,35 +1517,43 @@ const StudentForm = ({
             </div>
 
             {/* DOCUMENTS */}
-            <div className="mt-4 pt-6 border-t">
-                <Label className="text-lg font-semibold text-primary mb-4 block">Required Documents</Label>
-                <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mt-2">
-                    {[
-                        { key: "formB", label: "Form B / Domicile" },
-                        { key: "pictures", label: "4 Passport Size Pictures" },
-                        { key: "dmcMatric", label: "DMC Matric" },
-                        { key: "dmcIntermediate", label: "DMC Intermediate" },
-                        { key: "fatherCnic", label: "Father CNIC" },
-                        { key: "migration", label: "Migration (if from other board)" },
-                        { key: "affidavit", label: "Affidavit" },
-                        { key: "admissionForm", label: "Admission Form" },
-                    ].map((doc) => (
-                        <div
-                            key={doc.key}
-                            onClick={() => toggleDocument(doc.key)}
-                            className={`cursor-pointer rounded-lg border p-3 text-sm font-medium flex items-center justify-center transition-all ${formData.documents?.[doc.key]
-                                ? "bg-primary text-white border-primary shadow-sm"
-                                : "border-gray-300 hover:bg-gray-100 text-gray-700"
+            <div className="mt-4 pt-4 border-t">
+                <div className="flex items-center justify-between mb-3">
+                    <Label className="text-base font-semibold text-primary block">
+                        Required Documents ({activeRequiredDocuments.length})
+                    </Label>
+                    {selectedProgram?.level && (
+                        <span className="text-xs text-muted-foreground font-medium bg-muted/60 px-2 py-0.5 rounded border">
+                            Level: {selectedProgram.level}
+                        </span>
+                    )}
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5">
+                    {activeRequiredDocuments.map((doc) => {
+                        const isChecked = !!formData.documents?.[doc.key];
+                        return (
+                            <div
+                                key={doc.key}
+                                onClick={() => toggleDocument(doc.key)}
+                                className={`cursor-pointer rounded-lg border p-2.5 sm:p-3 text-xs sm:text-sm font-medium flex items-center justify-between transition-all select-none ${
+                                    isChecked
+                                        ? "bg-primary text-white border-primary shadow-sm"
+                                        : "border-gray-300 hover:bg-gray-100 text-gray-700 bg-white"
                                 }`}
-                        >
-                            {doc.label}
-                            {formData.documents?.[doc.key] && <Check className="w-4 h-4 ml-2" />}
-                        </div>
-                    ))}
+                            >
+                                <span className="truncate pr-1">{doc.label}</span>
+                                {isChecked ? (
+                                    <Check className="w-4 h-4 ml-1.5 shrink-0" />
+                                ) : (
+                                    <span className="w-4 h-4 ml-1.5 shrink-0 rounded-full border border-gray-300" />
+                                )}
+                            </div>
+                        );
+                    })}
                 </div>
             </div>
 
-            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-4 sm:pt-6 border-t mt-6 shrink-0">
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-3 sm:pt-4 border-t mt-4 shrink-0">
                 <Button variant="outline" onClick={onCancel} disabled={isSubmitting} className="w-full sm:w-auto">Cancel</Button>
                 <Button onClick={internalSubmit} disabled={isSubmitting} className="w-full sm:w-auto">
                     {isSubmitting && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}

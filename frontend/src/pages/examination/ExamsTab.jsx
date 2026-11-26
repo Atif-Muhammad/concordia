@@ -65,6 +65,7 @@ import {
   getSubjectsForClassWithAssignments,
   getAcademicSessions,
   getTeacherClasses,
+  getGradeSchemes,
 } from "../../../config/apis";
 import { hasExplicitModuleAccess, isDualRoleStaff } from "@/lib/navigation.jsx";
 import { extractId } from "@/lib/utils.jsx";
@@ -81,7 +82,6 @@ export function ExamsTab() {
   const [examDateFilter, setExamDateFilter] = useState("");
   const [examSessionFilter, setExamSessionFilter] = useState("");
   const [showExamsFilters, setShowExamsFilters] = useState(true);
-  const [showAllSubjectsInSchedule, setShowAllSubjectsInSchedule] = useState(false);
   const sessionInitializedRef = React.useRef(false);
 
   const [examDialog, setExamDialog] = useState(false);
@@ -213,7 +213,7 @@ export function ExamsTab() {
     }
 
     const baseList =
-      classList.length > 0 && !showAllSubjectsInSchedule
+      classList.length > 0
         ? classList
         : (allSubjects || []).map((s) => {
             const sId = extractId(s.id || s._id);
@@ -240,7 +240,7 @@ export function ExamsTab() {
     });
 
     return result;
-  }, [classAssignedSubjects, allSubjects, examForm.classId, showAllSubjectsInSchedule, examForm.schedule]);
+  }, [classAssignedSubjects, allSubjects, examForm.classId, examForm.schedule]);
 
   const availableClasses = isTeacher
     ? teacherClassMappings
@@ -257,6 +257,70 @@ export function ExamsTab() {
     : examProgramFilter
     ? classesData.filter((c) => extractId(c.programId || c.program) === examProgramFilter)
     : classesData;
+
+  const selectedProgramId =
+    examForm.program ||
+    extractId(
+      classesData.find((c) => extractId(c) === extractId(examForm.classId))?.programId
+    );
+
+  const selectedProgramObj =
+    programs.find((p) => extractId(p) === extractId(selectedProgramId)) ||
+    (editingExam && typeof editingExam.programId === "object"
+      ? editingExam.programId
+      : null);
+
+  const currentAcademicLevel =
+    selectedProgramObj?.level ||
+    (editingExam && typeof editingExam.programId === "object"
+      ? editingExam.programId.level
+      : null);
+
+  const {
+    data: levelGradeSchemes = [],
+    isLoading: isLoadingGradeSchemes,
+    isFetching: isFetchingGradeSchemes,
+  } = useQuery({
+    queryKey: ["grade-schemes", currentAcademicLevel],
+    queryFn: () => getGradeSchemes({ level: currentAcademicLevel }),
+    enabled: Boolean(examDialog && currentAcademicLevel),
+  });
+
+  const appliedGradeScheme = React.useMemo(() => {
+    if (!currentAcademicLevel) {
+      return null;
+    }
+
+    if (editingExam?.gradeSchemeId) {
+      const explicitSchemeId = extractId(editingExam.gradeSchemeId);
+      const matchedExplicit = levelGradeSchemes.find(
+        (s) => extractId(s.id || s._id) === explicitSchemeId
+      );
+      if (matchedExplicit && matchedExplicit.level === currentAcademicLevel) {
+        return matchedExplicit;
+      }
+    }
+
+    const defaultScheme = levelGradeSchemes.find(
+      (s) => s.level === currentAcademicLevel && s.isDefault
+    );
+    if (defaultScheme) {
+      return defaultScheme;
+    }
+
+    return levelGradeSchemes.find((s) => s.level === currentAcademicLevel) || null;
+  }, [currentAcademicLevel, editingExam, levelGradeSchemes]);
+
+  const isSchemeUndergraduate = appliedGradeScheme?.level === "UNDERGRADUATE";
+  const currentPassPercentage = appliedGradeScheme?.passPercentage !== undefined && appliedGradeScheme?.passPercentage !== null
+    ? Number(appliedGradeScheme.passPercentage)
+    : null;
+  const sortedGradeBands = React.useMemo(() => {
+    if (!appliedGradeScheme?.bands) return [];
+    return [...appliedGradeScheme.bands].sort(
+      (a, b) => (b.minPct ?? 0) - (a.minPct ?? 0)
+    );
+  }, [appliedGradeScheme]);
 
   const createExamMutation = useMutation({
     mutationFn: createExamApi,
@@ -348,6 +412,25 @@ export function ExamsTab() {
     }
 
     const payload = {
+      ...(editingExam ? {
+        gradeSchemeId: appliedGradeScheme
+          ? extractId(appliedGradeScheme.id || appliedGradeScheme._id)
+          : (editingExam.gradeSchemeId ? extractId(editingExam.gradeSchemeId) : null),
+        passPercentage: appliedGradeScheme?.passPercentage !== undefined && appliedGradeScheme.passPercentage !== null
+          ? Number(appliedGradeScheme.passPercentage)
+          : (editingExam?.passPercentage ?? null),
+        resultLocked: editingExam.resultLocked,
+        publishedAt: editingExam.publishedAt,
+        publishedByName: editingExam.publishedByName,
+        supplEligibility: editingExam.supplEligibility,
+      } : {
+        gradeSchemeId: appliedGradeScheme
+          ? extractId(appliedGradeScheme.id || appliedGradeScheme._id)
+          : undefined,
+        passPercentage: appliedGradeScheme?.passPercentage !== undefined && appliedGradeScheme.passPercentage !== null
+          ? Number(appliedGradeScheme.passPercentage)
+          : null,
+      }),
       examName: examForm.examName.trim(),
       programId: extractId(examForm.program),
       classId: extractId(examForm.classId),
@@ -357,13 +440,20 @@ export function ExamsTab() {
       endDate: examForm.endDate ? examForm.endDate.split("T")[0] : "",
       type: examForm.type || "Final",
       description: examForm.description || "",
-      schedule: checkedSubjects.map((s) => ({
-        subjectId: extractId(s.subjectId),
-        date: s.date ? s.date.split("T")[0] : "",
-        startTime: s.startTime,
-        endTime: s.endTime,
-        totalMarks: Number(s.totalMarks) || 100,
-      })),
+      schedule: checkedSubjects.map((s) => {
+        const tot = Number(s.totalMarks) || 100;
+        const passMarks = s.passingMarks !== undefined && s.passingMarks !== null && s.passingMarks !== ''
+          ? Number(s.passingMarks)
+          : 0;
+        return {
+          subjectId: extractId(s.subjectId),
+          date: s.date ? s.date.split("T")[0] : "",
+          startTime: s.startTime,
+          endTime: s.endTime,
+          totalMarks: tot,
+          passingMarks: passMarks,
+        };
+      }),
     };
 
     if (editingExam) {
@@ -581,7 +671,7 @@ export function ExamsTab() {
             </DialogTrigger>
           )}
           <DialogContent
-            className="max-w-[95vw] w-full max-h-[90vh] overflow-y-auto"
+            className="w-full sm:w-[94dvw] lg:w-[92dvw] xl:w-[88dvw]"
             onPointerDownOutside={(e) => {
               if (isSubmitting) e.preventDefault();
             }}
@@ -591,140 +681,227 @@ export function ExamsTab() {
                 {editingExam ? "Edit Exam" : "Create New Exam"}
               </DialogTitle>
             </DialogHeader>
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 p-1 sm:p-2">
-              <div className="space-y-2">
-                <Label>Exam Name</Label>
-                <Input
-                  value={examForm.examName}
-                  onChange={(e) =>
-                    setExamForm({ ...examForm, examName: e.target.value })
-                  }
-                />
-              </div>
-              <div className="space-y-2">
-                <Label>Program *</Label>
-                <Select
-                  value={examForm.program}
-                  onValueChange={(value) => {
-                    setExamForm({ ...examForm, program: value, classId: "" });
-                  }}
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select program" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {programs?.map((program) => (
-                      <SelectItem
-                        key={extractId(program)}
-                        value={extractId(program)}
-                      >
-                        {program?.name} — {program?.department?.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 p-1 sm:p-2">
+              {/* Left Column: Exam Details Inputs */}
+              <div className="lg:col-span-7 xl:col-span-8 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3">
+                  <div className="sm:col-span-2 space-y-1.5">
+                    <Label className="text-xs font-semibold">Exam Name *</Label>
+                    <Input
+                      value={examForm.examName}
+                      onChange={(e) =>
+                        setExamForm({ ...examForm, examName: e.target.value })
+                      }
+                      className="h-8 text-xs"
+                      placeholder="e.g. Midterm Examination 2026"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold">Program *</Label>
+                    <Select
+                      value={examForm.program}
+                      onValueChange={(value) => {
+                        setExamForm({ ...examForm, program: value, classId: "" });
+                      }}
+                    >
+                      <SelectTrigger className="h-8 text-xs">
+                        <SelectValue placeholder="Select program" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {programs?.map((program) => (
+                          <SelectItem
+                            key={extractId(program)}
+                            value={extractId(program)}
+                          >
+                            {program?.name} — {program?.department?.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold">Class *</Label>
+                    <Select
+                      value={examForm.classId}
+                      onValueChange={(value) => {
+                        setExamForm({ ...examForm, classId: value });
+                      }}
+                      disabled={!examForm.program}
+                    >
+                      <SelectTrigger className="h-8 text-xs">
+                        <SelectValue placeholder="Select class" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {availableClasses?.map((c) => (
+                          <SelectItem key={extractId(c)} value={extractId(c)}>
+                            {c?.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold">Session *</Label>
+                    <Select
+                      value={examForm.sessionId || ""}
+                      onValueChange={(value) => {
+                        const sel = sessions.find((s) => extractId(s) === value);
+                        setExamForm({
+                          ...examForm,
+                          sessionId: value,
+                          session: sel?.name || "",
+                        });
+                      }}
+                    >
+                      <SelectTrigger className="h-8 text-xs">
+                        <SelectValue placeholder="Select session" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {sessions.map((s) => (
+                          <SelectItem key={extractId(s)} value={extractId(s)}>
+                            {s.name}
+                            {s.isActive && " (Active)"}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold">Start Date *</Label>
+                    <Input
+                      type="date"
+                      value={formatDateForInput(examForm.startDate)}
+                      onChange={(e) =>
+                        setExamForm({ ...examForm, startDate: e.target.value })
+                      }
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold">End Date *</Label>
+                    <Input
+                      type="date"
+                      value={formatDateForInput(examForm.endDate)}
+                      onChange={(e) =>
+                        setExamForm({ ...examForm, endDate: e.target.value })
+                      }
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold">Exam Type</Label>
+                    <Select
+                      value={examForm.type}
+                      onValueChange={(value) =>
+                        setExamForm({ ...examForm, type: value })
+                      }
+                    >
+                      <SelectTrigger className="h-8 text-xs">
+                        <SelectValue placeholder="Select type" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="Midterm">Midterm</SelectItem>
+                        <SelectItem value="Final">Final</SelectItem>
+                        <SelectItem value="Quiz">Quiz</SelectItem>
+                        <SelectItem value="Class Test">Class Test</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="col-span-1 sm:col-span-2 md:col-span-4 space-y-1.5">
+                    <Label className="text-xs font-semibold">Description</Label>
+                    <Input
+                      value={examForm.description}
+                      onChange={(e) =>
+                        setExamForm({ ...examForm, description: e.target.value })
+                      }
+                      className="h-8 text-xs"
+                      placeholder="Optional exam description"
+                    />
+                  </div>
+                </div>
               </div>
 
-              <div className="space-y-2">
-                <Label>Class *</Label>
-                <Select
-                  value={examForm.classId}
-                  onValueChange={(value) => {
-                    setExamForm({ ...examForm, classId: value });
-                  }}
-                  disabled={!examForm.program}
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select class" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {availableClasses?.map((c) => (
-                      <SelectItem key={extractId(c)} value={extractId(c)}>
-                        {c?.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+              {/* Right Column: Grading System Small Table */}
+              <div className="lg:col-span-5 xl:col-span-4">
+                <div className="border rounded-lg bg-card p-3 shadow-2xs h-full flex flex-col justify-start">
+                  <div className="flex items-center justify-between pb-2 border-b">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-xs font-bold uppercase tracking-wider text-slate-800 shrink-0">
+                        Grading System
+                      </span>
+                      {appliedGradeScheme?.name && !isLoadingGradeSchemes && !isFetchingGradeSchemes && (
+                        <span className="text-[11px] text-muted-foreground font-medium truncate">
+                          ({appliedGradeScheme.name})
+                        </span>
+                      )}
+                    </div>
+                    {appliedGradeScheme?.passPercentage !== undefined && appliedGradeScheme.passPercentage !== null && !isLoadingGradeSchemes && !isFetchingGradeSchemes && (
+                      <Badge variant="outline" className="text-[11px] h-5 px-1.5 font-semibold text-emerald-700 bg-emerald-50 border-emerald-200 shrink-0">
+                        Pass: {appliedGradeScheme.passPercentage}%
+                      </Badge>
+                    )}
+                  </div>
 
-              <div className="space-y-2">
-                <Label>Session *</Label>
-                <Select
-                  value={examForm.sessionId || ""}
-                  onValueChange={(value) => {
-                    const sel = sessions.find((s) => extractId(s) === value);
-                    setExamForm({
-                      ...examForm,
-                      sessionId: value,
-                      session: sel?.name || "",
-                    });
-                  }}
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select session" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {sessions.map((s) => (
-                      <SelectItem key={extractId(s)} value={extractId(s)}>
-                        {s.name}
-                        {s.isActive && " (Active)"}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="space-y-2">
-                <Label>Start Date</Label>
-                <Input
-                  type="date"
-                  value={formatDateForInput(examForm.startDate)}
-                  onChange={(e) =>
-                    setExamForm({ ...examForm, startDate: e.target.value })
-                  }
-                />
-              </div>
-              <div className="space-y-2">
-                <Label>End Date</Label>
-                <Input
-                  type="date"
-                  value={formatDateForInput(examForm.endDate)}
-                  onChange={(e) =>
-                    setExamForm({ ...examForm, endDate: e.target.value })
-                  }
-                />
-              </div>
-              <div className="space-y-2">
-                <Label>Exam Type</Label>
-                <Select
-                  value={examForm.type}
-                  onValueChange={(value) =>
-                    setExamForm({ ...examForm, type: value })
-                  }
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select type" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="Midterm">Midterm</SelectItem>
-                    <SelectItem value="Final">Final</SelectItem>
-                    <SelectItem value="Quiz">Quiz</SelectItem>
-                    <SelectItem value="Class Test">Class Test</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-2 col-span-1 sm:col-span-2 md:col-span-4">
-                <Label>Description</Label>
-                <Input
-                  value={examForm.description}
-                  onChange={(e) =>
-                    setExamForm({ ...examForm, description: e.target.value })
-                  }
-                />
+                  {isLoadingGradeSchemes || isFetchingGradeSchemes ? (
+                    <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-muted-foreground text-xs min-h-[140px] space-y-2">
+                      <Loader2 className="w-5 h-5 text-primary animate-spin" />
+                      <span>Loading grading system...</span>
+                    </div>
+                  ) : appliedGradeScheme && sortedGradeBands.length > 0 ? (
+                    <div className="overflow-y-auto max-h-[160px] mt-2 border rounded">
+                      <Table className="text-xs">
+                        <TableHeader className="bg-muted/50 sticky top-0">
+                          <TableRow className="h-6">
+                            <TableHead className="h-6 py-1 px-2 font-bold text-center w-12">Grade</TableHead>
+                            <TableHead className="h-6 py-1 px-2 font-semibold text-center">Marks Range</TableHead>
+                            {isSchemeUndergraduate && (
+                              <TableHead className="h-6 py-1 px-2 font-semibold text-center w-12">GPA</TableHead>
+                            )}
+                            <TableHead className="h-6 py-1 px-2 font-semibold">Remarks</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {sortedGradeBands.map((band, idx) => (
+                            <TableRow key={idx} className="h-6 hover:bg-muted/30">
+                              <TableCell className="py-1 px-2 font-bold text-center text-xs">
+                                <span className={band.grade === "F" ? "text-red-600 font-extrabold" : "text-primary"}>
+                                  {band.grade}
+                                </span>
+                              </TableCell>
+                              <TableCell className="py-1 px-2 text-center font-mono text-[11px]">
+                                {band.minPct}% – {band.maxPct}%
+                              </TableCell>
+                              {isSchemeUndergraduate && (
+                                <TableCell className="py-1 px-2 text-center font-mono text-[11px]">
+                                  {band.gpa !== undefined && band.gpa !== null ? Number(band.gpa).toFixed(1) : "—"}
+                                </TableCell>
+                              )}
+                              <TableCell className="py-1 px-2 text-muted-foreground text-[11px] truncate max-w-[120px]">
+                                {band.interpretation || "—"}
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  ) : !examForm.program && !examForm.classId ? (
+                    <div className="flex-1 flex flex-col items-center justify-center p-4 text-center text-muted-foreground text-xs min-h-[140px]">
+                      Select a program or class to view grading system.
+                    </div>
+                  ) : (
+                    <div className="flex-1 flex flex-col items-center justify-center p-4 text-center text-muted-foreground text-xs min-h-[140px]">
+                      No grading scheme configured in database for this level.
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Schedule Section */}
-              <div className="col-span-1 sm:col-span-2 md:col-span-4 border-t pt-4">
+              <div className="col-span-full border-t pt-4">
                 <div className="flex items-center justify-between mb-2">
                   <div>
                     <h4 className="font-semibold">Exam Schedule</h4>
@@ -732,19 +909,6 @@ export function ExamsTab() {
                       Select subjects to include in this exam and set their dates and times.
                     </p>
                   </div>
-                  {examForm.classId && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="text-xs text-primary h-7"
-                      onClick={() => setShowAllSubjectsInSchedule((prev) => !prev)}
-                    >
-                      {showAllSubjectsInSchedule
-                        ? "Show Class Subjects Only"
-                        : "Show All Institute Subjects"}
-                    </Button>
-                  )}
                 </div>
 
                 {!examForm.classId ? (
@@ -757,7 +921,7 @@ export function ExamsTab() {
                   </div>
                 ) : examFormClassSubjects.length === 0 ? (
                   <div className="p-6 text-center border rounded-md text-muted-foreground text-sm">
-                    No subjects found for this class. You can switch to show all institute subjects using the toggle above.
+                    No subjects found for this class.
                   </div>
                 ) : (
                   <div className="border rounded-md max-h-[350px] overflow-y-auto overflow-x-auto">
@@ -770,6 +934,7 @@ export function ExamsTab() {
                           <TableHead>Start Time</TableHead>
                           <TableHead>End Time</TableHead>
                           <TableHead>Total Marks</TableHead>
+                          <TableHead className="w-32">Passing Marks</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -783,6 +948,7 @@ export function ExamsTab() {
                             endTime: "",
                             included: false,
                             totalMarks: 100,
+                            passingMarks: 0,
                           };
 
                           return (
@@ -810,6 +976,7 @@ export function ExamsTab() {
                                         endTime: "",
                                         included: !!checked,
                                         totalMarks: 100,
+                                        passingMarks: 0,
                                       });
                                     }
                                     setExamForm({
@@ -928,9 +1095,51 @@ export function ExamsTab() {
                               <TableCell>
                                 <Input
                                   type="number"
+                                  min="0"
                                   value={scheduleEntry.totalMarks ?? 100}
                                   disabled={!scheduleEntry.included}
+                                  className="no-spinners [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                   onChange={(e) => {
+                                    const newSchedule = [
+                                      ...(examForm.schedule || []),
+                                    ];
+                                    const index = newSchedule.findIndex(
+                                      (s) => extractId(s.subjectId) === subject.id
+                                    );
+                                    const totalVal = Math.max(0, Number(e.target.value) || 0);
+                                    if (index > -1) {
+                                      newSchedule[index] = {
+                                        ...newSchedule[index],
+                                        totalMarks: totalVal,
+                                      };
+                                    } else {
+                                      newSchedule.push({
+                                        subjectId: subject.id,
+                                        date: "",
+                                        startTime: "",
+                                        endTime: "",
+                                        included: true,
+                                        totalMarks: totalVal,
+                                        passingMarks: 0,
+                                      });
+                                    }
+                                    setExamForm({
+                                      ...examForm,
+                                      schedule: newSchedule,
+                                    });
+                                  }}
+                                />
+                              </TableCell>
+                              <TableCell>
+                                <Input
+                                  type="number"
+                                  min="0"
+                                  value={scheduleEntry.passingMarks !== undefined && scheduleEntry.passingMarks !== null ? scheduleEntry.passingMarks : ""}
+                                  disabled={!scheduleEntry.included}
+                                  className="h-8 w-20 text-center font-bold no-spinners"
+                                  placeholder="Pass"
+                                  onChange={(e) => {
+                                    const passVal = Math.max(0, Number(e.target.value) || 0);
                                     const newSchedule = [
                                       ...(examForm.schedule || []),
                                     ];
@@ -940,7 +1149,7 @@ export function ExamsTab() {
                                     if (index > -1) {
                                       newSchedule[index] = {
                                         ...newSchedule[index],
-                                        totalMarks: Number(e.target.value),
+                                        passingMarks: passVal,
                                       };
                                     } else {
                                       newSchedule.push({
@@ -949,7 +1158,8 @@ export function ExamsTab() {
                                         startTime: "",
                                         endTime: "",
                                         included: true,
-                                        totalMarks: Number(e.target.value),
+                                        totalMarks: 100,
+                                        passingMarks: passVal,
                                       });
                                     }
                                     setExamForm({
@@ -1097,6 +1307,7 @@ export function ExamsTab() {
                           <TableHead>Date</TableHead>
                           <TableHead>Time</TableHead>
                           <TableHead>Total Marks</TableHead>
+                          <TableHead>Passing Marks</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -1117,6 +1328,23 @@ export function ExamsTab() {
                                 {s.startTime} - {s.endTime}
                               </TableCell>
                               <TableCell>{s.totalMarks || 100}</TableCell>
+                              <TableCell>
+                                {(() => {
+                                  const tot = s.totalMarks || 100;
+                                  const passPct = viewingExam.passPercentage || 33;
+                                  const passVal = s.passingMarks !== undefined && s.passingMarks !== null && Number(s.passingMarks) > 0
+                                    ? Number(s.passingMarks)
+                                    : Math.round((tot * passPct) / 100);
+                                  return (
+                                    <span className="font-semibold text-xs flex items-center gap-1.5">
+                                      {passVal}
+                                      <Badge variant="outline" className="text-[10px] h-4 px-1 text-muted-foreground">
+                                        {passPct}%
+                                      </Badge>
+                                    </span>
+                                  );
+                                })()}
+                              </TableCell>
                             </TableRow>
                           );
                         })}
@@ -1318,6 +1546,7 @@ export function ExamsTab() {
                                         startTime: s.startTime,
                                         endTime: s.endTime,
                                         totalMarks: s.totalMarks || 100,
+                                        passingMarks: s.passingMarks !== undefined && s.passingMarks !== null ? Number(s.passingMarks) : 0,
                                         included: true,
                                       })),
                                     });

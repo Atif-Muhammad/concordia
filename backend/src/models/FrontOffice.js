@@ -61,7 +61,7 @@ const InquirySchema = new mongoose.Schema({
   duplicateOfInquiryId: { type: mongoose.Schema.Types.ObjectId, ref: 'FrontOfficeInquiry', default: null },
   status: {
     type: String,
-    enum: ['NEW', 'APPROVED', 'REJECTED'],
+    enum: ['NEW', 'UNDER_REVIEW', 'APPROVED', 'REJECTED'],
     default: 'NEW'
   }
 }, { timestamps: true });

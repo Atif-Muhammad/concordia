@@ -73,8 +73,8 @@ export const SearchableSelect = ({
           aria-expanded={open}
           disabled={disabled}
           className={cn(
-            "h-9 w-full justify-between text-xs font-normal px-2.5 bg-background border-input hover:bg-muted/30",
-            !selectedOption && "text-muted-foreground",
+            "h-9 w-full justify-between text-xs font-normal px-2.5 bg-background border-input hover:bg-muted/40 hover:text-foreground text-foreground",
+            !selectedOption && "text-muted-foreground hover:text-muted-foreground",
             disabled && "cursor-not-allowed opacity-60",
             className
           )}
@@ -120,13 +120,13 @@ export const SearchableSelect = ({
               type="button"
               onClick={() => handleSelect("")}
               className={cn(
-                "w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded text-left hover:bg-muted cursor-pointer transition-colors",
-                !normalizedValue && "bg-muted/60 font-semibold"
+                "w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded text-left hover:bg-muted/70 hover:text-foreground text-foreground cursor-pointer transition-colors",
+                !normalizedValue && "bg-muted/60 font-semibold text-foreground"
               )}
             >
               <Check
                 className={cn(
-                  "h-3.5 w-3.5 shrink-0 text-[#F7941E]",
+                  "h-3.5 w-3.5 shrink-0 text-primary",
                   !normalizedValue ? "opacity-100" : "opacity-0"
                 )}
               />
@@ -135,7 +135,7 @@ export const SearchableSelect = ({
           )}
           {isLoading ? (
             <div className="py-6 px-2 text-xs text-muted-foreground text-center flex items-center justify-center gap-2">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
               <span>Loading...</span>
             </div>
           ) : filteredOptions.length === 0 ? (
@@ -152,13 +152,13 @@ export const SearchableSelect = ({
                   key={optVal}
                   onClick={() => handleSelect(optVal)}
                   className={cn(
-                    "w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded text-left hover:bg-muted cursor-pointer transition-colors",
-                    isSelected && "bg-orange-50/70 font-medium text-slate-900"
+                    "w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded text-left hover:bg-muted/70 hover:text-foreground text-foreground cursor-pointer transition-colors",
+                    isSelected && "bg-primary/10 font-medium text-primary"
                   )}
                 >
                   <Check
                     className={cn(
-                      "h-3.5 w-3.5 shrink-0 text-[#F7941E]",
+                      "h-3.5 w-3.5 shrink-0 text-primary",
                       isSelected ? "opacity-100" : "opacity-0"
                     )}
                   />

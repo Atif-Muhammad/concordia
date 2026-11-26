@@ -83,7 +83,7 @@ export const StudentAttendanceTab = ({
         });
 
         const totalClasses = presentCount + absentCount + leaveCount + shortLeaveCount;
-        const percentage = totalClasses > 0 ? (((presentCount + shortLeaveCount) / totalClasses) * 100).toFixed(1) : 0;
+        const percentage = totalClasses > 0 ? Number((((presentCount + shortLeaveCount) / totalClasses) * 100).toFixed(2)) : 0;
 
         return { totalDays, presentCount, absentCount, leaveCount, shortLeaveCount, totalClasses, percentage };
     }, [reportData, startDate, endDate]);

@@ -1249,15 +1249,18 @@ class StudentService {
       const examObj = firstMark?.examId && typeof firstMark.examId === 'object' ? firstMark.examId : null;
 
       const totalMarks = marksList.reduce((sum, m) => sum + (Number(m.totalMarks) || 0), 0);
-      const obtainedMarks = marksList.reduce((sum, m) => sum + (Number(m.obtainedMarks) || 0), 0);
-      const percentage = totalMarks > 0 ? Math.round((obtainedMarks / totalMarks) * 100) : 0;
+      const obtainedMarks = marksList.reduce((sum, m) => sum + (m.isAbsent ? 0 : (Number(m.obtainedMarks) || 0)), 0);
+      const percentage = totalMarks > 0 ? (obtainedMarks / totalMarks) * 100 : 0;
 
       let grade = 'F';
-      if (percentage >= 80) grade = 'A+';
-      else if (percentage >= 70) grade = 'A';
-      else if (percentage >= 60) grade = 'B';
-      else if (percentage >= 50) grade = 'C';
-      else if (percentage >= 40) grade = 'D';
+      let gpa = 0.0;
+      if (percentage >= 90) { grade = 'A+'; gpa = 4.0; }
+      else if (percentage >= 80) { grade = 'A'; gpa = 3.7; }
+      else if (percentage >= 70) { grade = 'B+'; gpa = 3.3; }
+      else if (percentage >= 60) { grade = 'B'; gpa = 3.0; }
+      else if (percentage >= 50) { grade = 'C'; gpa = 2.5; }
+      else if (percentage >= 40) { grade = 'D'; gpa = 2.0; }
+      else if (percentage >= 33) { grade = 'E'; gpa = 1.0; }
 
       formattedResults.push({
         id: `synthetic-${eId}`,
@@ -1281,6 +1284,7 @@ class StudentService {
         obtainedMarks,
         percentage,
         grade,
+        gpa,
         remarks: 'Preliminary marks',
         marks: marksList,
         createdAt: firstMark?.createdAt || new Date(),
@@ -1397,7 +1401,30 @@ class StudentService {
       }
     }
 
-    // 7. Search Filter (studentName, fatherName, contact, CNIC, email)
+    // 7. Staff / Officer Filter (assigned to inquiry, converted, or student officer)
+    const rawOfficer = filters.officerId || filters.staffId || filters.assignedOfficerId;
+    if (rawOfficer && rawOfficer !== 'all') {
+      const officerIds = (Array.isArray(rawOfficer) ? rawOfficer : String(rawOfficer).split(','))
+        .map(o => o.trim())
+        .filter(o => mongoose.Types.ObjectId.isValid(o))
+        .map(o => new mongoose.Types.ObjectId(o));
+      if (officerIds.length > 0) {
+        const matchedStudents = await Student.find({ assignedOfficerId: { $in: officerIds } })
+          .select('inquiryId')
+          .lean();
+        const studentInqIds = matchedStudents.map(s => s.inquiryId).filter(Boolean);
+
+        inquiryQuery.$and = inquiryQuery.$and || [];
+        inquiryQuery.$and.push({
+          $or: [
+            { assignedOfficerId: { $in: officerIds } },
+            ...(studentInqIds.length > 0 ? [{ _id: { $in: studentInqIds } }] : []),
+          ],
+        });
+      }
+    }
+
+    // 8. Search Filter (studentName, fatherName, contact, CNIC, email)
     const search = (filters.search || filters.searchQuery || '').trim();
     if (search) {
       const qRegex = buildFlexibleWhitespaceRegex(search);
@@ -1439,6 +1466,7 @@ class StudentService {
     const inquiries = await FrontOfficeInquiry.find(inquiryQuery)
       .populate('programInterest', 'name')
       .populate('sessionId', 'name isActive')
+      .populate('assignedOfficerId', 'name staffId')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -1449,6 +1477,7 @@ class StudentService {
       .populate('classId', 'name')
       .populate('sectionId', 'name')
       .populate('sessionId', 'name')
+      .populate('assignedOfficerId', 'name staffId')
       .lean();
 
     const studentMap = new Map();
@@ -1557,6 +1586,8 @@ class StudentService {
         prospectusFee,
         prospectusReceipt: inq.prospectusReceipt || '—',
         inquiryStatus: inq.status || 'NEW',
+        assignedOfficerId: inq.assignedOfficerId?._id?.toString() || inq.assignedOfficerId?.toString() || student?.assignedOfficerId?._id?.toString() || student?.assignedOfficerId?.toString() || null,
+        assignedOfficerName: inq.assignedOfficerId?.name || inq.assignedOfficerName || student?.assignedOfficerName || '—',
         isConverted,
         conversionStatus,
         daysToConversion,
@@ -1570,6 +1601,8 @@ class StudentService {
           sectionName: student.sectionId?.name || '—',
           sessionName: student.sessionId?.name || student.session || '—',
           tuitionFee: Number(student.tuitionFee || 0),
+          assignedOfficerId: student.assignedOfficerId?._id?.toString() || student.assignedOfficerId?.toString() || null,
+          assignedOfficerName: student.assignedOfficerName || inq.assignedOfficerId?.name || inq.assignedOfficerName || '—',
         } : null,
       });
     }

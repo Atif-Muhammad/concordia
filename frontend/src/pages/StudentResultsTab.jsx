@@ -3,6 +3,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
 import {
   Select,
   SelectContent,
@@ -20,7 +21,7 @@ import {
 } from "@/components/ui/table";
 import { FileUser, Printer, Search, Loader2 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { getStudents, searchStudent, getClasses, getSections, getSubjects } from "../../config/apis";
+import { getStudents, searchStudent, getClasses, getSections, getSubjects, getGradeSchemes } from "../../config/apis";
 import { extractId } from "@/lib/utils.jsx";
 import {
   isStudentActive,
@@ -50,15 +51,22 @@ const formatDateDisplay = (dateString) => {
   return clean;
 };
 
-export const calculateGrade = (percentage) => {
-  if (percentage >= 90) return { grade: "A+", gpa: 4.0 };
-  if (percentage >= 80) return { grade: "A", gpa: 3.7 };
-  if (percentage >= 70) return { grade: "B+", gpa: 3.3 };
-  if (percentage >= 60) return { grade: "B", gpa: 3.0 };
-  if (percentage >= 50) return { grade: "C", gpa: 2.5 };
-  if (percentage >= 40) return { grade: "D", gpa: 2.0 };
-  if (percentage >= 33) return { grade: "E", gpa: 1.0 };
-  return { grade: "F", gpa: 0.0 };
+export const calculateGrade = (percentage, scheme = null, academicLevel = null) => {
+  if (scheme && Array.isArray(scheme.bands) && scheme.bands.length > 0) {
+    const numPct = Number(percentage || 0);
+    const isUg = (academicLevel === "UNDERGRADUATE") || (scheme.level === "UNDERGRADUATE");
+    const sortedBands = [...scheme.bands].sort((a, b) => Number(b.minPct) - Number(a.minPct));
+    const matched =
+      sortedBands.find((b) => numPct >= Number(b.minPct) && numPct <= Number(b.maxPct ?? 100)) ||
+      sortedBands.find((b) => numPct >= Number(b.minPct)) ||
+      sortedBands[sortedBands.length - 1];
+    return {
+      grade: matched?.grade || "F",
+      gpa: isUg && matched?.gpa !== null && matched?.gpa !== undefined ? Number(matched.gpa) : null,
+      remarks: matched?.interpretation || "",
+    };
+  }
+  return { grade: "N/A", gpa: null, remarks: "" };
 };
 
 export const StudentResultsTab = ({
@@ -153,6 +161,40 @@ export const StudentResultsTab = ({
     queryKey: ["subjects"],
     queryFn: getSubjects,
   });
+
+  const { data: gradeSchemes = [] } = useQuery({
+    queryKey: ["grade-schemes"],
+    queryFn: () => getGradeSchemes(),
+  });
+
+  const resolveGradeSchemeForExam = (examOrId) => {
+    const examObj = typeof examOrId === "object" ? examOrId : exams.find((e) => extractId(e.id || e._id) === extractId(examOrId));
+    if (!examObj) return null;
+
+    const linkedSchemeId = extractId(examObj.gradeSchemeId?._id || examObj.gradeSchemeId);
+    if (linkedSchemeId) {
+      const explicitScheme = gradeSchemes.find((gs) => extractId(gs.id || gs._id) === linkedSchemeId);
+      if (explicitScheme && Array.isArray(explicitScheme.bands) && explicitScheme.bands.length > 0) {
+        return explicitScheme;
+      }
+    }
+
+    const progId = extractId(examObj.programId?._id || examObj.programId || examObj.program?._id || examObj.program);
+    const progObj = programs.find((p) => extractId(p.id || p._id) === progId);
+    const academicLevel = progObj?.level;
+
+    if (academicLevel) {
+      const levelDefault = gradeSchemes.find((gs) => gs.level === academicLevel && gs.isDefault);
+      if (levelDefault && Array.isArray(levelDefault.bands) && levelDefault.bands.length > 0) return levelDefault;
+      const anyLevel = gradeSchemes.find((gs) => gs.level === academicLevel);
+      if (anyLevel && Array.isArray(anyLevel.bands) && anyLevel.bands.length > 0) return anyLevel;
+    }
+
+    const defScheme = gradeSchemes.find((gs) => gs.isDefault);
+    if (defScheme && Array.isArray(defScheme.bands) && defScheme.bands.length > 0) return defScheme;
+
+    return null;
+  };
 
   const examOptions = useMemo(() => {
     return (exams || []).map((exam) => {
@@ -459,48 +501,80 @@ export const StudentResultsTab = ({
             </div>
 
             {/* Subject-wise Marks */}
-            <Card>
-              <CardHeader className="py-3 px-4">
-                <CardTitle className="text-sm font-semibold">Subject-wise Marks</CardTitle>
-              </CardHeader>
-              <CardContent className="p-0">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Subject</TableHead>
-                      <TableHead>Total Marks</TableHead>
-                      <TableHead>Obtained Marks</TableHead>
-                      <TableHead>Percentage</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {studentResultData.marks?.map((mark, idx) => {
-                      const subId = extractId(mark.subjectId || mark.subject);
-                      const foundSub = allSubjects.find((s) => extractId(s.id || s._id) === subId);
-                      const sName =
-                        (mark.subject && !mark.subject.startsWith("Subject #") && !/^[0-9a-fA-F]{24}$/.test(mark.subject))
-                          ? mark.subject
-                          : (foundSub?.name || "Subject");
-                      return (
-                        <TableRow key={idx}>
-                          <TableCell className="font-medium">{sName}</TableCell>
-                          <TableCell>{mark.totalMarks}</TableCell>
-                          <TableCell className={mark.isAbsent ? "text-destructive font-semibold" : "font-semibold"}>
-                            {mark.isAbsent ? "Absent" : mark.obtainedMarks}
-                          </TableCell>
-                          <TableCell>
-                            {mark.totalMarks > 0
-                              ? ((mark.obtainedMarks / mark.totalMarks) * 100).toFixed(2)
-                              : "0.00"}
-                            %
-                          </TableCell>
+            {(() => {
+              const examId = extractId(studentResultExam || studentResultData.exam?.id || studentResultData.exam?._id || studentResultData.exam);
+              const examObj = exams.find((e) => extractId(e.id || e._id) === examId);
+              const scheme = resolveGradeSchemeForExam(examObj);
+              const progId = extractId(examObj?.programId?._id || examObj?.programId || examObj?.program?._id || examObj?.program || studentResultData.student?.programId);
+              const progObj = programs.find((p) => extractId(p.id || p._id) === progId);
+              const academicLevel = progObj?.level || scheme?.level;
+              const isUgExam = academicLevel === "UNDERGRADUATE";
+
+              return (
+                <Card>
+                  <CardHeader className="py-3 px-4">
+                    <CardTitle className="text-sm font-semibold">Subject-wise Marks</CardTitle>
+                  </CardHeader>
+                  <CardContent className="p-0">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Subject</TableHead>
+                          <TableHead className="text-center">Total Marks</TableHead>
+                          <TableHead className="text-center">Obtained Marks</TableHead>
+                          <TableHead className="text-center">Passing Marks</TableHead>
+                          <TableHead className="text-center">Status</TableHead>
                         </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-              </CardContent>
-            </Card>
+                      </TableHeader>
+                      <TableBody>
+                        {studentResultData.marks?.map((mark, idx) => {
+                          const subId = extractId(mark.subjectId || mark.subject);
+                          const foundSub = allSubjects.find((s) => extractId(s.id || s._id) === subId);
+                          const sName =
+                            (mark.subject && !mark.subject.startsWith("Subject #") && !/^[0-9a-fA-F]{24}$/.test(mark.subject))
+                              ? mark.subject
+                              : (foundSub?.name || "Subject");
+                          const tot = Number(mark.totalMarks) || 100;
+                          const obt = mark.isAbsent ? 0 : Number(mark.obtainedMarks ?? 0);
+                          const schedItem = examObj?.schedule?.find((s) => extractId(s.subjectId) === subId);
+                          const passMarks = mark.passingMarks !== undefined && mark.passingMarks !== null
+                            ? Number(mark.passingMarks)
+                            : (schedItem && schedItem.passingMarks !== undefined && schedItem.passingMarks !== null
+                              ? Number(schedItem.passingMarks)
+                              : 0);
+
+                          const isPassed = !mark.isAbsent && obt >= passMarks;
+
+                          return (
+                            <TableRow key={idx}>
+                              <TableCell className="font-medium">{sName}</TableCell>
+                              <TableCell className="text-center">{tot}</TableCell>
+                              <TableCell className={`text-center ${mark.isAbsent ? "text-destructive font-semibold" : "font-semibold"}`}>
+                                {mark.isAbsent ? "Absent" : mark.obtainedMarks}
+                              </TableCell>
+                              <TableCell className="text-center text-muted-foreground font-medium">
+                                {passMarks}
+                              </TableCell>
+                              <TableCell className="text-center">
+                                <Badge
+                                  className={
+                                    isPassed
+                                      ? "bg-emerald-600 text-white font-bold text-xs hover:bg-emerald-700 px-3"
+                                      : "bg-rose-600 text-white font-bold text-xs hover:bg-rose-700 px-3"
+                                  }
+                                >
+                                  {mark.isAbsent ? "F (Absent)" : (isPassed ? "P" : "F")}
+                                </Badge>
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
+                      </TableBody>
+                    </Table>
+                  </CardContent>
+                </Card>
+              );
+            })()}
 
             {/* Overall Result Summary Text Strip */}
             {(() => {
@@ -515,17 +589,61 @@ export const StudentResultsTab = ({
               const roundedTotal = Math.round(totalMarks * 100) / 100;
               const roundedObtained = Math.round(obtainedMarks * 100) / 100;
               const percentage = roundedTotal > 0 ? (roundedObtained / roundedTotal) * 100 : 0;
-              const grade = calculateGrade(percentage).grade;
-              const position = studentResultData.position || studentResultData.result?.position;
+
+              const examId = extractId(studentResultExam || studentResultData.exam?.id || studentResultData.exam?._id || studentResultData.exam);
+              const examObj = exams.find((e) => extractId(e.id || e._id) === examId);
+              const scheme = resolveGradeSchemeForExam(examObj);
+              const progId = extractId(examObj?.programId?._id || examObj?.programId || examObj?.program?._id || examObj?.program || studentResultData.student?.programId);
+              const progObj = programs.find((p) => extractId(p.id || p._id) === progId);
+              const academicLevel = progObj?.level || scheme?.level;
+              const isUgExam = academicLevel === "UNDERGRADUATE";
+
+              const backendResult = studentResultData.result || {};
+              const failedCount = backendResult.failedSubjectsCount !== undefined
+                ? Number(backendResult.failedSubjectsCount)
+                : marks.filter((m) => {
+                    const subId = extractId(m.subjectId || m.subject);
+                    const schedItem = examObj?.schedule?.find((s) => extractId(s.subjectId) === subId);
+                    const passMarks = m.passingMarks !== undefined && m.passingMarks !== null
+                      ? Number(m.passingMarks)
+                      : (schedItem && schedItem.passingMarks !== undefined && schedItem.passingMarks !== null
+                        ? Number(schedItem.passingMarks)
+                        : 0);
+                    return m.isAbsent || (Number(m.obtainedMarks || 0) < passMarks);
+                  }).length;
+              const isFail = backendResult.isPass === false || failedCount > 0;
+              const overallEval = calculateGrade(percentage, scheme, academicLevel);
+              const grade = isFail ? "F" : (backendResult.grade || overallEval.grade);
+              const gpa = isUgExam ? (isFail ? 0.0 : (backendResult.gpa ?? overallEval.gpa)) : null;
+              const position = studentResultData.position || backendResult.position;
+              const remarks = backendResult.remarks || (failedCount > 0 ? (failedCount === 1 ? "Failed in 1 subject" : `Failed in ${failedCount} subjects`) : (isFail ? "Needs Improvement" : "Passed"));
 
               return (
                 <div className="flex flex-wrap items-center justify-between gap-4 p-3.5 bg-muted/30 border-y border-border text-xs rounded-md">
                   <span>Total Marks: <strong className="text-foreground ml-1">{roundedTotal}</strong></span>
                   <span>Obtained Marks: <strong className="text-primary ml-1">{roundedObtained}</strong></span>
                   <span>Percentage: <strong className="text-foreground ml-1">{percentage.toFixed(2)}%</strong></span>
-                  <span>Grade: <strong className={`ml-1 ${grade === 'F' ? 'text-destructive' : 'text-emerald-600'}`}>{grade}</strong></span>
+                  <span>Grade: <strong className={`ml-1 ${isFail ? 'text-destructive font-bold' : 'text-emerald-600 font-bold'}`}>{grade}</strong></span>
+                  {isUgExam && gpa !== null && gpa !== undefined && (
+                    <span>GPA: <strong className="text-foreground ml-1">{Number(gpa).toFixed(2)}</strong></span>
+                  )}
                   {position && (
                     <span>Position: <strong className="text-foreground ml-1">{position}</strong></span>
+                  )}
+                  <span className="flex items-center gap-1.5">
+                    Status:
+                    {isFail ? (
+                      <Badge variant="destructive" className="font-semibold text-xs">
+                        FAILED{failedCount > 0 ? ` (${failedCount} sub)` : ""}
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline" className="text-emerald-700 bg-emerald-50 border-emerald-300 font-semibold text-xs">
+                        PASSED
+                      </Badge>
+                    )}
+                  </span>
+                  {remarks && (
+                    <span className="text-muted-foreground text-[11px] italic">({remarks})</span>
                   )}
                 </div>
               );

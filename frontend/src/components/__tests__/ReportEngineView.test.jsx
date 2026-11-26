@@ -115,20 +115,22 @@ describe("Unified Report Engine — Export, Navigation & Component Contract", ()
     );
   });
 
-  it("buildReportPrintHtml generates Concordia #F7941E HTML with 4 KPIs, filter matrix, totals, insight & XSS escaping", () => {
+  it("buildReportPrintHtml generates clean Concordia print HTML with calligraphy title, logo, small metrics, totals, & XSS escaping", () => {
     const html = buildReportPrintHtml(SAMPLE_PAYLOAD);
 
     expect(html).toContain("#F7941E");
     expect(html).toContain("CONCORDIA COLLEGE PESHAWAR | ERP REPORT CENTRE");
-    expect(html).toContain("<th>FILTER</th><th>SELECTED VALUE</th>");
-    expect(html).toContain("FSc Pre-Medical");
-    expect(html).toContain("AT-A-GLANCE SUMMARY");
+    expect(html).toContain("logo.png");
+    expect(html).toContain("Great Vibes");
+    expect(html).not.toContain("<th>FILTER</th><th>SELECTED VALUE</th>");
+    expect(html).not.toContain("AT-A-GLANCE SUMMARY:");
+    expect(html).not.toContain("REPORT DETAILS");
+    expect(html).not.toContain("MANAGEMENT INSIGHT / EXCEPTIONS");
     expect(html).toContain("Total Outstanding");
     expect(html).toContain("61+ Days Overdue");
     expect(html).not.toContain("Overflow KPI Ignored");
     expect(html).toContain("Institutional Total");
     expect(html).toContain("Bucket Breakdown");
-    expect(html).toContain("MANAGEMENT INSIGHT / EXCEPTIONS");
     expect(html).toContain("Prepared By (Accounts)");
     expect(html).toContain("Confidential — for authorized institutional use only");
     expect(html).not.toContain("<script>alert(1)</script>");
@@ -329,7 +331,6 @@ describe("Unified Report Engine — Export, Navigation & Component Contract", ()
     expect(src).toContain("disabledActions");
     expect(src).toContain("MANAGEMENT INSIGHT / EXCEPTIONS");
     expect(src).toContain("runReportInlineAction");
-    expect(src).toContain("Confidential — for authorized institutional use only");
     expect(src).not.toContain("Save View");
     expect(src).not.toContain("Saved Views");
     expect(src).not.toContain("getSavedReportViews");

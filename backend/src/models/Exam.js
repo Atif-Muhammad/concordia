@@ -5,7 +5,8 @@ const ExamScheduleItemSchema = new mongoose.Schema({
   date: { type: String, required: true },
   startTime: { type: String, required: true },
   endTime: { type: String, required: true },
-  totalMarks: { type: Number, default: 100 }
+  totalMarks: { type: Number, default: 100 },
+  passingMarks: { type: Number, default: 0 }
 }, { _id: false });
 
 const ExamSchema = new mongoose.Schema({
@@ -92,6 +93,9 @@ const ExamResultSchema = new mongoose.Schema({
   gpa: { type: Number },
   grade: { type: String },
   position: { type: Number },
+  failedSubjectsCount: { type: Number, default: 0 },
+  isPass: { type: Boolean, default: true },
+  absenteesCount: { type: Number, default: 0 },
   remarks: { type: String, default: '' }
 }, { timestamps: true });
 

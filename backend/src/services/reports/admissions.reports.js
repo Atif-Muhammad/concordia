@@ -6,6 +6,7 @@ const {
   AcademicSession,
   ActivityLog,
 } = require('../../models');
+const studentService = require('../student.service');
 const { ACTIVE_STUDENT_FILTER, isStudentActive, buildStudentStatusCondition } = require('../../utils/studentStatus');
 const { buildStudentSearchCondition, escapeRegex } = require('../../utils/studentSearch');
 const {
@@ -52,13 +53,105 @@ const DOC_ALIAS_GROUPS = {
   characterCertificate: ['charactercertificate', 'affidavit'],
 };
 
-const SOURCE_OPTIONS = [
-  { value: 'Walk-in', label: 'Walk-in' },
-  { value: 'Website', label: 'Website' },
-  { value: 'Facebook', label: 'Facebook' },
-  { value: 'Referral', label: 'Referral' },
-  { value: 'Phone', label: 'Phone' },
+function normalizeProgramLevel(level, programName = '') {
+  const normLevel = String(level || '').trim().toUpperCase();
+  if (normLevel === 'UNDERGRADUATE' || normLevel.includes('UNDERGRAD') || normLevel === 'BS') {
+    return 'UNDERGRADUATE';
+  }
+  if (
+    normLevel === 'INTERMEDIATE' ||
+    normLevel.includes('INTER') ||
+    normLevel === 'HSSC' ||
+    normLevel === 'FSC' ||
+    normLevel === 'FA' ||
+    normLevel === 'ICS' ||
+    normLevel === 'ICOM'
+  ) {
+    return 'INTERMEDIATE';
+  }
+  const normName = String(programName || '').trim().toUpperCase();
+  if (
+    normName.includes('BS ') ||
+    normName.startsWith('BS') ||
+    normName.includes('UNDERGRADUATE') ||
+    normName.includes('BACHELOR')
+  ) {
+    return 'UNDERGRADUATE';
+  }
+  if (
+    normName.includes('FSC') ||
+    normName.includes('F.SC') ||
+    normName.includes('FA ') ||
+    normName.includes('F.A') ||
+    normName.includes('ICS') ||
+    normName.includes('I.C.S') ||
+    normName.includes('ICOM') ||
+    normName.includes('I.COM') ||
+    normName.includes('INTERMEDIATE') ||
+    normName.includes('HSSC')
+  ) {
+    return 'INTERMEDIATE';
+  }
+  return normLevel || 'OTHER';
+}
+
+const INTERMEDIATE_DOC_DEFS = [
+  { key: 'formB', label: 'Student CNIC / Form-B', mandatory: true, aliases: ['formB', 'studentCnic', 'cnic', 'form-B', 'bForm', 'b_form', 'B Form', 'Form B', 'Form B / Domicile', 'form_b', 'student_cnic'] },
+  { key: 'fatherCnic', label: 'Father / Guardian CNIC', mandatory: true, aliases: ['fatherCnic', 'father_cnic', 'guardianCnic', 'Father CNIC', 'Father / Guardian CNIC Copy', 'fatherOrGuardianCnic', 'guardian_cnic', 'parentCNIC'] },
+  { key: 'dmcMatric', label: '10th DMC', mandatory: true, aliases: ['dmcMatric', 'matricDmc', 'matric', 'DMC Matric', 'Matric DMC', '10th dmc', '10th DMC', 'dmc_matric'] },
+  { key: 'pictures', label: '4 Passport Size Pictures', mandatory: true, aliases: ['pictures', 'photos', 'photo', '4 Photos', '4 Passport Size Pictures', '4 Passport Size Photographs'] },
+  { key: 'affidavit', label: 'Affidavit', mandatory: false, aliases: ['affidavit', 'Affidavit', 'characterCertificate', 'Character Certificate / Affidavit'] },
+  { key: 'migration', label: 'Migration', mandatory: false, aliases: ['migration', 'migrationCertificate', 'Migration', 'Migration (if from other board)', 'Migration / NOC Certificate'] },
 ];
+
+const UNDERGRADUATE_DOC_DEFS = [
+  { key: 'formB', label: 'Student CNIC / Form-B', mandatory: true, aliases: ['formB', 'studentCnic', 'cnic', 'form-B', 'bForm', 'b_form', 'B Form', 'Form B', 'Form B / Domicile', 'form_b', 'student_cnic'] },
+  { key: 'fatherCnic', label: 'Father / Guardian CNIC', mandatory: true, aliases: ['fatherCnic', 'father_cnic', 'guardianCnic', 'Father CNIC', 'Father / Guardian CNIC Copy', 'fatherOrGuardianCnic', 'guardian_cnic', 'parentCNIC'] },
+  { key: 'dmcMatric', label: '10th DMC', mandatory: true, aliases: ['dmcMatric', 'matricDmc', 'matric', 'DMC Matric', 'Matric DMC', '10th dmc', '10th DMC', 'dmc_matric'] },
+  { key: 'dmcIntermediate', label: 'FSC DMC', mandatory: true, aliases: ['dmcIntermediate', 'interDmc', 'intermediate', 'DMC Intermediate', 'Inter DMC', 'fscDmc', 'fsc_dmc', 'FSC DMC'] },
+  { key: 'pictures', label: '4 Passport Size Pictures', mandatory: true, aliases: ['pictures', 'photos', 'photo', '4 Photos', '4 Passport Size Pictures', '4 Passport Size Photographs'] },
+  { key: 'affidavit', label: 'Affidavit', mandatory: false, aliases: ['affidavit', 'Affidavit', 'characterCertificate', 'Character Certificate / Affidavit'] },
+  { key: 'migration', label: 'Migration', mandatory: false, aliases: ['migration', 'migrationCertificate', 'Migration', 'Migration (if from other board)', 'Migration / NOC Certificate'] },
+];
+
+const OTHER_DOC_DEFS = [
+  { key: 'formB', label: 'Student CNIC / Form-B', mandatory: true, aliases: ['formB', 'studentCnic', 'cnic', 'form-B', 'bForm', 'b_form', 'B Form', 'Form B', 'Form B / Domicile', 'form_b', 'student_cnic'] },
+  { key: 'fatherCnic', label: 'Father / Guardian CNIC', mandatory: true, aliases: ['fatherCnic', 'father_cnic', 'guardianCnic', 'Father CNIC', 'Father / Guardian CNIC Copy', 'fatherOrGuardianCnic', 'guardian_cnic', 'parentCNIC'] },
+  { key: 'pictures', label: '4 Passport Size Pictures', mandatory: true, aliases: ['pictures', 'photos', 'photo', '4 Photos', '4 Passport Size Pictures', '4 Passport Size Photographs'] },
+];
+
+function getDocDefsForProgram(level, programName = '') {
+  const norm = normalizeProgramLevel(level, programName);
+  if (norm === 'UNDERGRADUATE') return UNDERGRADUATE_DOC_DEFS;
+  if (norm === 'INTERMEDIATE') return INTERMEDIATE_DOC_DEFS;
+  return OTHER_DOC_DEFS;
+}
+
+function checkDocSubmitted(docDef, rawDocs = {}) {
+  let parsed = rawDocs;
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed); } catch { parsed = {}; }
+  }
+  if (!parsed || typeof parsed !== 'object') return false;
+  const aliases = docDef.aliases || [docDef.key];
+  for (const alias of aliases) {
+    if (parsed[alias] === true || parsed[alias] === 'true' || parsed[alias] === 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const INQUIRY_TYPE_OPTIONS = [
+  { value: 'PHYSICAL', label: 'Physical' },
+  { value: 'HEAD_OFFICE', label: 'Head Office (HO)' },
+  { value: 'REGIONAL_OFFICE', label: 'Regional Office (RO)' },
+  { value: 'SOCIAL_MEDIA', label: 'Social Media' },
+  { value: 'TELEPHONE', label: 'Telephone' },
+  { value: 'REFERENCE', label: 'Reference' },
+];
+
+const SOURCE_OPTIONS = INQUIRY_TYPE_OPTIONS;
 
 // ponytail: support both reportEngine ctx ({ reqUser, permCtx, sessionCtx }) and direct (query, user) calls
 async function resolveCtx(query = {}, ctxOrUser = null) {
@@ -98,13 +191,14 @@ function buildDateBounds(dateFrom, dateTo) {
 
 function normalizeSource(raw) {
   const s = String(raw || '').trim();
-  if (!s) return 'Walk-in';
-  const low = s.toLowerCase();
-  if (low === 'walk-in' || low === 'walk in' || low === 'walkin') return 'Walk-in';
-  if (low === 'website' || low === 'web') return 'Website';
-  if (low === 'facebook' || low === 'fb') return 'Facebook';
-  if (low === 'referral' || low === 'reference') return 'Referral';
-  if (low === 'phone' || low === 'phone call' || low === 'call') return 'Phone';
+  if (!s) return 'Physical';
+  const up = s.toUpperCase().replace(/\s+/g, '_');
+  if (up === 'PHYSICAL' || up === 'WALK-IN' || up === 'WALK_IN' || up === 'WALKIN') return 'Physical';
+  if (up === 'HEAD_OFFICE' || up === 'HEAD_OFFICE_(HO)' || up === 'HO') return 'Head Office (HO)';
+  if (up === 'REGIONAL_OFFICE' || up === 'REGIONAL_OFFICE_(RO)' || up === 'RO') return 'Regional Office (RO)';
+  if (up === 'SOCIAL_MEDIA' || up === 'FACEBOOK' || up === 'WEBSITE') return 'Social Media';
+  if (up === 'TELEPHONE' || up === 'PHONE') return 'Telephone';
+  if (up === 'REFERENCE' || up === 'REFERRAL') return 'Reference';
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
@@ -254,26 +348,50 @@ function getNextFollowUpDate(inq) {
 // Page 2: Admissions — Inquiry & Lead Register
 // =============================================================================
 async function runInquiryRegister(query = {}, ctxOrUser = null) {
-  await resolveCtx(query, ctxOrUser);
+  const { sessionCtx } = await resolveCtx(query, ctxOrUser);
   const mongoQuery = {};
+
+  // 1. Session Filter (preselects active session by default)
+  if (query.sessionId && query.sessionId !== 'all') {
+    applyMultiIdFilter(mongoQuery, 'sessionId', query.sessionId);
+  } else if (!query.sessionId && sessionCtx?.sessionObjId) {
+    mongoQuery.sessionId = sessionCtx.sessionObjId;
+  }
+
+  // 2. Program Interest Filter
+  applyMultiIdFilter(mongoQuery, 'programInterest', query.programId);
+
+  // 3. Inquiry Type Filter
+  const rawInqType = query.inquiryType || query.source;
+  if (rawInqType && rawInqType !== 'all') {
+    const types = parseMulti(rawInqType).filter((t) => !/^all$/i.test(t));
+    if (types.length > 0) {
+      mongoQuery.inquiryType = types.length === 1 ? types[0] : { $in: types };
+    }
+  }
+
+  // 4. Staff / Officer Filter
+  const rawOfficer = query.officerId || query.assignedOfficerId || query.staffId;
+  if (rawOfficer && rawOfficer !== 'all') {
+    applyMultiIdFilter(mongoQuery, 'assignedOfficerId', rawOfficer);
+  }
+
+  // 5. Date Range Filter
   const dateBounds = buildDateBounds(query.dateFrom, query.dateTo);
   if (dateBounds) mongoQuery.createdAt = dateBounds;
-  applyMultiIdFilter(mongoQuery, 'programInterest', query.programId);
 
   const [inquiries, selectedFilters] = await Promise.all([
     FrontOfficeInquiry.find(mongoQuery)
       .populate('programInterest', 'name')
       .populate('assignedOfficerId', 'name staffId')
+      .populate('sessionId', 'name')
       .sort({ createdAt: -1 })
       .lean(),
-    resolveSelectedFilters(query, { source: 'Source', status: 'Status', search: 'Search' }),
+    resolveSelectedFilters(query, { inquiryType: 'Inquiry Type', status: 'Status', search: 'Search' }),
   ]);
 
   const studentMap = await matchStudentsForInquiries(inquiries);
   const now = new Date();
-  const sourceValues = parseMulti(query.source)
-    .filter((s) => !/^all$/i.test(s))
-    .map((s) => normalizeSource(s).toLowerCase());
   const statusValues = parseMulti(query.status)
     .filter((s) => !/^all$/i.test(s))
     .map((s) => s.trim().toUpperCase());
@@ -287,22 +405,18 @@ async function runInquiryRegister(query = {}, ctxOrUser = null) {
     const inqStatus = String(inq.status || 'NEW').toUpperCase();
     const appStatus = String(inq.applicationStatus || '').toUpperCase();
     const isContacted = followUps.length > 0 || inqStatus !== 'NEW';
-    const isApplication = ['SUBMITTED', 'UNDER_REVIEW', 'APPROVED'].includes(appStatus) || isEnrolled;
 
     let statusLabel = 'New';
     if (isEnrolled) statusLabel = 'Enrolled';
     else if (inqStatus === 'REJECTED' || appStatus === 'REJECTED') statusLabel = 'Rejected';
     else if (inqStatus === 'APPROVED' || appStatus === 'APPROVED') statusLabel = 'Approved';
-    else if (['SUBMITTED', 'UNDER_REVIEW'].includes(appStatus) || inq.appliedAt) statusLabel = 'Applied';
+    else if (inqStatus === 'UNDER_REVIEW' || ['SUBMITTED', 'UNDER_REVIEW'].includes(appStatus) || inq.appliedAt) statusLabel = 'Under Review';
     else if (followUps.length > 0) statusLabel = 'Follow-up';
-
-    const source = normalizeSource(inq.inquiryType);
-    if (sourceValues.length > 0 && !sourceValues.includes(source.toLowerCase())) continue;
 
     if (statusValues.length > 0) {
       const matchStatus = statusValues.some((sv) =>
         (sv === 'ENROLLED' && isEnrolled) ||
-        (sv === 'APPLIED' && (['SUBMITTED', 'UNDER_REVIEW', 'APPROVED'].includes(appStatus) || Boolean(inq.appliedAt)) && !isEnrolled) ||
+        ((sv === 'UNDER_REVIEW' || sv === 'APPLIED') && (inqStatus === 'UNDER_REVIEW' || ['SUBMITTED', 'UNDER_REVIEW', 'APPROVED'].includes(appStatus) || Boolean(inq.appliedAt)) && !isEnrolled) ||
         (sv === 'FOLLOW-UP' && statusLabel === 'Follow-up') ||
         (sv === 'APPROVED' && (inqStatus === 'APPROVED' || appStatus === 'APPROVED')) ||
         (sv === 'REJECTED' && (inqStatus === 'REJECTED' || appStatus === 'REJECTED')) ||
@@ -314,6 +428,8 @@ async function runInquiryRegister(query = {}, ctxOrUser = null) {
     const inquiryCode = makeInquiryCode(inq);
     const officerName = resolveOfficerName(inq);
     const programName = inq.programInterest?.name || 'General';
+    const inqTypeLabel = normalizeSource(inq.inquiryType);
+
     if (searchLower) {
       const hay = [
         inquiryCode,
@@ -323,7 +439,7 @@ async function runInquiryRegister(query = {}, ctxOrUser = null) {
         inq.studentCnic,
         programName,
         officerName,
-        source,
+        inqTypeLabel,
       ]
         .filter(Boolean)
         .join(' ')
@@ -342,20 +458,18 @@ async function runInquiryRegister(query = {}, ctxOrUser = null) {
       inquiryCode,
       studentName: inq.studentName || '—',
       programName,
-      source,
+      inquiryType: inqTypeLabel,
       officerName,
       statusLabel,
       followUpOverdueDays,
       nextFollowUpDate: nextFollowUpRaw ? formatDate(nextFollowUpRaw) : '—',
       isContacted,
-      isApplication,
       isEnrolled,
       isRejected: inqStatus === 'REJECTED' || appStatus === 'REJECTED',
-      drilldownKey: isEnrolled ? 'students-profile-360' : undefined,
-      drilldownFilters: isEnrolled && student ? { studentId: String(student._id) } : undefined,
       actionContext: {
         inquiryId: String(inq._id),
         studentName: inq.studentName,
+        navigatePath: `/front-office/inquiry?inquiryId=${inq._id}&search=${encodeURIComponent(inq.studentName || '')}`,
         applicationStatus: inq.applicationStatus || 'INQUIRY',
         assignedOfficerName: officerName === 'Unassigned' ? '' : officerName,
       },
@@ -364,29 +478,24 @@ async function runInquiryRegister(query = {}, ctxOrUser = null) {
 
   const totalCount = enriched.length;
   const contactedCount = enriched.filter((r) => r.isContacted).length;
-  const applicationsCount = enriched.filter((r) => r.isApplication).length;
   const enrolledCount = enriched.filter((r) => r.isEnrolled).length;
-
+  const overdueFollowUps = enriched.filter((r) => r.followUpOverdueDays > 0 || r.statusLabel === 'Follow-up').length;
   const uncontactedPending = enriched.filter((r) => !r.isContacted && !r.isEnrolled && !r.isRejected).length;
-  const overdueFollowUps = enriched.filter((r) => r.followUpOverdueDays > 0).length;
-  const pendingFollowUpTotal = enriched.filter(
-    (r) => !r.isEnrolled && !r.isRejected && (!r.isContacted || r.followUpOverdueDays > 0)
-  ).length;
 
   return {
     selectedFilters,
     kpis: [
-      { label: 'Total inquiries', value: formatNum(totalCount) },
+      { label: 'Total Inquiries', value: formatNum(totalCount) },
       { label: 'Contacted', value: formatNum(contactedCount) },
-      { label: 'Applications', value: formatNum(applicationsCount), drilldownKey: 'admissions-application-register' },
-      { label: 'Enrolled', value: formatNum(enrolledCount), drilldownKey: 'admissions-enrollment-summary' },
+      { label: 'Follow-up Due', value: formatNum(overdueFollowUps) },
+      { label: 'Enrolled', value: formatNum(enrolledCount) },
     ],
     columns: [
       { key: 'inquiryCode', label: 'Inquiry ID' },
       { key: 'studentName', label: 'Applicant' },
       { key: 'programName', label: 'Program' },
-      { key: 'source', label: 'Source' },
-      { key: 'officerName', label: 'Officer' },
+      { key: 'inquiryType', label: 'Inquiry Type' },
+      { key: 'officerName', label: 'Officer / Staff' },
       { key: 'statusLabel', label: 'Status' },
     ],
     rows: enriched,
@@ -394,10 +503,10 @@ async function runInquiryRegister(query = {}, ctxOrUser = null) {
     charts: [],
     secondaryTables: [],
     insight: {
-      severity: pendingFollowUpTotal > 0 ? 'warning' : 'info',
+      severity: overdueFollowUps > 0 ? 'warning' : 'info',
       message:
-        pendingFollowUpTotal > 0
-          ? `Follow up ${pendingFollowUpTotal} inquiries pending contact / follow-up (${uncontactedPending} uncontacted, ${overdueFollowUps} overdue follow-up).`
+        overdueFollowUps > 0
+          ? `${overdueFollowUps} inquiries currently require follow-up attention (${uncontactedPending} uncontacted).`
           : 'All active admission inquiries have been contacted and are on track.',
     },
   };
@@ -614,8 +723,10 @@ async function runApplicationRegister(query = {}, ctxOrUser = null) {
 // Page 4: Admissions — Enrollment & Admission Summary
 // =============================================================================
 async function runEnrollmentSummary(query = {}, ctxOrUser = null) {
-  await resolveCtx(query, ctxOrUser);
+  const { sessionCtx } = await resolveCtx(query, ctxOrUser);
   const andConds = [];
+
+  // 1. Session Filter (preselect active session by default)
   const sessionIds = toObjectIds(query.sessionId);
   if (sessionIds.length > 0) {
     andConds.push({
@@ -624,19 +735,47 @@ async function runEnrollmentSummary(query = {}, ctxOrUser = null) {
         { 'academicRecords.sessionId': sessionIds.length === 1 ? sessionIds[0] : { $in: sessionIds } },
       ],
     });
+  } else if (!query.sessionId && sessionCtx?.sessionObjId) {
+    andConds.push({
+      $or: [
+        { sessionId: sessionCtx.sessionObjId },
+        { 'academicRecords.sessionId': sessionCtx.sessionObjId },
+      ],
+    });
   }
+
+  // 2. Program Filter
   const programIds = toObjectIds(query.programId);
   if (programIds.length > 0) {
     andConds.push({ programId: programIds.length === 1 ? programIds[0] : { $in: programIds } });
   }
+
+  // 3. Staff / Officer Filter
+  const rawOfficer = query.officerId || query.assignedOfficerId || query.staffId;
+  if (rawOfficer && rawOfficer !== 'all') {
+    const oIds = toObjectIds(rawOfficer);
+    if (oIds.length > 0) {
+      andConds.push({ assignedOfficerId: { $in: oIds } });
+    }
+  }
+
+  // 4. Date Range Filter
   const dateBounds = buildDateBounds(query.dateFrom, query.dateTo);
   if (dateBounds) {
     andConds.push({ admissionDate: dateBounds });
   }
+
+  // 5. Gender Filter
   const genderCond = {};
   applyMultiStringFilter(genderCond, 'gender', query.gender, { caseInsensitive: true });
   if (Object.keys(genderCond).length > 0) {
     andConds.push(genderCond);
+  }
+
+  // 6. Search Filter
+  const searchCond = buildStudentSearchCondition(query.search);
+  if (searchCond) {
+    andConds.push(searchCond);
   }
 
   const rawStatuses = parseMulti(query.status).filter((s) => !/^all$/i.test(s));
@@ -661,10 +800,11 @@ async function runEnrollmentSummary(query = {}, ctxOrUser = null) {
     Student.find(mongoQuery)
       .populate('programId', 'name')
       .populate('classId', 'name')
+      .populate('assignedOfficerId', 'name staffId')
       .sort({ admissionDate: -1, rollNumber: 1 })
       .lean(),
     Program.find().select('name').lean(),
-    resolveSelectedFilters(query, { status: 'Status', gender: 'Gender' }),
+    resolveSelectedFilters(query, { status: 'Status', gender: 'Gender', search: 'Search' }),
   ]);
 
   // Strict deduplication by unique Student._id
@@ -696,12 +836,10 @@ async function runEnrollmentSummary(query = {}, ctxOrUser = null) {
     .slice(0, 3);
 
   const kpis = [
-    { label: 'Enrolled', value: formatNum(activePool.length) },
+    { label: 'Total Enrolled', value: formatNum(activePool.length) },
     ...topPrograms.map((tp) => ({
       label: tp.programName,
       value: formatNum(tp.count),
-      drilldownKey: 'students-master-register',
-      drilldownFilters: tp.programId ? { programId: tp.programId } : {},
     })),
   ];
 
@@ -712,10 +850,9 @@ async function runEnrollmentSummary(query = {}, ctxOrUser = null) {
     programName: s.programId?.name || '—',
     className: s.classId?.name || '—',
     gender: s.gender || '—',
+    officerName: s.assignedOfficerId?.name || s.assignedOfficerName || '—',
     admissionDate: formatDate(s.admissionDate || s.createdAt),
     status: s.status || 'ACTIVE',
-    drilldownKey: 'students-profile-360',
-    drilldownFilters: { studentId: String(s._id) },
   }));
 
   const cancelledOrInactive = uniqueStudents.length - activePool.length;
@@ -733,6 +870,7 @@ async function runEnrollmentSummary(query = {}, ctxOrUser = null) {
       { key: 'programName', label: 'Program' },
       { key: 'className', label: 'Class' },
       { key: 'gender', label: 'Gender' },
+      { key: 'officerName', label: 'Officer / Staff' },
       { key: 'admissionDate', label: 'Admission date' },
       { key: 'status', label: 'Status' },
     ],
@@ -761,137 +899,112 @@ async function runEnrollmentSummary(query = {}, ctxOrUser = null) {
 // Page 5: Admissions — Source & Conversion Analysis
 // =============================================================================
 async function runSourceConversion(query = {}, ctxOrUser = null) {
-  await resolveCtx(query, ctxOrUser);
-  const mongoQuery = {};
-  const dateBounds = buildDateBounds(query.dateFrom, query.dateTo);
-  if (dateBounds) mongoQuery.createdAt = dateBounds;
-  applyMultiIdFilter(mongoQuery, 'programInterest', query.programId);
+  const { sessionCtx } = await resolveCtx(query, ctxOrUser);
+  const activeSessionId = sessionCtx?.sessionObjId ? String(sessionCtx.sessionObjId) : undefined;
 
-  const [inquiries, selectedFilters] = await Promise.all([
-    FrontOfficeInquiry.find(mongoQuery)
-      .populate('programInterest', 'name')
-      .sort({ createdAt: -1 })
-      .lean(),
-    resolveSelectedFilters(query, { source: 'Source' }),
-  ]);
+  const result = await studentService.getAdmissionConversionReport({
+    sessionId: query.sessionId || activeSessionId,
+    from: query.dateFrom || query.from,
+    to: query.dateTo || query.to,
+    inquiryType: query.inquiryType || query.source,
+    officerId: query.officerId || query.assignedOfficerId || query.staffId,
+    gender: query.gender,
+    prospectusSold: query.prospectusSold,
+    programId: query.programId,
+    conversionStatus: query.conversionStatus || query.status,
+    search: query.search,
+  });
 
-  const studentMap = await matchStudentsForInquiries(inquiries);
-  const sourceValues = parseMulti(query.source)
-    .filter((s) => !/^all$/i.test(s))
-    .map((s) => normalizeSource(s).toLowerCase());
+  const records = result?.records || [];
+  const summary = result?.summary || {};
+  const selectedFilters = await resolveSelectedFilters(query, {
+    inquiryType: 'Inquiry Type',
+    conversionStatus: 'Status',
+    search: 'Search',
+  });
 
   const channelMap = new Map();
-  const applicantRows = [];
-  let totalInquiries = 0;
-  let totalApplications = 0;
-  let totalEnrolled = 0;
+  const rows = [];
 
-  for (const inq of inquiries) {
-    const channel = normalizeSource(inq.inquiryType || 'Walk-in');
-    if (sourceValues.length > 0 && !sourceValues.includes(channel.toLowerCase())) continue;
+  for (const r of records) {
+    const ch = r.inquiryType || 'General';
+    const cur = channelMap.get(ch) || { channel: ch, inquiries: 0, converted: 0, prospectusSold: 0 };
+    cur.inquiries += 1;
+    if (r.isConverted) cur.converted += 1;
+    if (r.prospectusSold) cur.prospectusSold += 1;
+    channelMap.set(ch, cur);
 
-    const student = studentMap.get(String(inq._id)) || null;
-    const isEnrolled = Boolean(student);
-    const appStatus = String(inq.applicationStatus || '').toUpperCase();
-    const isApplied =
-      isEnrolled ||
-      ['SUBMITTED', 'UNDER_REVIEW', 'APPROVED'].includes(appStatus) ||
-      Boolean(inq.appliedAt);
-
-    totalInquiries += 1;
-    if (isApplied) totalApplications += 1;
-    if (isEnrolled) totalEnrolled += 1;
-
-    const bucket = channelMap.get(channel) || { source: channel, inquiries: 0, applications: 0, enrolled: 0 };
-    bucket.inquiries += 1;
-    if (isApplied) bucket.applications += 1;
-    if (isEnrolled) bucket.enrolled += 1;
-    channelMap.set(channel, bucket);
-
-    applicantRows.push({
-      inquiryCode: makeInquiryCode(inq),
-      applicant: inq.studentName || '—',
-      programName: inq.programInterest?.name || 'General',
-      source: channel,
-      conversionStatus: isEnrolled ? 'Converted (Enrolled)' : inq.status === 'REJECTED' ? 'Rejected' : isApplied ? 'Applied (Pending)' : 'Inquiry Only',
-      rollNumber: student?.rollNumber || '—',
+    rows.push({
+      id: r.inquiryId,
+      inquiryDate: formatDate(r.inquiryDate),
+      studentName: r.studentName || '—',
+      fatherName: r.fatherName || '—',
+      contactNumber: r.contactNumber || '—',
+      programInterest: r.programInterest || '—',
+      inquiryType: r.inquiryType || '—',
+      officerName: r.assignedOfficerName || '—',
+      prospectusLabel: r.prospectusSold ? `Sold (PKR ${r.prospectusFee || 0})` : 'Not Sold',
+      conversionStatus: r.conversionStatus === 'CONVERTED' ? 'Converted (Enrolled)' : r.conversionStatus === 'REJECTED' ? 'Rejected' : 'Pending',
+      rollNumber: r.studentDetails?.rollNumber || '—',
+      admissionDate: r.studentDetails?.admissionDate ? formatDate(r.studentDetails.admissionDate) : '—',
     });
   }
 
-  const rows = Array.from(channelMap.values())
-    .sort((a, b) => b.enrolled - a.enrolled || b.inquiries - a.inquiries)
-    .map((b) => ({
-      source: b.source,
-      inquiries: b.inquiries,
-      applications: b.applications,
-      enrolled: b.enrolled,
-      conversionRate: formatPct(b.enrolled, b.inquiries),
-      conversionPct: pctValue(b.enrolled, b.inquiries),
-    }));
+  const chartData = Array.from(channelMap.values()).map((c) => ({
+    source: c.channel,
+    inquiries: c.inquiries,
+    converted: c.converted,
+    prospectusSold: c.prospectusSold,
+  }));
 
-  const topChannel = rows.reduce((best, r) => (!best || r.conversionPct > best.conversionPct ? r : best), null);
+  const totalInquiries = summary.totalInquiries ?? records.length;
+  const convertedCount = summary.convertedCount ?? records.filter((r) => r.isConverted).length;
+  const prospectusSoldCount = summary.prospectusSoldCount ?? records.filter((r) => r.prospectusSold).length;
+  const conversionRate = summary.conversionRate !== undefined ? `${summary.conversionRate}%` : formatPct(convertedCount, totalInquiries);
 
   return {
     selectedFilters,
     kpis: [
-      { label: 'Inquiries', value: formatNum(totalInquiries) },
-      { label: 'Applications', value: formatNum(totalApplications) },
-      { label: 'Enrolled', value: formatNum(totalEnrolled) },
-      { label: 'Inquiry-to-enrollment %', value: formatPct(totalEnrolled, totalInquiries) },
+      { label: 'Total Inquiries', value: formatNum(totalInquiries) },
+      { label: 'Prospectus Sold', value: formatNum(prospectusSoldCount) },
+      { label: 'Converted (Admissions)', value: formatNum(convertedCount) },
+      { label: 'Conversion Rate', value: conversionRate },
     ],
     columns: [
-      { key: 'source', label: 'Source' },
-      { key: 'inquiries', label: 'Inquiries', align: 'right' },
-      { key: 'applications', label: 'Applications', align: 'right' },
-      { key: 'enrolled', label: 'Enrolled', align: 'right' },
-      { key: 'conversionRate', label: 'Conversion %', align: 'right' },
+      { key: 'inquiryDate', label: 'Inquiry Date' },
+      { key: 'studentName', label: 'Applicant' },
+      { key: 'fatherName', label: 'Father Name' },
+      { key: 'contactNumber', label: 'Phone' },
+      { key: 'programInterest', label: 'Program' },
+      { key: 'inquiryType', label: 'Inquiry Type' },
+      { key: 'officerName', label: 'Officer / Staff' },
+      { key: 'prospectusLabel', label: 'Prospectus' },
+      { key: 'conversionStatus', label: 'Status' },
+      { key: 'rollNumber', label: 'Admitted Roll No' },
+      { key: 'admissionDate', label: 'Admission Date' },
     ],
     rows,
-    totalsRow: {
-      source: 'Total',
-      inquiries: totalInquiries,
-      applications: totalApplications,
-      enrolled: totalEnrolled,
-      conversionRate: formatPct(totalEnrolled, totalInquiries),
-    },
-    charts: rows.length > 0
+    totalsRow: null,
+    charts: chartData.length > 0
       ? [{
           type: 'bar',
-          title: 'Channel Breakdown — Inquiries, Applications & Enrolled',
-          subtitle: 'Lead-to-enrollment funnel by acquisition source',
+          title: 'Lead Conversion by Inquiry Type',
           xKey: 'source',
-          data: rows.map((r) => ({
-            source: r.source,
-            inquiries: r.inquiries,
-            applications: r.applications,
-            enrolled: r.enrolled,
-          })),
+          data: chartData,
           series: [
             { dataKey: 'inquiries', label: 'Inquiries' },
-            { dataKey: 'applications', label: 'Applications' },
-            { dataKey: 'enrolled', label: 'Enrolled' },
+            { dataKey: 'converted', label: 'Converted' },
+            { dataKey: 'prospectusSold', label: 'Prospectus Sold' },
           ],
         }]
       : [],
-    secondaryTables: [
-      {
-        title: 'Converted & Pending Applicants by Source',
-        columns: [
-          { key: 'inquiryCode', label: 'Inquiry ID' },
-          { key: 'applicant', label: 'Applicant' },
-          { key: 'programName', label: 'Program' },
-          { key: 'source', label: 'Source' },
-          { key: 'conversionStatus', label: 'Status' },
-          { key: 'rollNumber', label: 'Student ID' },
-        ],
-        rows: applicantRows,
-      },
-    ],
+    secondaryTables: [],
     insight: {
-      severity: totalInquiries > 0 && totalEnrolled === 0 ? 'warning' : 'info',
-      message: topChannel
-        ? `${topChannel.source} leads conversion at ${topChannel.conversionRate} (${topChannel.enrolled}/${topChannel.inquiries}); overall inquiry-to-enrollment rate is ${formatPct(totalEnrolled, totalInquiries)}.`
-        : 'No inquiry records match the selected filters.',
+      severity: convertedCount === 0 && totalInquiries > 0 ? 'warning' : 'info',
+      message:
+        totalInquiries > 0
+          ? `${convertedCount} out of ${totalInquiries} inquiries converted to completed admissions (${conversionRate} conversion rate).`
+          : 'No inquiry records match the selected filters.',
     },
   };
 }
@@ -900,197 +1013,160 @@ async function runSourceConversion(query = {}, ctxOrUser = null) {
 // Page 6: Admissions — Missing Documents & Pending Actions
 // =============================================================================
 async function runMissingDocuments(query = {}, ctxOrUser = null) {
-  await resolveCtx(query, ctxOrUser);
+  const { sessionCtx } = await resolveCtx(query, ctxOrUser);
+  const andConds = [];
+
+  // Session
+  const sessionIds = toObjectIds(query.sessionId);
+  if (sessionIds.length > 0) {
+    andConds.push({
+      $or: [
+        { sessionId: sessionIds.length === 1 ? sessionIds[0] : { $in: sessionIds } },
+        { 'academicRecords.sessionId': sessionIds.length === 1 ? sessionIds[0] : { $in: sessionIds } },
+      ],
+    });
+  } else if (!query.sessionId && sessionCtx?.sessionObjId) {
+    andConds.push({
+      $or: [
+        { sessionId: sessionCtx.sessionObjId },
+        { 'academicRecords.sessionId': sessionCtx.sessionObjId },
+      ],
+    });
+  }
+
+  // Program
   const programIds = toObjectIds(query.programId);
+  if (programIds.length > 0) {
+    andConds.push({ programId: programIds.length === 1 ? programIds[0] : { $in: programIds } });
+  }
 
-  const inqQuery = {
-    status: { $ne: 'REJECTED' },
-    applicationStatus: { $ne: 'REJECTED' },
-    'missingDocuments.0': { $exists: true },
-  };
-  if (programIds.length > 0) inqQuery.programInterest = programIds.length === 1 ? programIds[0] : { $in: programIds };
+  // Class
+  const classIds = toObjectIds(query.classId);
+  if (classIds.length > 0) {
+    andConds.push({ classId: classIds.length === 1 ? classIds[0] : { $in: classIds } });
+  }
 
-  const studentQuery = {
+  // Section
+  const sectionIds = toObjectIds(query.sectionId);
+  if (sectionIds.length > 0) {
+    andConds.push({ sectionId: sectionIds.length === 1 ? sectionIds[0] : { $in: sectionIds } });
+  }
+
+  // Search
+  const searchCond = buildStudentSearchCondition(query.search);
+  if (searchCond) andConds.push(searchCond);
+
+  // Active / enrolled students
+  andConds.push({
     $or: [ACTIVE_STUDENT_FILTER, { status: { $regex: /^pending$/i }, passedOut: { $ne: true } }],
-  };
-  if (programIds.length > 0) studentQuery.programId = programIds.length === 1 ? programIds[0] : { $in: programIds };
+  });
 
-  const [inquiries, students, selectedFilters] = await Promise.all([
-    FrontOfficeInquiry.find(inqQuery)
-      .populate('programInterest', 'name')
-      .populate('assignedOfficerId', 'name')
+  const mongoQuery = andConds.length > 0 ? { $and: andConds } : {};
+
+  const [students, selectedFilters] = await Promise.all([
+    Student.find(mongoQuery)
+      .populate('programId', 'name level code')
+      .populate('classId', 'name')
+      .populate('sectionId', 'name')
+      .populate('assignedOfficerId', 'name staffId')
+      .populate('inquiryId', 'assignedOfficerName assignedOfficerId')
+      .sort({ rollNumber: 1, createdAt: -1 })
       .lean(),
-    Student.find(studentQuery)
-      .populate('programId', 'name')
-      .populate('inquiryId', 'assignedOfficerName')
-      .lean(),
-    resolveSelectedFilters(query, { status: 'Status', missingItem: 'Missing Item', officerName: 'Officer' }),
+    resolveSelectedFilters(query, { status: 'Status', missingItem: 'Missing Item' }),
   ]);
 
-  const studentByInqId = new Map();
+  const rawOfficer = query.officerId || query.assignedOfficerId || query.staffId;
+  const officerFilterIds = rawOfficer && rawOfficer !== 'all' ? toObjectIds(rawOfficer) : [];
+
+  const missingItemFilter = query.missingItem && query.missingItem !== 'all' ? String(query.missingItem).trim().toLowerCase() : null;
+  const statusFilter = query.status && query.status !== 'all' ? String(query.status).trim().toUpperCase() : null;
+
+  const rows = [];
+  let completeCount = 0;
+  let incompleteCount = 0;
+  let totalMissingItems = 0;
+
   for (const s of students) {
-    if (s.inquiryId) studentByInqId.set(String(s.inquiryId._id || s.inquiryId), s);
-  }
-  const inqIds = inquiries.map((i) => i._id);
-  const allLinkedForInq = inqIds.length > 0
-    ? await Student.find({ inquiryId: { $in: inqIds } }).select('inquiryId status passedOut').lean()
-    : [];
-  const closedInqIds = new Set(
-    allLinkedForInq
-      .filter((s) => !isStudentActive(s) && !/^pending$/i.test(String(s.status || '')))
-      .map((s) => String(s.inquiryId))
-  );
+    // Resolve officer
+    const officerId = s.assignedOfficerId?._id || s.assignedOfficerId || s.inquiryId?.assignedOfficerId?._id || s.inquiryId?.assignedOfficerId || null;
+    const officerName = s.assignedOfficerId?.name || s.assignedOfficerName || s.inquiryId?.assignedOfficerName || '—';
 
-  const now = new Date();
-  const statusValues = parseMulti(query.status)
-    .filter((s) => !/^all$/i.test(s))
-    .map((s) => s.trim().toUpperCase());
-  const itemValues = parseMulti(query.missingItem)
-    .filter((s) => !/^all$/i.test(s))
-    .map((s) => s.trim().toLowerCase());
-  const officerFilter = String(query.officerName || '').trim().toLowerCase();
-
-  const seenStudentDoc = new Set();
-  const rawRows = [];
-
-  const pushMissingRow = ({
-    entityId,
-    applicant,
-    programName,
-    docKey,
-    missingDocument,
-    assignedTo,
-    docStatus,
-    daysPending,
-    nextAction,
-    actionContext,
-  }) => {
-    if (statusValues.length > 0 && !statusValues.includes(docStatus)) return;
-    if (itemValues.length > 0) {
-      const kLow = String(docKey || '').toLowerCase();
-      const lLow = String(missingDocument || '').toLowerCase();
-      const matchedItem = itemValues.some((iv) => {
-        const aliasKey = Object.keys(DOC_ALIAS_GROUPS).find((ak) => ak.toLowerCase() === iv);
-        const aliases = aliasKey ? DOC_ALIAS_GROUPS[aliasKey] : [iv];
-        return aliases.includes(kLow) || lLow.includes(iv);
-      });
-      if (!matchedItem) return;
+    if (officerFilterIds.length > 0) {
+      if (!officerId || !officerFilterIds.some((id) => String(id) === String(officerId))) {
+        continue;
+      }
     }
-    if (officerFilter && !String(assignedTo || '').toLowerCase().includes(officerFilter)) return;
 
-    rawRows.push({
-      id: `${entityId}-${docKey}`,
-      entityId,
-      applicant,
-      programName,
-      missingDocument,
-      assignedTo,
-      daysPending,
-      nextAction,
-      docKey,
-      docStatus,
-      actionContext,
+    const progLevel = s.programId?.level;
+    const progName = s.programId?.name || '';
+    const docDefs = getDocDefsForProgram(progLevel, progName);
+
+    const rawDocs = s.documents;
+    const missingDefs = docDefs.filter((d) => d.mandatory && !checkDocSubmitted(d, rawDocs));
+
+    const isComplete = missingDefs.length === 0;
+    const isMatchedByItem = missingItemFilter ? missingDefs.some((d) => d.key.toLowerCase() === missingItemFilter || (d.aliases && d.aliases.some(a => a.toLowerCase() === missingItemFilter))) : true;
+
+    if (missingItemFilter && !isMatchedByItem) {
+      continue;
+    }
+
+    if (statusFilter === 'COMPLETE' && !isComplete) continue;
+    if (statusFilter === 'INCOMPLETE' && isComplete) continue;
+
+    if (isComplete) {
+      completeCount += 1;
+    } else {
+      incompleteCount += 1;
+      totalMissingItems += missingDefs.length;
+    }
+
+    const missingLabels = missingDefs.map((d) => d.label).join(', ') || 'All Complete';
+    const sName = fullName(s) || '—';
+    const fName = s.fatherOrguardian || s.fatherName || '—';
+    const classSec = [s.classId?.name, s.sectionId?.name].filter(Boolean).join(' - ') || '—';
+
+    rows.push({
+      id: String(s._id),
+      rollNumber: s.rollNumber || '—',
+      studentName: sName,
+      fatherName: fName,
+      programName: progName || '—',
+      className: classSec,
+      missingDocuments: missingLabels,
+      officerName,
+      status: isComplete ? 'Complete' : 'Incomplete',
     });
-  };
-
-  for (const inq of inquiries) {
-    if (closedInqIds.has(String(inq._id))) continue;
-    const linkedStudent = studentByInqId.get(String(inq._id)) || null;
-    const inqOfficer = resolveOfficerName(inq);
-    for (const item of inq.missingDocuments || []) {
-      const itemStatus = String(item.status || 'AWAITING_APPLICANT').toUpperCase();
-      if (itemStatus === 'COMPLETE') continue;
-      const docKey = item.docKey || item.label || 'document';
-      if (linkedStudent) seenStudentDoc.add(`${linkedStudent._id}:${docKey}`);
-      const assignedTo = item.assignedOfficerName || (inqOfficer !== 'Unassigned' ? inqOfficer : 'Admissions Desk');
-      pushMissingRow({
-        entityId: linkedStudent ? String(linkedStudent._id) : String(inq._id),
-        applicant: inq.studentName || fullName(linkedStudent) || '—',
-        programName: inq.programInterest?.name || linkedStudent?.programId?.name || 'General',
-        docKey,
-        missingDocument: item.label || STANDARD_DOC_LABELS[docKey] || EXTRA_DOC_LABELS[docKey] || formatDocKeyLabel(docKey),
-        assignedTo,
-        docStatus: itemStatus,
-        daysPending: daysBetween(item.flaggedAt || inq.appliedAt || inq.createdAt, now),
-        nextAction:
-          item.nextAction ||
-          (itemStatus === 'AWAITING_VERIFICATION' ? 'Verify submitted document' : 'Follow up with applicant'),
-        actionContext: {
-          sourceType: 'inquiry',
-          inquiryId: String(inq._id),
-          studentId: linkedStudent ? String(linkedStudent._id) : '',
-          missingDocId: item._id ? String(item._id) : '',
-          docKey,
-          status: itemStatus,
-          applicationStatus: inq.applicationStatus || 'UNDER_REVIEW',
-          assignedOfficerName: assignedTo === 'Admissions Desk' ? '' : assignedTo,
-          nextAction: item.nextAction || '',
-        },
-      });
-    }
   }
-
-  for (const s of students) {
-    const missingDocs = getMissingStudentDocs(s);
-    const inqRef = s.inquiryId && typeof s.inquiryId === 'object' ? s.inquiryId : null;
-    const assignedTo = inqRef?.assignedOfficerName || 'Admissions Desk';
-    for (const md of missingDocs) {
-      if (seenStudentDoc.has(`${s._id}:${md.docKey}`)) continue;
-      pushMissingRow({
-        entityId: String(s._id),
-        applicant: fullName(s) || s.rollNumber || '—',
-        programName: s.programId?.name || 'General',
-        docKey: md.docKey,
-        missingDocument: md.label,
-        assignedTo,
-        docStatus: 'AWAITING_APPLICANT',
-        daysPending: daysBetween(s.admissionDate || s.createdAt, now),
-        nextAction: 'Collect from student / guardian',
-        actionContext: {
-          sourceType: 'student',
-          studentId: String(s._id),
-          inquiryId: inqRef?._id ? String(inqRef._id) : s.inquiryId ? String(s.inquiryId) : '',
-          docKey: md.docKey,
-          status: 'AWAITING_APPLICANT',
-          applicationStatus: 'UNDER_REVIEW',
-          assignedOfficerName: assignedTo === 'Admissions Desk' ? '' : assignedTo,
-          nextAction: 'Collect from student / guardian',
-        },
-      });
-    }
-  }
-
-  rawRows.sort((a, b) => b.daysPending - a.daysPending);
-  const distinctEntities = new Set(rawRows.map((r) => r.entityId));
-  const awaitingApplicant = rawRows.filter((r) => r.docStatus === 'AWAITING_APPLICANT').length;
-  const awaitingVerification = rawRows.filter((r) => r.docStatus === 'AWAITING_VERIFICATION').length;
 
   return {
     selectedFilters,
     kpis: [
-      { label: 'Incomplete files', value: formatNum(distinctEntities.size) },
-      { label: 'Missing items', value: formatNum(rawRows.length) },
-      { label: 'Awaiting applicant', value: formatNum(awaitingApplicant) },
-      { label: 'Awaiting verification', value: formatNum(awaitingVerification) },
+      { label: 'Total Students', value: formatNum(students.length) },
+      { label: 'Complete Files', value: formatNum(completeCount) },
+      { label: 'Incomplete Files', value: formatNum(incompleteCount) },
+      { label: 'Missing Documents', value: formatNum(totalMissingItems) },
     ],
     columns: [
-      { key: 'applicant', label: 'Applicant' },
+      { key: 'rollNumber', label: 'Student ID / Roll No' },
+      { key: 'studentName', label: 'Student' },
+      { key: 'fatherName', label: 'Father Name' },
       { key: 'programName', label: 'Program' },
-      { key: 'missingDocument', label: 'Missing document' },
-      { key: 'assignedTo', label: 'Assigned to' },
-      { key: 'daysPending', label: 'Days pending', align: 'right' },
-      { key: 'nextAction', label: 'Next action' },
+      { key: 'className', label: 'Class & Section' },
+      { key: 'missingDocuments', label: 'Missing Documents' },
+      { key: 'officerName', label: 'Officer / Handled By' },
+      { key: 'status', label: 'Status' },
     ],
-    rows: rawRows,
+    rows,
     totalsRow: null,
     charts: [],
     secondaryTables: [],
     insight: {
-      severity: rawRows.length > 0 ? 'warning' : 'info',
+      severity: incompleteCount > 0 ? 'warning' : 'info',
       message:
-        rawRows.length > 0
-          ? `${distinctEntities.size} incomplete files have ${rawRows.length} pending document items (${awaitingApplicant} awaiting applicant, ${awaitingVerification} awaiting verification).`
-          : 'No missing documents pending across active applications and students.',
+        incompleteCount > 0
+          ? `${incompleteCount} student files are currently incomplete with ${totalMissingItems} total missing document items.`
+          : 'All filtered student admission files are complete with verified documentation.',
     },
   };
 }
@@ -1127,7 +1203,7 @@ async function updateInquiryStageAction(payload = {}, { reqUser } = {}) {
     if (inquiry.applicationStatus === 'REJECTED') inquiry.status = 'REJECTED';
   }
 
-  if (payload.status && ['NEW', 'APPROVED', 'REJECTED'].includes(String(payload.status).toUpperCase())) {
+  if (payload.status && ['NEW', 'UNDER_REVIEW', 'APPROVED', 'REJECTED'].includes(String(payload.status).toUpperCase())) {
     inquiry.status = String(payload.status).toUpperCase();
   }
 
@@ -1237,6 +1313,14 @@ async function verifyMissingDocAction(payload = {}, { reqUser } = {}) {
   return { ok: true, message: `Document "${docKey || 'item'}" marked as ${targetStatus}` };
 }
 
+const NAVIGATE_TO_INQUIRY_DEF = {
+  name: 'navigate-to-inquiry',
+  label: 'View / Edit',
+  scope: 'row',
+  type: 'navigate',
+  path: '/front-office/inquiry',
+};
+
 const UPDATE_INQUIRY_STAGE_DEF = {
   name: 'admissions-update-inquiry-stage',
   label: 'Update Status',
@@ -1292,27 +1376,30 @@ const CATALOG = [
     title: 'Admissions — Inquiry & Lead Register',
     purpose: 'Track every admission inquiry and its follow-up status.',
     filterSchema: [
-      { key: 'dateFrom', label: 'Date From', type: 'date' },
-      { key: 'dateTo', label: 'Date To', type: 'date' },
+      { key: 'sessionId', label: 'Academic Session', type: 'session' },
       { key: 'programId', label: 'Program', type: 'program' },
-      { key: 'source', label: 'Source', type: 'select', options: SOURCE_OPTIONS },
+      { key: 'inquiryType', label: 'Inquiry Type', type: 'select', options: INQUIRY_TYPE_OPTIONS },
+      { key: 'assignedOfficerId', label: 'Assigned Officer', type: 'staff' },
       {
         key: 'status',
         label: 'Status',
         type: 'select',
         options: [
-          { value: 'NEW', label: 'NEW' },
-          { value: 'APPROVED', label: 'APPROVED' },
-          { value: 'REJECTED', label: 'REJECTED' },
+          { value: 'NEW', label: 'New' },
+          { value: 'UNDER_REVIEW', label: 'Under Review' },
           { value: 'Follow-up', label: 'Follow-up' },
-          { value: 'Applied', label: 'Applied' },
+          { value: 'APPROVED', label: 'Approved' },
           { value: 'Enrolled', label: 'Enrolled' },
+          { value: 'REJECTED', label: 'Rejected' },
         ],
       },
+      { key: 'dateFrom', label: 'Date From', type: 'date' },
+      { key: 'dateTo', label: 'Date To', type: 'date' },
       { key: 'search', label: 'Search', type: 'text', placeholder: 'Applicant, phone, ID...' },
     ],
-    inlineActions: [UPDATE_INQUIRY_STAGE_DEF],
+    inlineActions: [NAVIGATE_TO_INQUIRY_DEF],
   },
+  /*
   {
     key: 'admissions-application-register',
     pageNumber: 3,
@@ -1342,9 +1429,10 @@ const CATALOG = [
       { key: 'search', label: 'Search', type: 'text', placeholder: 'Application ID, applicant...' },
     ],
   },
+  */
   {
     key: 'admissions-enrollment-summary',
-    pageNumber: 4,
+    pageNumber: 3,
     module: 'Admissions',
     categoryKey: 'Admissions',
     rbacModule: 'Students',
@@ -1354,6 +1442,7 @@ const CATALOG = [
     filterSchema: [
       { key: 'sessionId', label: 'Academic Session', type: 'session' },
       { key: 'programId', label: 'Program', type: 'program' },
+      { key: 'assignedOfficerId', label: 'Officer / Staff', type: 'staff' },
       { key: 'dateFrom', label: 'Admission From', type: 'date' },
       { key: 'dateTo', label: 'Admission To', type: 'date' },
       {
@@ -1361,12 +1450,11 @@ const CATALOG = [
         label: 'Status',
         type: 'select',
         options: [
-          { value: 'Enrolled', label: 'Enrolled' },
-          { value: 'ACTIVE', label: 'ACTIVE' },
-          { value: 'CANCELLED', label: 'CANCELLED' },
-          { value: 'STRUCK_OFF', label: 'STRUCK_OFF' },
-          { value: 'EXPELLED', label: 'EXPELLED' },
-          { value: 'GRADUATED', label: 'GRADUATED' },
+          { value: 'ACTIVE', label: 'Active' },
+          { value: 'CANCELLED', label: 'Cancelled' },
+          { value: 'STRUCK_OFF', label: 'Struck Off' },
+          { value: 'EXPELLED', label: 'Expelled' },
+          { value: 'GRADUATED', label: 'Graduated' },
         ],
       },
       {
@@ -1379,11 +1467,12 @@ const CATALOG = [
           { value: 'Other', label: 'Other' },
         ],
       },
+      { key: 'search', label: 'Search', type: 'text', placeholder: 'Roll number, student name...' },
     ],
   },
   {
     key: 'admissions-source-conversion',
-    pageNumber: 5,
+    pageNumber: 4,
     module: 'Admissions',
     categoryKey: 'Admissions',
     rbacModule: 'Students',
@@ -1393,15 +1482,47 @@ const CATALOG = [
     title: 'Admissions — Source & Conversion Analysis',
     purpose: 'Compare which inquiry channels produce completed admissions.',
     filterSchema: [
+      { key: 'sessionId', label: 'Academic Session', type: 'session' },
+      { key: 'programId', label: 'Program', type: 'program' },
+      { key: 'inquiryType', label: 'Inquiry Type', type: 'select', options: INQUIRY_TYPE_OPTIONS },
+      { key: 'assignedOfficerId', label: 'Officer / Staff', type: 'staff' },
+      {
+        key: 'conversionStatus',
+        label: 'Conversion Status',
+        type: 'select',
+        options: [
+          { value: 'CONVERTED', label: 'Converted (Admitted Student)' },
+          { value: 'PENDING', label: 'Pending (Inquiry Only)' },
+          { value: 'REJECTED', label: 'Rejected' },
+        ],
+      },
+      {
+        key: 'prospectusSold',
+        label: 'Prospectus Sold',
+        type: 'select',
+        options: [
+          { value: 'true', label: 'Prospectus Sold' },
+          { value: 'false', label: 'Prospectus Not Sold' },
+        ],
+      },
+      {
+        key: 'gender',
+        label: 'Gender',
+        type: 'select',
+        options: [
+          { value: 'Male', label: 'Male' },
+          { value: 'Female', label: 'Female' },
+          { value: 'Other', label: 'Other' },
+        ],
+      },
       { key: 'dateFrom', label: 'Date From', type: 'date' },
       { key: 'dateTo', label: 'Date To', type: 'date' },
-      { key: 'programId', label: 'Program', type: 'program' },
-      { key: 'source', label: 'Source', type: 'select', options: SOURCE_OPTIONS },
+      { key: 'search', label: 'Search', type: 'text', placeholder: 'Applicant, phone, ID...' },
     ],
   },
   {
     key: 'admissions-missing-documents',
-    pageNumber: 6,
+    pageNumber: 5,
     module: 'Admissions',
     categoryKey: 'Admissions',
     rbacModule: 'Students',
@@ -1409,31 +1530,42 @@ const CATALOG = [
     title: 'Admissions — Missing Documents & Pending Actions',
     purpose: 'Identify applications that cannot proceed because information or documents are missing.',
     filterSchema: [
+      { key: 'sessionId', label: 'Academic Session', type: 'session' },
+      { key: 'programId', label: 'Program', type: 'program' },
+      { key: 'classId', label: 'Class', type: 'class' },
+      { key: 'sectionId', label: 'Section', type: 'section' },
+      { key: 'assignedOfficerId', label: 'Officer / Staff', type: 'staff' },
       {
         key: 'status',
-        label: 'Status',
+        label: 'File Status',
         type: 'select',
         options: [
-          { value: 'AWAITING_APPLICANT', label: 'Awaiting Applicant' },
-          { value: 'AWAITING_VERIFICATION', label: 'Awaiting Verification' },
+          { value: 'INCOMPLETE', label: 'Incomplete Files' },
+          { value: 'COMPLETE', label: 'Complete Files' },
         ],
       },
-      { key: 'programId', label: 'Program', type: 'program' },
       {
         key: 'missingItem',
-        label: 'Missing Item',
+        label: 'Missing Document',
         type: 'select',
-        options: STANDARD_DOC_KEYS.map((k) => ({ value: k, label: STANDARD_DOC_LABELS[k] })),
+        options: [
+          { value: 'formB', label: 'Student CNIC / Form-B' },
+          { value: 'fatherCnic', label: 'Father / Guardian CNIC' },
+          { value: 'dmcMatric', label: '10th DMC' },
+          { value: 'dmcIntermediate', label: 'FSC DMC' },
+          { value: 'pictures', label: '4 Passport Size Pictures' },
+          { value: 'affidavit', label: 'Affidavit' },
+          { value: 'migration', label: 'Migration Certificate' },
+        ],
       },
-      { key: 'officerName', label: 'Officer', type: 'text', placeholder: 'Filter by officer...' },
+      { key: 'search', label: 'Search', type: 'text', placeholder: 'Roll number, student name...' },
     ],
-    inlineActions: [VERIFY_MISSING_DOC_DEF, UPDATE_INQUIRY_STAGE_DEF],
   },
 ];
 
 const HANDLERS = {
   'admissions-inquiry-register': runInquiryRegister,
-  'admissions-application-register': runApplicationRegister,
+  // 'admissions-application-register': runApplicationRegister,
   'admissions-enrollment-summary': runEnrollmentSummary,
   'admissions-source-conversion': runSourceConversion,
   'admissions-missing-documents': runMissingDocuments,
@@ -1442,6 +1574,10 @@ const HANDLERS = {
 const ACTIONS = {
   'admissions-update-inquiry-stage': updateInquiryStageAction,
   'admissions-verify-missing-doc': verifyMissingDocAction,
+  'navigate-to-inquiry': async (payload) => ({
+    ok: true,
+    navigatePath: `/front-office/inquiry?inquiryId=${payload?.inquiryId || ''}`,
+  }),
 };
 
 module.exports = { CATALOG, HANDLERS, ACTIONS };

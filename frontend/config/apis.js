@@ -3320,10 +3320,15 @@ export const bulkCreateMarks = async (payload) => {
 
   for (let i = 0; i < records.length; i += CHUNK_SIZE) {
     const chunk = records.slice(i, i + CHUNK_SIZE);
+    const isLastChunk = i + CHUNK_SIZE >= records.length;
     try {
+      const chunkPayload = { records: chunk };
+      if (isLastChunk && payload?.studentRemarks) {
+        chunkPayload.studentRemarks = payload.studentRemarks;
+      }
       const { data } = await axios.post(
         `${base_url}/exams/marks/bulk`,
-        { records: chunk },
+        chunkPayload,
         {
           withCredentials: true,
         }
@@ -3561,6 +3566,91 @@ export const getResults = async (arg1, arg2) => {
   }
 };
 
+export const getGradeSchemes = async (filters = {}) => {
+  try {
+    const params = new URLSearchParams();
+    if (filters && typeof filters === "object" && !filters.queryKey) {
+      if (filters.level && filters.level !== "ALL") params.append("level", filters.level);
+    }
+    const qs = params.toString();
+    const { data } = await axios.get(`${base_url}/exams/grade-schemes${qs ? `?${qs}` : ""}`, {
+      withCredentials: true,
+    });
+    return data;
+  } catch (error) {
+    const message =
+      error.response?.data?.message ||
+      error.response?.data?.error ||
+      error.message ||
+      "Something went wrong";
+    throw { message, status: error.response?.status || 500 };
+  }
+};
+
+export const getGradeSchemeById = async (id) => {
+  try {
+    const { data } = await axios.get(`${base_url}/exams/grade-schemes/${id}`, {
+      withCredentials: true,
+    });
+    return data;
+  } catch (error) {
+    const message =
+      error.response?.data?.message ||
+      error.response?.data?.error ||
+      error.message ||
+      "Something went wrong";
+    throw { message, status: error.response?.status || 500 };
+  }
+};
+
+export const createGradeScheme = async (payload) => {
+  try {
+    const { data } = await axios.post(`${base_url}/exams/grade-schemes`, payload, {
+      withCredentials: true,
+    });
+    return data;
+  } catch (error) {
+    const message =
+      error.response?.data?.message ||
+      error.response?.data?.error ||
+      error.message ||
+      "Something went wrong";
+    throw { message, status: error.response?.status || 500 };
+  }
+};
+
+export const updateGradeScheme = async (id, payload) => {
+  try {
+    const { data } = await axios.patch(`${base_url}/exams/grade-schemes/${id}`, payload, {
+      withCredentials: true,
+    });
+    return data;
+  } catch (error) {
+    const message =
+      error.response?.data?.message ||
+      error.response?.data?.error ||
+      error.message ||
+      "Something went wrong";
+    throw { message, status: error.response?.status || 500 };
+  }
+};
+
+export const deleteGradeScheme = async (id) => {
+  try {
+    const { data } = await axios.delete(`${base_url}/exams/grade-schemes/${id}`, {
+      withCredentials: true,
+    });
+    return data;
+  } catch (error) {
+    const message =
+      error.response?.data?.message ||
+      error.response?.data?.error ||
+      error.message ||
+      "Something went wrong";
+    throw { message, status: error.response?.status || 500 };
+  }
+};
+
 export const getStudentResult = async (studentId, examId) => {
   try {
     const { data } = await axios.get(
@@ -3580,15 +3670,17 @@ export const getStudentResult = async (studentId, examId) => {
   }
 };
 
-export const generateResults = async (examId, classId) => {
+export const generateResults = async (examId, classId, studentRemarks = null) => {
   try {
     const params = new URLSearchParams();
     params.append('examId', examId);
     if (classId) params.append('classId', classId);
 
+    const body = studentRemarks ? { studentRemarks } : {};
+
     const { data } = await axios.post(
       `${base_url}/exams/result/generate?${params.toString()}`,
-      {},
+      body,
       {
         withCredentials: true,
       }
@@ -3605,20 +3697,32 @@ export const generateResults = async (examId, classId) => {
 };
 
 // Positions APIs
-export const getPositions = async (examId, classId) => {
+export const getPositions = async (examId, classId, sectionId) => {
   try {
-    const validExamId =
-      examId && typeof examId === "object"
-        ? (examId.queryKey ? undefined : examId.id || examId._id || undefined)
-        : examId;
-    const validClassId =
-      classId && typeof classId === "object"
-        ? (classId.queryKey ? undefined : classId.id || classId._id || undefined)
-        : classId;
+    let validExamId, validClassId, validSectionId;
+    if (examId && typeof examId === "object" && !examId.queryKey && (examId.examId || examId.classId || examId.sectionId)) {
+      validExamId = examId.examId;
+      validClassId = examId.classId;
+      validSectionId = examId.sectionId;
+    } else {
+      validExamId =
+        examId && typeof examId === "object"
+          ? (examId.queryKey ? undefined : examId.id || examId._id || undefined)
+          : examId;
+      validClassId =
+        classId && typeof classId === "object"
+          ? (classId.queryKey ? undefined : classId.id || classId._id || undefined)
+          : classId;
+      validSectionId =
+        sectionId && typeof sectionId === "object"
+          ? (sectionId.queryKey ? undefined : sectionId.id || sectionId._id || undefined)
+          : sectionId;
+    }
 
     const params = new URLSearchParams();
     if (validExamId && validExamId !== "*" && validExamId !== "all") params.append('examId', validExamId);
     if (validClassId && validClassId !== "*" && validClassId !== "all") params.append('classId', validClassId);
+    if (validSectionId && validSectionId !== "*" && validSectionId !== "all") params.append('sectionId', validSectionId);
 
     const url = params.toString()
       ? `${base_url}/exams/positions/all?${params.toString()}`
@@ -6946,19 +7050,6 @@ export const logReportExport = async (reportKey, payload = {}) => {
   }
 };
 
-export const getGradeSchemes = async () => {
-  try {
-    const response = await axios.get(`${base_url}/reports/meta/grade-schemes`, {
-      withCredentials: true,
-    });
-    return response.data?.gradeSchemes || response.data || [];
-  } catch (error) {
-    throw {
-      message: extractReadableApiError(error, "Unable to load grading schemes right now."),
-      status: error.response?.status || 500,
-    };
-  }
-};
 
 export const runReportInlineAction = async (reportKey, action, payload = {}) => {
   try {

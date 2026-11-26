@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useState, useCallback, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/table";
 import { Trophy, Award, Printer, SlidersHorizontal, Search } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
+import { Badge } from "@/components/ui/badge";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 import {
   getExams,
@@ -29,7 +30,9 @@ import {
   getStudents,
   getClasses,
   getAcademicSessions,
+  getProgramNames,
 } from "@/services/api";
+import { getGradeSchemes, getSections } from "../../../config/apis";
 import { extractId } from "@/lib/utils.jsx";
 import { isStudentActive } from "@/lib/studentStatus";
 import { formatNormalizedFullName, matchesSearchTokens } from "@/lib/studentSearch";
@@ -60,13 +63,25 @@ export const PositionsTab = () => {
 
   const [positionsSessionFilter, setPositionsSessionFilter] = useState("");
   const [positionsFilterExam, setPositionsFilterExam] = useState("");
+  const [positionsFilterSection, setPositionsFilterSection] = useState("");
   const [positionsStudentSearch, setPositionsStudentSearch] = useState("");
   const [showPositionsFilters, setShowPositionsFilters] = useState(false);
+  const sessionInitializedRef = React.useRef(false);
 
   const { data: sessions = [] } = useQuery({
     queryKey: ["academicSessions"],
     queryFn: getAcademicSessions,
   });
+
+  useEffect(() => {
+    if (!sessionInitializedRef.current && sessions && sessions.length > 0) {
+      const active = sessions.find((s) => s.isActive) || sessions[0];
+      if (active) {
+        setPositionsSessionFilter(extractId(active.id || active._id));
+      }
+      sessionInitializedRef.current = true;
+    }
+  }, [sessions]);
 
   const { data: classesData = [] } = useQuery({
     queryKey: ["classes"],
@@ -76,6 +91,16 @@ export const PositionsTab = () => {
   const { data: exams = [], isLoading: isLoadingExams } = useQuery({
     queryKey: ["exams"],
     queryFn: () => getExams(),
+  });
+
+  const { data: programs = [] } = useQuery({
+    queryKey: ["programs"],
+    queryFn: getProgramNames,
+  });
+
+  const { data: gradeSchemes = [] } = useQuery({
+    queryKey: ["grade-schemes"],
+    queryFn: () => getGradeSchemes(),
   });
 
   const { data: rawStudents = [] } = useQuery({
@@ -88,6 +113,54 @@ export const PositionsTab = () => {
     return list.filter(isStudentActive);
   }, [rawStudents]);
 
+  const resolveGradeSchemeForExam = useCallback((examOrId) => {
+    const examId = extractId(examOrId?.id || examOrId?._id || examOrId);
+    const examObj = exams.find((e) => extractId(e.id || e._id) === examId);
+    if (!examObj) return null;
+
+    const linkedSchemeId = extractId(examObj.gradeSchemeId?._id || examObj.gradeSchemeId);
+    if (linkedSchemeId) {
+      const explicitScheme = gradeSchemes.find((gs) => extractId(gs.id || gs._id) === linkedSchemeId);
+      if (explicitScheme && Array.isArray(explicitScheme.bands) && explicitScheme.bands.length > 0) {
+        return explicitScheme;
+      }
+    }
+
+    const progId = extractId(examObj.programId?._id || examObj.programId || examObj.program?._id || examObj.program);
+    const progObj = programs.find((p) => extractId(p.id || p._id) === progId);
+    const academicLevel = progObj?.level;
+
+    if (academicLevel) {
+      const levelDefault = gradeSchemes.find((gs) => gs.level === academicLevel && gs.isDefault);
+      if (levelDefault && Array.isArray(levelDefault.bands) && levelDefault.bands.length > 0) return levelDefault;
+      const anyLevel = gradeSchemes.find((gs) => gs.level === academicLevel);
+      if (anyLevel && Array.isArray(anyLevel.bands) && anyLevel.bands.length > 0) return anyLevel;
+    }
+
+    const defScheme = gradeSchemes.find((gs) => gs.isDefault);
+    if (defScheme && Array.isArray(defScheme.bands) && defScheme.bands.length > 0) return defScheme;
+
+    return null;
+  }, [exams, gradeSchemes, programs]);
+
+  const computeGradeWithScheme = useCallback((pct, scheme, academicLevel) => {
+    const numPct = Number(pct || 0);
+    if (!scheme || !Array.isArray(scheme.bands) || scheme.bands.length === 0) {
+      return { grade: "N/A", gpa: null, remarks: "" };
+    }
+    const isUg = (academicLevel === "UNDERGRADUATE") || (scheme.level === "UNDERGRADUATE");
+    const sortedBands = [...scheme.bands].sort((a, b) => Number(b.minPct) - Number(a.minPct));
+    const matched =
+      sortedBands.find((b) => numPct >= Number(b.minPct) && numPct <= Number(b.maxPct ?? 100)) ||
+      sortedBands.find((b) => numPct >= Number(b.minPct)) ||
+      sortedBands[sortedBands.length - 1];
+
+    const grade = matched?.grade || "F";
+    const gpa = isUg && matched?.gpa !== null && matched?.gpa !== undefined ? Number(matched.gpa) : null;
+    const remarks = matched?.interpretation || "";
+    return { grade, gpa, remarks };
+  }, []);
+
   const sessionName = sessions.find((s) => extractId(s.id || s._id) === positionsSessionFilter)?.name;
   const filteredExams = positionsSessionFilter
     ? exams.filter((e) => {
@@ -96,14 +169,35 @@ export const PositionsTab = () => {
       })
     : exams;
 
+  const selectedExamObj = useMemo(() => {
+    return exams.find((e) => extractId(e.id || e._id) === positionsFilterExam);
+  }, [exams, positionsFilterExam]);
+
+  const selectedClassId = extractId(selectedExamObj?.classId?._id || selectedExamObj?.classId || selectedExamObj?.class);
+
+  const { data: rawSectionsData = [] } = useQuery({
+    queryKey: ["sections", selectedClassId],
+    queryFn: () => getSections({ classId: selectedClassId }),
+    enabled: !!selectedClassId,
+  });
+
+  const availableSections = useMemo(() => {
+    const list = Array.isArray(rawSectionsData) ? rawSectionsData : (rawSectionsData?.sections || []);
+    return list;
+  }, [rawSectionsData]);
+
   const { data: positions = [] } = useQuery({
-    queryKey: ["positions", positionsFilterExam],
+    queryKey: ["positions", positionsFilterExam, selectedClassId, positionsFilterSection],
     queryFn: () =>
       getPositions(
-        positionsFilterExam && positionsFilterExam !== "*" ? positionsFilterExam : undefined
+        positionsFilterExam && positionsFilterExam !== "*" ? positionsFilterExam : undefined,
+        selectedClassId || undefined,
+        positionsFilterSection && positionsFilterSection !== "*" ? positionsFilterSection : undefined
       ),
     enabled: !!(positionsFilterExam && positionsFilterExam !== "*"),
   });
+
+
 
   const generatePositionsMutation = useMutation({
     mutationFn: ({ examId, classId }) => generatePositions(examId, classId),
@@ -327,8 +421,17 @@ export const PositionsTab = () => {
         </div>
 
         ${Object.entries(groupedPositions)
-          .map(
-            ([examName, classes]) => `
+          .map(([examName, classes]) => {
+            const firstPos = Object.values(classes).flat()[0];
+            const examId = extractId(firstPos?.exam?.id || firstPos?.exam?._id || firstPos?.examId || positionsFilterExam);
+            const examObj = exams.find((e) => extractId(e.id || e._id) === examId) || exams.find((e) => `${e.examName || "Exam"} - ${e.session || ""}` === examName);
+            const scheme = resolveGradeSchemeForExam(examObj);
+            const progId = extractId(examObj?.programId?._id || examObj?.programId || examObj?.program?._id || examObj?.program);
+            const progObj = programs.find((p) => extractId(p.id || p._id) === progId);
+            const academicLevel = progObj?.level || scheme?.level;
+            const isUgExam = academicLevel === "UNDERGRADUATE";
+
+            return `
           <div class="exam-section">
             <div class="meta-strip">
               <div>
@@ -347,7 +450,15 @@ export const PositionsTab = () => {
 
             ${Object.entries(classes)
               .map(
-                ([className, classPositions]) => `
+                ([className, rawClassPositions]) => {
+                  const classPositions = [...rawClassPositions].sort((a, b) => {
+                    if (a.isPass !== b.isPass) return a.isPass ? -1 : 1;
+                    if (Math.abs((b.percentage || 0) - (a.percentage || 0)) > 1e-6) return (b.percentage || 0) - (a.percentage || 0);
+                    if (Math.abs((b.obtainedMarks || 0) - (a.obtainedMarks || 0)) > 1e-6) return (b.obtainedMarks || 0) - (a.obtainedMarks || 0);
+                    if ((a.absenteesCount || 0) !== (b.absenteesCount || 0)) return (a.absenteesCount || 0) - (b.absenteesCount || 0);
+                    return String(a.student?.rollNumber || a.rollNumber || '').localeCompare(String(b.student?.rollNumber || b.rollNumber || ''));
+                  });
+                  return `
               <h3 style="margin: 10px 0 6px 0; font-size: 13px; font-weight: 700; color: #0f172a;">Class: ${className}</h3>
               <table>
                 <thead>
@@ -355,33 +466,43 @@ export const PositionsTab = () => {
                     <th class="text-center" style="width: 50px;">Pos</th>
                     <th>Student Name</th>
                     <th style="width: 90px;">Roll No</th>
+                    <th style="width: 70px;">Section</th>
                     <th class="text-center" style="width: 60px;">Total</th>
                     <th class="text-center" style="width: 60px;">Obtained</th>
                     <th class="text-center" style="width: 60px;">%</th>
                     <th class="text-center" style="width: 60px;">Grade</th>
+                    ${isUgExam ? '<th class="text-center" style="width: 50px;">GPA</th>' : ''}
+                    <th class="text-center" style="width: 65px;">Absents</th>
+                    <th style="width: 100px;">Remarks</th>
                   </tr>
                 </thead>
                 <tbody>
                   ${classPositions
-                    .map((pos) => {
+                    .map((pos, pIdx) => {
                       const student = pos.student || students.find((s) => extractId(s.id || s._id) === extractId(pos.studentId));
+                      const posRank = pos.position || (pIdx + 1);
+                      const secName = student?.sectionId?.name || pos.section?.name || pos.sectionName || "—";
                       return `
                     <tr>
-                      <td class="text-center" style="font-weight: 700;">${pos.position} ${
-                        pos.position === 1
+                      <td class="text-center" style="font-weight: 700;">${posRank} ${
+                        posRank === 1
                           ? "🥇"
-                          : pos.position === 2
+                          : posRank === 2
                           ? "🥈"
-                          : pos.position === 3
+                          : posRank === 3
                           ? "🥉"
                           : ""
                       }</td>
                       <td style="font-weight: 600;">${getFullName(student)}</td>
                       <td style="font-family: monospace; font-weight: 600;">${student?.rollNumber || "N/A"}</td>
+                      <td>${secName}</td>
                       <td class="text-center">${pos.totalMarks}</td>
                       <td class="text-center" style="font-weight: 700;">${pos.obtainedMarks}</td>
                       <td class="text-center">${(pos.percentage || 0).toFixed(2)}%</td>
-                      <td class="text-center" style="font-weight: 700;">${pos.grade || "N/A"}</td>
+                      <td class="text-center" style="font-weight: 700; color: ${pos.isPass === false ? '#b91c1c' : '#0f172a'};">${pos.grade || "N/A"}</td>
+                      ${isUgExam ? `<td class="text-center" style="font-weight: 700;">${pos.gpa !== null && pos.gpa !== undefined ? Number(pos.gpa).toFixed(2) : "—"}</td>` : ''}
+                      <td class="text-center" style="font-weight: 600;">${pos.absenteesCount ?? 0}</td>
+                      <td style="color: #475569; font-style: italic;">${pos.remarks || "—"}</td>
                     </tr>
                   `;
                     })
@@ -393,7 +514,8 @@ export const PositionsTab = () => {
                 <span>Total Candidates Ranked: <strong>${classPositions.length}</strong></span>
                 <span>Top Position: <strong>${classPositions[0]?.student ? getFullName(classPositions[0].student) : classPositions[0]?.studentName || "N/A"} (${(classPositions[0]?.percentage || 0).toFixed(2)}%)</strong></span>
               </div>
-            `
+            `;
+                }
               )
               .join("")}
 
@@ -413,8 +535,8 @@ export const PositionsTab = () => {
             </div>
             <div class="page-break"></div>
           </div>
-        `
-          )
+        `;
+          })
           .join("")}
       </body>
       </html>
@@ -473,7 +595,7 @@ export const PositionsTab = () => {
               : "max-h-0 opacity-0 -translate-y-1 pointer-events-none"
           }`}
         >
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
               <Label>Filter by Session</Label>
               <Select
@@ -481,6 +603,7 @@ export const PositionsTab = () => {
                 onValueChange={(v) => {
                   setPositionsSessionFilter(v === "__all__" ? "" : v);
                   setPositionsFilterExam("");
+                  setPositionsFilterSection("");
                 }}
               >
                 <SelectTrigger>
@@ -492,7 +615,7 @@ export const PositionsTab = () => {
                     const sId = extractId(s.id || s._id);
                     return (
                       <SelectItem key={sId} value={sId}>
-                        {s.name}
+                        {s.name}{s.isActive ? " (Active)" : ""}
                       </SelectItem>
                     );
                   })}
@@ -505,12 +628,39 @@ export const PositionsTab = () => {
               <SearchableSelect
                 options={examOptions}
                 value={positionsFilterExam}
-                onChange={(v) => setPositionsFilterExam(v)}
+                onChange={(v) => {
+                  setPositionsFilterExam(v);
+                  setPositionsFilterSection("");
+                }}
                 placeholder="Select exam"
                 allLabel="All Exams"
                 isLoading={isLoadingExams}
                 searchPlaceholder="Search exam name, class, program..."
               />
+            </div>
+
+            <div>
+              <Label>Filter by Section</Label>
+              <Select
+                value={positionsFilterSection || "__all__"}
+                onValueChange={(v) => setPositionsFilterSection(v === "__all__" ? "" : v)}
+                disabled={!selectedClassId || availableSections.length === 0}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder={!selectedClassId ? "Select an exam first" : availableSections.length === 0 ? "No sections" : "All Sections"} />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__all__">All Sections</SelectItem>
+                  {availableSections.map((sec) => {
+                    const secId = extractId(sec.id || sec._id);
+                    return (
+                      <SelectItem key={secId} value={secId}>
+                        {sec.name}
+                      </SelectItem>
+                    );
+                  })}
+                </SelectContent>
+              </Select>
             </div>
           </div>
         </div>
@@ -580,74 +730,114 @@ export const PositionsTab = () => {
                 return acc;
               }, {});
 
-              return Object.entries(groupedPositions).map(([examName, classes]) => (
-                <div key={examName} className="mb-6">
-                  <h3 className="text-lg font-semibold mb-4">{examName}</h3>
-                  {Object.entries(classes).map(([className, classPositions]) => {
-                    const sortedPositions = classPositions.sort((a, b) => a.position - b.position);
-                    return (
-                      <Card key={className} className="mb-4">
-                        <CardHeader>
-                          <CardTitle className="text-md">Class: {className}</CardTitle>
-                        </CardHeader>
-                        <CardContent>
-                          <Table>
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead className="text-sm px-3 py-2 w-16">Position</TableHead>
-                                <TableHead className="py-2 px-3 text-sm">Student Name</TableHead>
-                                <TableHead className="py-2 px-3 text-sm">Roll No</TableHead>
-                                <TableHead className="text-sm px-3 py-2 text-right">Total</TableHead>
-                                <TableHead className="text-sm px-3 py-2 text-right">Obtained</TableHead>
-                                <TableHead className="text-sm px-3 py-2 text-right">%</TableHead>
-                                <TableHead className="py-2 px-3 text-sm">Grade</TableHead>
-                                <TableHead className="text-sm px-3 py-2 text-right">GPA</TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {sortedPositions.map((pos, idx) => {
-                                const student = pos.student || students.find((s) => extractId(s.id || s._id) === extractId(pos.studentId));
-                                return (
-                                  <TableRow key={pos.id || idx}>
-                                    <TableCell className="text-sm px-3 py-2 font-bold">
-                                      {pos.position === 1
-                                        ? "🥇 1"
-                                        : pos.position === 2
-                                        ? "🥈 2"
-                                        : pos.position === 3
-                                        ? "🥉 3"
-                                        : pos.position}
-                                    </TableCell>
-                                    <TableCell className="py-2 px-3 text-sm">
-                                      {getFullName(student)}
-                                    </TableCell>
-                                    <TableCell className="py-2 px-3 text-sm">
-                                      {student?.rollNumber || "N/A"}
-                                    </TableCell>
-                                    <TableCell className="text-sm px-3 py-2 text-right">
-                                      {pos.totalMarks}
-                                    </TableCell>
-                                    <TableCell className="text-sm px-3 py-2 text-right">
-                                      {pos.obtainedMarks}
-                                    </TableCell>
-                                    <TableCell className="text-sm px-3 py-2 text-right">
-                                      {(pos.percentage || 0).toFixed(2)}%
-                                    </TableCell>
-                                    <TableCell className="py-2 px-3 text-sm">{pos.grade || "N/A"}</TableCell>
-                                    <TableCell className="text-sm px-3 py-2 text-right">
-                                      {(pos.gpa || 0).toFixed(2)}
-                                    </TableCell>
-                                  </TableRow>
-                                );
-                              })}
-                            </TableBody>
-                          </Table>
-                        </CardContent>
-                      </Card>
-                    );
-                  })}
-                </div>
-              ));
+              return Object.entries(groupedPositions).map(([examName, classes]) => {
+                const firstPosInExam = Object.values(classes).flat()[0];
+                const examId = extractId(firstPosInExam?.exam?.id || firstPosInExam?.exam?._id || firstPosInExam?.examId || positionsFilterExam);
+                const examObj = exams.find((e) => extractId(e.id || e._id) === examId) || exams.find((e) => `${e.examName || "Exam"} - ${e.session || ""}` === examName);
+                const scheme = resolveGradeSchemeForExam(examObj);
+                const progId = extractId(examObj?.programId?._id || examObj?.programId || examObj?.program?._id || examObj?.program);
+                const progObj = programs.find((p) => extractId(p.id || p._id) === progId);
+                const academicLevel = progObj?.level || scheme?.level;
+                const isUgExam = academicLevel === "UNDERGRADUATE";
+
+                return (
+                  <div key={examName} className="mb-6">
+                    <h3 className="text-lg font-semibold mb-4">{examName}</h3>
+                    {Object.entries(classes).map(([className, classPositions]) => {
+                      const sortedPositions = [...classPositions].sort((a, b) => {
+                        if (a.isPass !== b.isPass) return a.isPass ? -1 : 1;
+                        if (Math.abs((b.percentage || 0) - (a.percentage || 0)) > 1e-6) return (b.percentage || 0) - (a.percentage || 0);
+                        if (Math.abs((b.obtainedMarks || 0) - (a.obtainedMarks || 0)) > 1e-6) return (b.obtainedMarks || 0) - (a.obtainedMarks || 0);
+                        if ((a.absenteesCount || 0) !== (b.absenteesCount || 0)) return (a.absenteesCount || 0) - (b.absenteesCount || 0);
+                        return String(a.student?.rollNumber || a.rollNumber || '').localeCompare(String(b.student?.rollNumber || b.rollNumber || ''));
+                      });
+                      return (
+                        <Card key={className} className="mb-4">
+                          <CardHeader>
+                            <CardTitle className="text-md">Class: {className}</CardTitle>
+                          </CardHeader>
+                          <CardContent>
+                            <Table>
+                              <TableHeader>
+                                <TableRow>
+                                  <TableHead className="text-sm px-3 py-2 w-16">Position</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Student Name</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Roll No</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Section</TableHead>
+                                  <TableHead className="text-sm px-3 py-2 text-right">Total</TableHead>
+                                  <TableHead className="text-sm px-3 py-2 text-right">Obtained</TableHead>
+                                  <TableHead className="text-sm px-3 py-2 text-right">%</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Grade</TableHead>
+                                  {isUgExam && <TableHead className="text-sm px-3 py-2 text-right">GPA</TableHead>}
+                                  <TableHead className="py-2 px-3 text-sm text-center">Absents</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Remarks</TableHead>
+                                </TableRow>
+                              </TableHeader>
+                              <TableBody>
+                                {sortedPositions.map((pos, idx) => {
+                                  const student = pos.student || students.find((s) => extractId(s.id || s._id) === extractId(pos.studentId));
+                                  const posRank = pos.position || (idx + 1);
+                                  return (
+                                    <TableRow key={pos.id || idx}>
+                                      <TableCell className="text-sm px-3 py-2 font-bold">
+                                        {posRank === 1
+                                          ? "🥇 1"
+                                          : posRank === 2
+                                          ? "🥈 2"
+                                          : posRank === 3
+                                          ? "🥉 3"
+                                          : posRank}
+                                      </TableCell>
+                                      <TableCell className="py-2 px-3 text-sm">
+                                        {getFullName(student)}
+                                      </TableCell>
+                                      <TableCell className="py-2 px-3 text-sm">
+                                        {student?.rollNumber || "N/A"}
+                                      </TableCell>
+                                      <TableCell className="py-2 px-3 text-sm">
+                                        <Badge variant="outline" className="font-normal text-xs">
+                                          {student?.sectionId?.name || pos.section?.name || pos.sectionName || "—"}
+                                        </Badge>
+                                      </TableCell>
+                                      <TableCell className="text-sm px-3 py-2 text-right">
+                                        {pos.totalMarks}
+                                      </TableCell>
+                                      <TableCell className="text-sm px-3 py-2 text-right">
+                                        {pos.obtainedMarks}
+                                      </TableCell>
+                                      <TableCell className="text-sm px-3 py-2 text-right">
+                                        {(pos.percentage || 0).toFixed(2)}%
+                                      </TableCell>
+                                      <TableCell className="py-2 px-3 text-sm">
+                                        <span className={pos.grade === 'F' ? "text-destructive font-bold" : "text-foreground font-semibold"}>
+                                          {pos.grade || "N/A"}
+                                        </span>
+                                      </TableCell>
+                                      {isUgExam && (
+                                        <TableCell className="text-sm px-3 py-2 text-right">
+                                          {pos.gpa !== null && pos.gpa !== undefined ? Number(pos.gpa).toFixed(2) : "—"}
+                                        </TableCell>
+                                      )}
+                                      <TableCell className="py-2 px-3 text-sm text-center">
+                                        <Badge variant={pos.absenteesCount > 0 ? "secondary" : "outline"} className="text-xs">
+                                          {pos.absenteesCount || 0} absents
+                                        </Badge>
+                                      </TableCell>
+                                      <TableCell className="py-2 px-3 text-sm text-muted-foreground italic max-w-xs truncate" title={pos.remarks || ""}>
+                                        {pos.remarks || "—"}
+                                      </TableCell>
+                                    </TableRow>
+                                  );
+                                })}
+                              </TableBody>
+                            </Table>
+                          </CardContent>
+                        </Card>
+                      );
+                    })}
+                  </div>
+                );
+              });
             })()}
           </div>
         )}

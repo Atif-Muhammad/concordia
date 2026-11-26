@@ -49,7 +49,7 @@ class AcademicsService {
   }
 
   async getProgramNames() {
-    return Program.find().select('name code rollPrefix departmentId').sort({ name: 1 });
+    return Program.find().select('name code rollPrefix departmentId level').sort({ name: 1 });
   }
 
   async createProgram(data) {

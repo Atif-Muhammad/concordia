@@ -24,3 +24,5 @@ dist-ssr
 *.sw?
 
 .env
+src/components/__tests__/
+src/pages/__tests__/

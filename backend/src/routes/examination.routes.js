@@ -25,6 +25,14 @@ router.post('/positions/generate', authMiddleware, examinationController.generat
 router.put('/positions/update', authMiddleware, examinationController.updateResult);
 router.delete('/positions/delete', authMiddleware, examinationController.deleteResult);
 
+// Grade Schemes (MUST be defined before /:id)
+router.get('/grade-schemes', examinationController.getGradeSchemes);
+router.get('/grade-schemes/:id', examinationController.getGradeSchemeById);
+router.post('/grade-schemes', authMiddleware, examinationController.createGradeScheme);
+router.patch('/grade-schemes/:id', authMiddleware, examinationController.updateGradeScheme);
+router.put('/grade-schemes/:id', authMiddleware, examinationController.updateGradeScheme);
+router.delete('/grade-schemes/:id', authMiddleware, examinationController.deleteGradeScheme);
+
 // Exams (General routes first, parameterized /:id routes last)
 router.get('/', examinationController.getExams);
 router.get('/all', examinationController.getExams);

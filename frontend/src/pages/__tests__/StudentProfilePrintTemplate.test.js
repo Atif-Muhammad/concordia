@@ -7,8 +7,8 @@ import {
 
 describe("StudentProfilePrintTemplate", () => {
   const mockPrograms = [
-    { _id: "prog-1", name: "F.Sc Pre-Medical" },
-    { _id: "prog-2", name: "ICS Computer Science" },
+    { _id: "prog-1", name: "BS Computer Science", level: "UNDERGRADUATE" },
+    { _id: "prog-2", name: "ICS Computer Science", level: "INTERMEDIATE" },
   ];
   const mockClasses = [
     { _id: "class-1", name: "1st Year (11th)", programId: "prog-1" },
@@ -107,7 +107,7 @@ describe("StudentProfilePrintTemplate", () => {
 
       expect(resolved.fullName).toBe("Ali Khan");
       expect(resolved.rollNumber).toBe("2026-FSC-001");
-      expect(resolved.programName).toBe("F.Sc Pre-Medical");
+      expect(resolved.programName).toBe("BS Computer Science");
       expect(resolved.className).toBe("1st Year (11th)");
       expect(resolved.sectionName).toBe("Section A");
       expect(resolved.sessionName).toBe("2025-2027");
@@ -136,6 +136,29 @@ describe("StudentProfilePrintTemplate", () => {
       expect(resolved.totalPlanAmount).toBe(80000);
       expect(resolved.totalPaidAmount).toBe(40000);
       expect(resolved.totalBalance).toBe(40000);
+    });
+
+    it("correctly resolves required documents for intermediate student (excluding FSC DMC)", () => {
+      const student = {
+        _id: "stu-inter",
+        fName: "Usman",
+        programId: "prog-2",
+        documents: {
+          formB: true,
+          fatherCnic: true,
+          dmcMatric: true,
+          pictures: true,
+          affidavit: true,
+          migration: false,
+        },
+      };
+      const resolved = resolveStudentProfileData({
+        student,
+        programData: mockPrograms,
+      });
+      expect(resolved.docsList.some((d) => d.key === "dmcIntermediate")).toBe(false);
+      expect(resolved.docsList.find((d) => d.key === "formB")?.isSubmitted).toBe(true);
+      expect(resolved.docsList.find((d) => d.key === "migration")?.isSubmitted).toBe(false);
     });
 
     it("correctly identifies SETTLED installment status", () => {

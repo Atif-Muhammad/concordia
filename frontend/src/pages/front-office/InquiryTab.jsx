@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useCallback, useRef, useEffect } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -54,10 +55,15 @@ import {
   CalendarClock,
   Clock,
   RotateCcw,
+  User,
+  GraduationCap,
+  Receipt,
+  MessageSquare,
 } from "lucide-react";
-import { format, addDays, addMonths } from "date-fns";
+import { format, addDays } from "date-fns";
 import { useToast } from "@/hooks/use-toast";
 import usePermissions from "@/hooks/usePermissions";
+import { cn } from "@/lib/utils";
 import {
   INPUT_LIMITS,
   firstError,
@@ -84,8 +90,10 @@ import {
   createInquiryFollowUp,
   updateInquiryFollowUp,
   deleteInquiryFollowUp,
+  getAllStaff,
 } from "../../../config/apis";
 import StudentForm from "@/components/students/StudentForm";
+import SearchableSelect from "@/components/ui/SearchableSelect";
 
 const getStatusColor = (status) => {
   switch (status?.toLowerCase()) {
@@ -97,6 +105,9 @@ const getStatusColor = (status) => {
     case "resolved":
     case "approved":
       return "bg-green-50 text-green-700 border-green-200";
+    case "under_review":
+    case "under review":
+      return "bg-sky-50 text-sky-700 border-sky-200";
     case "rejected":
       return "bg-red-50 text-red-700 border-red-200";
     default:
@@ -121,10 +132,15 @@ export default function InquiryTab() {
   const queryClient = useQueryClient();
   const { canCreate, canUpdate, canDelete } = usePermissions("Front Office", "inquiry");
 
+  const [searchParams] = useSearchParams();
+  const urlInquiryId = searchParams.get("inquiryId");
+  const urlSearch = searchParams.get("search");
+
   const [inquiryDialog, setInquiryDialog] = useState(false);
   const [editingInquiry, setEditingInquiry] = useState(null);
   const [selectedProgram, setSelectedProgram] = useState("");
-  const [inquiryNameSearch, setInquiryNameSearch] = useState("");
+  const [selectedOfficer, setSelectedOfficer] = useState("");
+  const [inquiryNameSearch, setInquiryNameSearch] = useState(urlSearch || "");
 
   const [deleteDialog, setDeleteDialog] = useState({ open: false, id: "" });
   const [rejectDialog, setRejectDialog] = useState({ open: false, inquiry: null });
@@ -165,6 +181,9 @@ export default function InquiryTab() {
     prospectusFee: "",
     prospectusReceipt: "",
     referenceBody: "",
+    assignedOfficerId: "",
+    assignedOfficerName: "",
+    status: "NEW",
   });
   const [inquiryErrors, setInquiryErrors] = useState({});
 
@@ -184,7 +203,6 @@ export default function InquiryTab() {
   });
   const [followUpFormData, setFollowUpFormData] = useState({
     date: "",
-    slab: "1_DAY",
     status: "PENDING",
     remarks: "",
   });
@@ -210,6 +228,23 @@ export default function InquiryTab() {
     queryFn: getAcademicSessions,
   });
 
+  const { data: officersData = [], isLoading: officersLoading } = useQuery({
+    queryKey: ["staff-officers-non-teaching"],
+    queryFn: () => getAllStaff({ isNonTeaching: true, status: "ACTIVE" }),
+    staleTime: 60_000,
+  });
+
+  const staffOptions = useMemo(() => {
+    const arr = Array.isArray(officersData)
+      ? officersData
+      : officersData?.staff || officersData?.data || [];
+    return arr.map((s) => ({
+      value: String(s._id || s.id),
+      label: s.staffId ? `${s.name || s.fullName} (${s.staffId})` : (s.name || s.fullName || "Staff Member"),
+      keywords: `${s.name || ""} ${s.staffId || ""} ${s.department || ""}`,
+    }));
+  }, [officersData]);
+
   const {
     data: inquiriesData,
     isLoading: inquiriesLoading,
@@ -232,9 +267,38 @@ export default function InquiryTab() {
     !query.trim() || String(value || "").toLowerCase().includes(query.trim().toLowerCase());
 
   const filteredInquiries = useMemo(
-    () => inquiries.filter((inquiry) => nameMatches(inquiry.studentName, inquiryNameSearch)),
-    [inquiries, inquiryNameSearch]
+    () =>
+      inquiries.filter((inquiry) => {
+        const matchesQuery =
+          nameMatches(inquiry.studentName, inquiryNameSearch) ||
+          nameMatches(inquiry.fatherName, inquiryNameSearch) ||
+          nameMatches(inquiry.contactNumber, inquiryNameSearch);
+        if (!matchesQuery) return false;
+        if (selectedOfficer && selectedOfficer !== "*") {
+          const offId = inquiry.assignedOfficerId?._id || inquiry.assignedOfficerId;
+          if (String(offId) !== String(selectedOfficer)) return false;
+        }
+        return true;
+      }),
+    [inquiries, inquiryNameSearch, selectedOfficer]
   );
+
+  useEffect(() => {
+    if (urlInquiryId && inquiries.length > 0) {
+      const target = inquiries.find(
+        (i) => String(i.id || i._id) === String(urlInquiryId)
+      );
+      if (target) {
+        setViewDetailsDialog({ open: true, data: target });
+      }
+    }
+  }, [urlInquiryId, inquiries]);
+
+  useEffect(() => {
+    if (urlSearch && !inquiryNameSearch) {
+      setInquiryNameSearch(urlSearch);
+    }
+  }, [urlSearch]);
 
   const observer = useRef();
   const lastInquiryElementRef = useCallback(
@@ -378,13 +442,20 @@ export default function InquiryTab() {
   });
 
   const acceptInquiryMutation = useMutation({
-    mutationFn: async ({ studentData, inquiryId }) => {
+    mutationFn: async ({ studentData, inquiryId, assignedOfficerId, assignedOfficerName }) => {
       let studentWithInquiry;
       if (studentData instanceof FormData) {
         studentData.append("inquiryId", String(inquiryId));
+        if (assignedOfficerId) studentData.append("assignedOfficerId", String(assignedOfficerId));
+        if (assignedOfficerName) studentData.append("assignedOfficerName", String(assignedOfficerName));
         studentWithInquiry = studentData;
       } else {
-        studentWithInquiry = { ...studentData, inquiryId: String(inquiryId) };
+        studentWithInquiry = {
+          ...studentData,
+          inquiryId: String(inquiryId),
+          ...(assignedOfficerId ? { assignedOfficerId: String(assignedOfficerId) } : {}),
+          ...(assignedOfficerName ? { assignedOfficerName: String(assignedOfficerName) } : {}),
+        };
       }
 
       const student = await createStudent(studentWithInquiry);
@@ -477,7 +548,6 @@ export default function InquiryTab() {
   const handleOpenAddFollowUp = () => {
     setFollowUpFormData({
       date: format(addDays(new Date(), 1), "yyyy-MM-dd"),
-      slab: "1_DAY",
       status: "PENDING",
       remarks: "",
     });
@@ -488,7 +558,6 @@ export default function InquiryTab() {
   const handleOpenEditFollowUp = (followUp) => {
     setFollowUpFormData({
       date: followUp.date ? followUp.date.split("T")[0] : "",
-      slab: followUp.slab || "CUSTOM",
       status: followUp.status || "PENDING",
       remarks: followUp.remarks || "",
     });
@@ -500,31 +569,10 @@ export default function InquiryTab() {
     setFollowUpFormDialog({ open: false, mode: "create", followUp: null });
     setFollowUpFormData({
       date: "",
-      slab: "1_DAY",
       status: "PENDING",
       remarks: "",
     });
     setFollowUpErrors({});
-  };
-
-  const handleFollowUpSlabSelect = (slabVal) => {
-    let newDate = followUpFormData.date;
-    if (slabVal === "1_DAY") {
-      newDate = format(addDays(new Date(), 1), "yyyy-MM-dd");
-    } else if (slabVal === "3_DAYS") {
-      newDate = format(addDays(new Date(), 3), "yyyy-MM-dd");
-    } else if (slabVal === "1_WEEK") {
-      newDate = format(addDays(new Date(), 7), "yyyy-MM-dd");
-    } else if (slabVal === "2_WEEKS") {
-      newDate = format(addDays(new Date(), 14), "yyyy-MM-dd");
-    } else if (slabVal === "1_MONTH") {
-      newDate = format(addMonths(new Date(), 1), "yyyy-MM-dd");
-    }
-    setFollowUpFormData((prev) => ({
-      ...prev,
-      slab: slabVal,
-      date: newDate,
-    }));
   };
 
   const handleFollowUpSubmit = () => {
@@ -577,8 +625,12 @@ export default function InquiryTab() {
       prospectusFee: "",
       prospectusReceipt: "",
       referenceBody: "",
+      assignedOfficerId: "",
+      assignedOfficerName: "",
+      status: "NEW",
     });
     setEditingInquiry(null);
+    setInquiryErrors({});
     setInquiryDialog(false);
   };
 
@@ -635,19 +687,27 @@ export default function InquiryTab() {
       ...inquiryForm,
       programInterest: inquiryForm.programInterest || undefined,
       sessionId: inquiryForm.sessionId || undefined,
+      assignedOfficerId: inquiryForm.assignedOfficerId || undefined,
+      assignedOfficerName: inquiryForm.assignedOfficerName || undefined,
       prospectusFee: inquiryForm.prospectusFee ? Number(inquiryForm.prospectusFee) : undefined,
       prospectusSold: !!inquiryForm.prospectusSold,
     };
 
     if (editingInquiry) {
       const { remarks, ...rest } = payload;
-      updateMutation.mutate({ id: editingInquiry.id, payload: rest });
+      updateMutation.mutate({
+        id: editingInquiry.id,
+        payload: {
+          ...rest,
+          status: inquiryForm.status || editingInquiry.status || "NEW",
+        },
+      });
       if (remarks && typeof remarks === "string" && remarks.trim()) {
         addRemarkMutation.mutate({ id: editingInquiry.id, remark: remarks.trim() });
       }
     } else {
       const { remarks, ...rest } = payload;
-      const createData = { ...rest, status: "NEW" };
+      const createData = { ...rest, status: inquiryForm.status || "NEW" };
       if (remarks && typeof remarks === "string" && remarks.trim()) {
         createData.remarks = [{ text: remarks.trim(), date: new Date() }];
       }
@@ -681,8 +741,15 @@ export default function InquiryTab() {
       prospectusFee: inquiry.prospectusFee?.toString() || "",
       prospectusReceipt: inquiry.prospectusReceipt || "",
       referenceBody: inquiry.referenceBody || "",
+      assignedOfficerId:
+        inquiry.assignedOfficerId?._id?.toString() ||
+        inquiry.assignedOfficerId?.id?.toString() ||
+        (typeof inquiry.assignedOfficerId === "string" ? inquiry.assignedOfficerId : ""),
+      assignedOfficerName: inquiry.assignedOfficerName || inquiry.assignedOfficerId?.name || "",
+      status: inquiry.status || "NEW",
     });
     setEditingInquiry(inquiry);
+    setInquiryErrors({});
     setInquiryDialog(true);
   };
 
@@ -854,6 +921,19 @@ export default function InquiryTab() {
               ))}
             </SelectContent>
           </Select>
+          <div className="w-full sm:w-[200px]">
+            <SearchableSelect
+              options={staffOptions}
+              value={selectedOfficer}
+              onChange={setSelectedOfficer}
+              placeholder="Filter by officer"
+              allLabel="All Officers"
+              allowAll={true}
+              isLoading={officersLoading}
+              searchPlaceholder="Search officer..."
+              className="h-8 sm:h-9 text-xs sm:text-sm"
+            />
+          </div>
           {canCreate && (
             <Button
               size="sm"
@@ -868,17 +948,36 @@ export default function InquiryTab() {
             </Button>
           )}
           <Dialog open={inquiryDialog} onOpenChange={setInquiryDialog}>
-            <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto">
+            <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto">
               <DialogHeader>
-                <DialogTitle>{editingInquiry ? "Edit" : "New"} Inquiry</DialogTitle>
+                <DialogTitle className="text-xl font-bold flex items-center gap-2">
+                  <UserPlus className="w-5 h-5 text-primary" />
+                  {editingInquiry ? "Edit" : "New"} Admission Inquiry
+                </DialogTitle>
               </DialogHeader>
-              <div className="space-y-5">
-                {/* Student Information */}
-                <div>
-                  <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-2">
-                    Student Information
-                  </p>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="space-y-6 py-2">
+                {/* 1. Personal Information */}
+                <div className="rounded-xl border border-border/80 bg-slate-50/50 dark:bg-slate-900/40 p-4 sm:p-5 space-y-4 shadow-2xs">
+                  <div className="flex items-center justify-between pb-3 border-b border-border/60">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center font-bold">
+                        <User className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 className="text-base sm:text-lg font-bold text-foreground tracking-tight">
+                          Personal Information
+                        </h3>
+                        <p className="text-xs text-muted-foreground">
+                          Applicant identification, parent details, and contact info
+                        </p>
+                      </div>
+                    </div>
+                    <Badge variant="outline" className="text-[11px] font-normal">
+                      Section 1 of 4
+                    </Badge>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                     <div className="space-y-1">
                       <Label>Student Name *</Label>
                       <Input
@@ -886,6 +985,7 @@ export default function InquiryTab() {
                         onChange={(e) =>
                           setInquiryForm({ ...inquiryForm, studentName: e.target.value })
                         }
+                        placeholder="Enter full student name"
                         className={inquiryErrors.studentName ? "border-destructive" : ""}
                       />
                       <FieldError message={inquiryErrors.studentName} />
@@ -912,6 +1012,7 @@ export default function InquiryTab() {
                         onChange={(e) =>
                           setInquiryForm({ ...inquiryForm, fatherName: e.target.value })
                         }
+                        placeholder="Enter father or guardian name"
                         className={inquiryErrors.fatherName ? "border-destructive" : ""}
                       />
                       <FieldError message={inquiryErrors.fatherName} />
@@ -980,7 +1081,7 @@ export default function InquiryTab() {
                         </SelectContent>
                       </Select>
                     </div>
-                    <div className="space-y-1 md:col-span-2">
+                    <div className="space-y-1">
                       <Label>
                         Address{" "}
                         <span className="text-muted-foreground text-xs">(optional)</span>
@@ -990,17 +1091,34 @@ export default function InquiryTab() {
                         onChange={(e) =>
                           setInquiryForm({ ...inquiryForm, address: e.target.value })
                         }
+                        placeholder="Residential address"
                       />
                     </div>
                   </div>
                 </div>
 
-                {/* Inquiry Details */}
-                <div>
-                  <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-2">
-                    Inquiry Details
-                  </p>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {/* 2. Inquiry Details */}
+                <div className="rounded-xl border border-border/80 bg-slate-50/50 dark:bg-slate-900/40 p-4 sm:p-5 space-y-4 shadow-2xs">
+                  <div className="flex items-center justify-between pb-3 border-b border-border/60">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center font-bold">
+                        <GraduationCap className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 className="text-base sm:text-lg font-bold text-foreground tracking-tight">
+                          Inquiry Details
+                        </h3>
+                        <p className="text-xs text-muted-foreground">
+                          Program interest, academic session, status, and assigned counselor
+                        </p>
+                      </div>
+                    </div>
+                    <Badge variant="outline" className="text-[11px] font-normal">
+                      Section 2 of 4
+                    </Badge>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                     <div className="space-y-1">
                       <Label>Program Interest</Label>
                       <Select
@@ -1021,8 +1139,9 @@ export default function InquiryTab() {
                         </SelectContent>
                       </Select>
                     </div>
+
                     <div className="space-y-1">
-                      <Label>Session</Label>
+                      <Label>Academic Session</Label>
                       <Select
                         value={inquiryForm.sessionId}
                         onValueChange={(v) =>
@@ -1042,6 +1161,27 @@ export default function InquiryTab() {
                         </SelectContent>
                       </Select>
                     </div>
+
+                    <div className="space-y-1">
+                      <Label>Status</Label>
+                      <Select
+                        value={inquiryForm.status || "NEW"}
+                        onValueChange={(v) =>
+                          setInquiryForm((prev) => ({ ...prev, status: v }))
+                        }
+                      >
+                        <SelectTrigger>
+                          <SelectValue placeholder="Select status" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="NEW">New</SelectItem>
+                          <SelectItem value="UNDER_REVIEW">Under Review</SelectItem>
+                          <SelectItem value="APPROVED">Approved</SelectItem>
+                          <SelectItem value="REJECTED">Rejected</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
                     <div className="space-y-1">
                       <Label>Inquiry Type</Label>
                       <Select
@@ -1065,6 +1205,28 @@ export default function InquiryTab() {
                         </SelectContent>
                       </Select>
                     </div>
+
+                    <div className="space-y-1">
+                      <Label>Assigned Officer / Staff</Label>
+                      <SearchableSelect
+                        options={staffOptions}
+                        value={inquiryForm.assignedOfficerId}
+                        onChange={(val) => {
+                          const match = staffOptions.find((opt) => String(opt.value) === String(val));
+                          setInquiryForm((prev) => ({
+                            ...prev,
+                            assignedOfficerId: val || "",
+                            assignedOfficerName: match ? match.label.replace(/\s*\([^)]*\)$/, "") : "",
+                          }));
+                        }}
+                        placeholder="Select officer..."
+                        allLabel="Unassigned"
+                        allowAll={true}
+                        isLoading={officersLoading}
+                        searchPlaceholder="Search officer by name or ID..."
+                      />
+                    </div>
+
                     <div className="space-y-1">
                       <Label>Previous Institute</Label>
                       <Input
@@ -1075,10 +1237,12 @@ export default function InquiryTab() {
                             previousInstitute: e.target.value,
                           })
                         }
+                        placeholder="Last attended school/college"
                       />
                     </div>
+
                     {inquiryForm.inquiryType === "REFERENCE" && (
-                      <div className="space-y-1">
+                      <div className="space-y-1 md:col-span-2">
                         <Label>Reference Name/Body</Label>
                         <Input
                           value={inquiryForm.referenceBody}
@@ -1088,19 +1252,35 @@ export default function InquiryTab() {
                               referenceBody: e.target.value,
                             })
                           }
-                          placeholder="Enter reference name or body"
+                          placeholder="Enter reference name or organization"
                         />
                       </div>
                     )}
                   </div>
                 </div>
 
-                {/* Prospectus */}
-                <div>
-                  <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-2">
-                    Prospectus
-                  </p>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                {/* 3. Prospectus */}
+                <div className="rounded-xl border border-border/80 bg-slate-50/50 dark:bg-slate-900/40 p-4 sm:p-5 space-y-4 shadow-2xs">
+                  <div className="flex items-center justify-between pb-3 border-b border-border/60">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center font-bold">
+                        <Receipt className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 className="text-base sm:text-lg font-bold text-foreground tracking-tight">
+                          Prospectus
+                        </h3>
+                        <p className="text-xs text-muted-foreground">
+                          Prospectus sale status, fee, and receipt tracking
+                        </p>
+                      </div>
+                    </div>
+                    <Badge variant="outline" className="text-[11px] font-normal">
+                      Section 3 of 4
+                    </Badge>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 items-end">
                     <div className="space-y-1">
                       <Label>Prospectus Sold</Label>
                       <Select
@@ -1124,6 +1304,7 @@ export default function InquiryTab() {
                         </SelectContent>
                       </Select>
                     </div>
+
                     {inquiryForm.prospectusSold && (
                       <>
                         <div className="space-y-1">
@@ -1158,28 +1339,45 @@ export default function InquiryTab() {
                   </div>
                 </div>
 
-                {/* Remarks */}
-                <div>
-                  <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-2">
-                    Remarks
-                  </p>
+                {/* 4. Remarks */}
+                <div className="rounded-xl border border-border/80 bg-slate-50/50 dark:bg-slate-900/40 p-4 sm:p-5 space-y-4 shadow-2xs">
+                  <div className="flex items-center justify-between pb-3 border-b border-border/60">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center font-bold">
+                        <MessageSquare className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 className="text-base sm:text-lg font-bold text-foreground tracking-tight">
+                          Remarks
+                        </h3>
+                        <p className="text-xs text-muted-foreground">
+                          Counselor remarks, interaction history, and internal notes
+                        </p>
+                      </div>
+                    </div>
+                    <Badge variant="outline" className="text-[11px] font-normal">
+                      Section 4 of 4
+                    </Badge>
+                  </div>
+
                   {editingInquiry &&
                     Array.isArray(editingInquiry.remarks) &&
                     editingInquiry.remarks.length > 0 && (
-                      <div className="max-h-32 overflow-y-auto space-y-2 p-2 bg-muted/20 rounded border text-sm mb-2 scrollbar-thin">
+                      <div className="max-h-32 overflow-y-auto space-y-2 p-2.5 bg-muted/30 rounded-lg border text-sm scrollbar-thin">
                         {editingInquiry.remarks.map((r, i) => (
-                          <div key={i} className="border-b last:border-0 pb-1">
+                          <div key={i} className="border-b last:border-0 pb-1.5">
                             <div className="flex justify-between items-center text-[10px] text-muted-foreground">
-                              <span className="font-semibold">{r.author}</span>
+                              <span className="font-semibold text-primary">{r.author || "Staff"}</span>
                               <span className="italic">
                                 {r.date ? new Date(r.date).toLocaleString() : ""}
                               </span>
                             </div>
-                            <p className="text-xs">{r.text}</p>
+                            <p className="text-xs mt-0.5 text-foreground leading-snug">{r.text}</p>
                           </div>
                         ))}
                       </div>
                     )}
+
                   <div className="space-y-1">
                     <Label>{editingInquiry ? "Add New Remark" : "Remark"}</Label>
                     <Textarea
@@ -1187,14 +1385,15 @@ export default function InquiryTab() {
                       onChange={(e) =>
                         setInquiryForm({ ...inquiryForm, remarks: e.target.value })
                       }
-                      placeholder="Add inquiry remarks"
-                      rows={2}
+                      placeholder="Add inquiry remarks or counselor notes..."
+                      rows={3}
                     />
                     <FieldError message={inquiryErrors.remarks} />
                   </div>
                 </div>
               </div>
-              <DialogFooter>
+
+              <DialogFooter className="pt-2">
                 <Button variant="outline" onClick={closeInquiryDialog}>
                   Cancel
                 </Button>
@@ -1219,6 +1418,7 @@ export default function InquiryTab() {
                   <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold hidden lg:table-cell">Father Name</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold hidden lg:table-cell">Phone</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold">Program</TableHead>
+                  <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold hidden xl:table-cell">Assigned Officer</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold">Status</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold hidden md:table-cell">Actions</TableHead>
                 </TableRow>
@@ -1227,7 +1427,7 @@ export default function InquiryTab() {
                 {filteredInquiries.length === 0 ? (
                   <TableRow>
                     <TableCell
-                      colSpan={7}
+                      colSpan={8}
                       className="py-2 px-3 text-sm text-center text-muted-foreground"
                     >
                       No inquiries found.
@@ -1237,13 +1437,18 @@ export default function InquiryTab() {
                   <>
                     {filteredInquiries.map((inquiry, index) => (
                       <TableRow
-                        key={inquiry.id}
+                        key={inquiry.id || inquiry._id}
                         ref={
                           index === filteredInquiries.length - 1
                             ? lastInquiryElementRef
                             : null
                         }
-                        className="cursor-pointer hover:bg-muted/50 transition-colors active:bg-muted/80"
+                        className={cn(
+                          "cursor-pointer hover:bg-muted/50 transition-colors active:bg-muted/80",
+                          urlInquiryId &&
+                            String(inquiry.id || inquiry._id) === String(urlInquiryId) &&
+                            "bg-amber-100/70 dark:bg-amber-950/40 border-l-4 border-l-amber-500 font-medium"
+                        )}
                         onClick={() =>
                           setViewDetailsDialog({
                             open: true,
@@ -1271,20 +1476,26 @@ export default function InquiryTab() {
                           <div className="md:hidden text-[10px] text-muted-foreground font-normal mt-0.5">
                             {inquiry.createdAt?.split("T")[0]}
                           </div>
+                          <div className="xl:hidden text-[10px] text-muted-foreground font-normal mt-0.5">
+                            Officer: {inquiry.assignedOfficerName || inquiry.assignedOfficerId?.name || "Unassigned"}
+                          </div>
+                        </TableCell>
+                        <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm hidden xl:table-cell">
+                          {inquiry.assignedOfficerName || inquiry.assignedOfficerId?.name || "Unassigned"}
                         </TableCell>
                         <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm">
                           <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] sm:text-xs font-medium ${getStatusColor(
+                            className={`px-2 py-0.5 rounded-full text-[10px] sm:text-xs font-medium border ${getStatusColor(
                               inquiry.status
                             )}`}
                           >
-                            {inquiry.status || "NEW"}
+                            {(inquiry.status || "NEW").replace(/_/g, " ")}
                           </span>
                         </TableCell>
                         <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm hidden md:table-cell" onClick={(e) => e.stopPropagation()}>
                         <div className="flex gap-2">
-                          {/* If inquiry is NEW or pending */}
-                          {canUpdate && (inquiry.status === "NEW" || !inquiry.status) && (
+                          {/* If inquiry is NEW, pending, or UNDER_REVIEW */}
+                          {canUpdate && (inquiry.status === "NEW" || !inquiry.status || inquiry.status === "UNDER_REVIEW") && (
                             <>
                               <Tooltip>
                                 <TooltipTrigger asChild>
@@ -1522,7 +1733,7 @@ export default function InquiryTab() {
                     viewDetailsDialog.data.status
                   )}`}
                 >
-                  {viewDetailsDialog.data.status || "NEW"}
+                  {(viewDetailsDialog.data.status || "NEW").replace(/_/g, " ")}
                 </span>
                 {viewDetailsDialog.data.inquiryType && (
                   <span className="px-3 py-1 rounded-full text-xs font-medium bg-blue-50 text-blue-700 border border-blue-200">
@@ -1650,6 +1861,16 @@ export default function InquiryTab() {
                       {viewDetailsDialog.data.inquiryType?.replace(/_/g, " ") || "—"}
                     </p>
                   </div>
+                  <div>
+                    <p className="text-[10px] text-muted-foreground uppercase font-semibold">
+                      Assigned Officer
+                    </p>
+                    <p className="text-sm font-medium">
+                      {viewDetailsDialog.data.assignedOfficerName ||
+                        viewDetailsDialog.data.assignedOfficerId?.name ||
+                        "—"}
+                    </p>
+                  </div>
                   {viewDetailsDialog.data?.inquiryType === "REFERENCE" && (
                     <div className="col-span-2">
                       <p className="text-[10px] text-muted-foreground uppercase font-semibold">
@@ -1697,8 +1918,7 @@ export default function InquiryTab() {
 
               {((Array.isArray(viewDetailsDialog.data.followUps) &&
                 viewDetailsDialog.data.followUps.length > 0) ||
-                viewDetailsDialog.data.followUpDate ||
-                viewDetailsDialog.data.followUpSlab) && (
+                viewDetailsDialog.data.followUpDate) && (
                 <div>
                   <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-2">
                     Follow-up History
@@ -1722,11 +1942,6 @@ export default function InquiryTab() {
                                 : "—"}
                             </span>
                             <div className="flex items-center gap-1.5">
-                              {fu.slab && (
-                                <Badge variant="outline" className="text-[10px] bg-white">
-                                  {fu.slab.replace(/_/g, " ")}
-                                </Badge>
-                              )}
                               <span
                                 className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${getFollowUpStatusColor(
                                   fu.status
@@ -1745,7 +1960,7 @@ export default function InquiryTab() {
                       ))}
                     </div>
                   ) : (
-                    <div className="grid grid-cols-2 gap-3 bg-amber-50 border border-amber-200 rounded-lg p-3">
+                    <div className="bg-amber-50 border border-amber-200 rounded-lg p-3">
                       <div>
                         <p className="text-[10px] text-muted-foreground uppercase font-semibold">
                           Follow Up Date
@@ -1756,15 +1971,6 @@ export default function InquiryTab() {
                                 viewDetailsDialog.data.followUpDate
                               ).toLocaleDateString()
                             : "—"}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[10px] text-muted-foreground uppercase font-semibold">
-                          Slab
-                        </p>
-                        <p className="text-sm font-medium">
-                          {viewDetailsDialog.data.followUpSlab?.replace(/_/g, " ") ||
-                            "—"}
                         </p>
                       </div>
                     </div>
@@ -1797,6 +2003,26 @@ export default function InquiryTab() {
                     </div>
                   </div>
                 )}
+                <DialogFooter className="mt-4 pt-3 border-t flex items-center justify-between sm:justify-between w-full">
+                  <Button
+                    variant="outline"
+                    onClick={() => setViewDetailsDialog({ open: false, data: null })}
+                  >
+                    Close
+                  </Button>
+                  {canUpdate && (
+                    <Button
+                      onClick={() => {
+                        const inq = viewDetailsDialog.data;
+                        setViewDetailsDialog({ open: false, data: null });
+                        handleEditInquiry(inq);
+                      }}
+                    >
+                      <Edit className="w-4 h-4 mr-1.5" />
+                      Edit Inquiry
+                    </Button>
+                  )}
+                </DialogFooter>
             </div>
           )}
         </DialogContent>
@@ -1866,6 +2092,14 @@ export default function InquiryTab() {
               acceptInquiryMutation.mutate({
                 studentData: data,
                 inquiryId: selectedInquiryForAccept.id || selectedInquiryForAccept._id,
+                assignedOfficerId:
+                  selectedInquiryForAccept.assignedOfficerId?._id ||
+                  selectedInquiryForAccept.assignedOfficerId?.id ||
+                  (typeof selectedInquiryForAccept.assignedOfficerId === "string" ? selectedInquiryForAccept.assignedOfficerId : null),
+                assignedOfficerName:
+                  selectedInquiryForAccept.assignedOfficerName ||
+                  selectedInquiryForAccept.assignedOfficerId?.name ||
+                  "",
               });
             }}
             isSubmitting={acceptInquiryMutation.isPending}
@@ -1937,11 +2171,6 @@ export default function InquiryTab() {
                                 })
                               : "—"}
                           </span>
-                          {fu.slab && (
-                            <Badge variant="outline" className="text-xs font-normal">
-                              {fu.slab.replace(/_/g, " ")}
-                            </Badge>
-                          )}
                           <span
                             className={`px-2 py-0.5 rounded-full text-xs font-medium border ${getFollowUpStatusColor(
                               fu.status
@@ -2019,14 +2248,6 @@ export default function InquiryTab() {
                               day: "numeric",
                             })}
                           </span>
-                          {followUpListDialog.inquiry.followUpSlab && (
-                            <Badge variant="outline" className="text-xs font-normal">
-                              {followUpListDialog.inquiry.followUpSlab.replace(
-                                /_/g,
-                                " "
-                              )}
-                            </Badge>
-                          )}
                           <span className="px-2 py-0.5 rounded-full text-xs font-medium border bg-amber-50 text-amber-700 border-amber-200">
                             LEGACY
                           </span>
@@ -2059,27 +2280,6 @@ export default function InquiryTab() {
           </DialogHeader>
 
           <div className="space-y-4 py-2">
-            {/* Slab Shortcut */}
-            <div className="space-y-1">
-              <Label>Quick Follow-up Slab (Shortcut)</Label>
-              <Select
-                value={followUpFormData.slab}
-                onValueChange={handleFollowUpSlabSelect}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Select shortcut or custom" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="CUSTOM">Custom Date</SelectItem>
-                  <SelectItem value="1_DAY">Tomorrow (+1 Day)</SelectItem>
-                  <SelectItem value="3_DAYS">In 3 Days (+3 Days)</SelectItem>
-                  <SelectItem value="1_WEEK">In 1 Week (+7 Days)</SelectItem>
-                  <SelectItem value="2_WEEKS">In 2 Weeks (+14 Days)</SelectItem>
-                  <SelectItem value="1_MONTH">In 1 Month (+1 Month)</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
             {/* Date Picker - Always interactive and directly editable */}
             <div className="space-y-1">
               <Label>Follow-up Date *</Label>

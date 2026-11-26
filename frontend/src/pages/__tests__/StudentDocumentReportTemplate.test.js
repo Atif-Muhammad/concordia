@@ -23,23 +23,21 @@ describe("StudentDocumentReportTemplate", () => {
   ];
 
   describe("STUDENT_FORM_DOCUMENTS", () => {
-    it("matches the 8 document names from student create/edit forms", () => {
+    it("matches the 6 intermediate document names from student create/edit forms", () => {
       const labels = STUDENT_FORM_DOCUMENTS.map((d) => d.label);
       expect(labels).toEqual([
-        "Form B / Domicile",
+        "Student CNIC / Form-B",
+        "Father / Guardian CNIC",
+        "10th DMC",
         "4 Passport Size Pictures",
-        "DMC Matric",
-        "DMC Intermediate",
-        "Father CNIC",
-        "Migration (if from other board)",
         "Affidavit",
-        "Admission Form",
+        "Migration (if from other board)",
       ]);
     });
   });
 
   describe("resolveStudentDocumentData", () => {
-    it("correctly resolves student name, father name, roll number, academic path, and document checklist with aliases", () => {
+    it("correctly resolves student name, father name, roll number, academic path, and document checklist with aliases for intermediate student", () => {
       const student = {
         _id: "stu-1",
         fName: "Bilal",
@@ -81,28 +79,28 @@ describe("StudentDocumentReportTemplate", () => {
       const formBDoc = resolved.docsList.find((d) => d.key === "formB");
       expect(formBDoc?.isSubmitted).toBe(true);
 
-      expect(resolved.submittedCount).toBe(5);
-      expect(resolved.missingCount).toBe(3);
-      expect(resolved.totalCount).toBe(8);
+      // Intermediate student: 4 submitted (formB, fatherCnic, dmcMatric, pictures), 2 missing (affidavit, migration)
+      expect(resolved.submittedCount).toBe(4);
+      expect(resolved.missingCount).toBe(2);
+      expect(resolved.totalCount).toBe(6);
       expect(resolved.isComplete).toBe(false);
 
       const migrationDoc = resolved.docsList.find((d) => d.key === "migration");
       expect(migrationDoc?.isSubmitted).toBe(false);
     });
 
-    it("marks isComplete as true when all 8 documents are submitted", () => {
+    it("marks isComplete as true when all required intermediate documents are submitted", () => {
       const student = {
         _id: "stu-complete",
         fName: "Zainab",
         lName: "Bibi",
         fatherOrguardian: "Muhammad Tariq",
         rollNumber: "2026-FSC-100",
+        program: { name: "F.Sc Pre-Medical", level: "INTERMEDIATE" },
         documents: {
-          admissionForm: true,
           formB: true,
           pictures: true,
           dmcMatric: true,
-          dmcIntermediate: true,
           fatherCnic: true,
           migration: true,
           affidavit: true,
@@ -110,9 +108,54 @@ describe("StudentDocumentReportTemplate", () => {
       };
 
       const resolved = resolveStudentDocumentData(student);
-      expect(resolved.submittedCount).toBe(8);
+      expect(resolved.submittedCount).toBe(6);
       expect(resolved.missingCount).toBe(0);
       expect(resolved.isComplete).toBe(true);
+    });
+
+    it("correctly includes FSC DMC for undergraduate student (7 documents)", () => {
+      const student = {
+        _id: "stu-ug",
+        fName: "Hamza",
+        lName: "Tariq",
+        program: { name: "BS Computer Science", level: "UNDERGRADUATE" },
+        documents: {
+          formB: true,
+          fatherCnic: true,
+          dmcMatric: true,
+          dmcIntermediate: true,
+          pictures: true,
+          affidavit: true,
+          migration: true,
+        },
+      };
+
+      const resolved = resolveStudentDocumentData(student);
+      expect(resolved.totalCount).toBe(7);
+      expect(resolved.submittedCount).toBe(7);
+      expect(resolved.missingCount).toBe(0);
+      expect(resolved.isComplete).toBe(true);
+      expect(resolved.docsList.some((d) => d.key === "dmcIntermediate")).toBe(true);
+    });
+
+    it("correctly restricts to 3 documents for other levels (e.g. DIPLOMA / SHORT_COURSE)", () => {
+      const student = {
+        _id: "stu-diploma",
+        fName: "Saad",
+        program: { name: "Diploma in Information Technology", level: "DIPLOMA" },
+        documents: {
+          formB: true,
+          fatherCnic: true,
+          pictures: true,
+        },
+      };
+
+      const resolved = resolveStudentDocumentData(student);
+      expect(resolved.totalCount).toBe(3);
+      expect(resolved.submittedCount).toBe(3);
+      expect(resolved.missingCount).toBe(0);
+      expect(resolved.isComplete).toBe(true);
+      expect(resolved.docsList.map((d) => d.key)).toEqual(["formB", "fatherCnic", "pictures"]);
     });
   });
 
@@ -186,9 +229,9 @@ describe("StudentDocumentReportTemplate", () => {
       expect(html).toContain("F.Sc Pre-Medical");
 
       // Exact form document labels
-      expect(html).toContain("[✓] Form B / Domicile");
-      expect(html).toContain("[ ] DMC Intermediate");
-      expect(html).toContain("Submissions:");
+      expect(html).toContain("[✓] Student CNIC / Form-B");
+      expect(html).toContain("[ ] Affidavit");
+      expect(html).toContain("Submissions: <strong>4 / 6</strong>");
 
       // Only pending students should appear: Usman is included, Hassan (all completed) is omitted
       expect(html).toContain("Usman Ali");

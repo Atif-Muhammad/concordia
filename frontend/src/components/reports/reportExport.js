@@ -14,7 +14,7 @@ export const buildFiltersSummary = (selectedFilters = []) =>
     ? selectedFilters.map((f) => `${f.label}: ${f.value}`).join("; ")
     : "Default filters";
 
-export function buildReportPrintHtml(payload) {
+export function buildReportPrintHtml(payload, options = {}) {
   const {
     meta = {},
     report = {},
@@ -37,23 +37,22 @@ export function buildReportPrintHtml(payload) {
       })
     : new Date().toLocaleString();
 
-  const filterRowsHtml = (report.selectedFilters || [])
-    .map(
-      (f) =>
-        `<tr><td class="fk">${esc(f.label)}</td><td class="fv">${esc(f.value)}</td></tr>`
-    )
-    .join("");
+  const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "";
+  const logoUrl = options?.logoUrl || meta.logoUrl || (origin ? `${origin}/logo.png` : "/logo.png");
 
-  const kpiCardsHtml = (kpis || [])
+  // Counts & numbers rendered as small clean text at top (no bulky cards, no 'AT-A-GLANCE SUMMARY:' label)
+  const summaryMetricsHtml = (kpis || [])
     .slice(0, 4)
     .map(
       (k) => `
-      <div class="kpi">
-        <div class="kpi-val">${esc(k.value)}</div>
-        <div class="kpi-lbl">${esc(k.label)}</div>
-      </div>`
+      <span class="metric-item">
+        <span class="metric-lbl">${esc(k.label)}:</span>
+        <strong class="metric-val">${esc(k.value)}</strong>
+        ${k.subtitle || k.subtext ? `<span style="font-size:8pt;color:#64748b;font-weight:normal;margin-left:3px">(${esc(k.subtitle || k.subtext)})</span>` : ""}
+      </span>
+    `
     )
-    .join("");
+    .join('<span class="metric-sep">&bull;</span>');
 
   const renderTable = (cols, dataRows, tRow, emptyMsg = "No records found") => {
     const ths = cols
@@ -65,18 +64,18 @@ export function buildReportPrintHtml(payload) {
     const body = dataRows.length
       ? dataRows
           .map(
-            (r) =>
-              `<tr>${cols
+            (r, rIdx) =>
+              `<tr class="${rIdx % 2 === 1 ? "even-row" : "odd-row"}">${cols
                 .map(
                   (c) =>
                     `<td style="text-align:${c.align || "left"}">${esc(
                       r[c.key] ?? "—"
-                    )}</td>`
+                    ).replace(/\n/g, "<br/>")}</td>`
                 )
                 .join("")}</tr>`
           )
           .join("")
-      : `<tr><td colspan="${Math.max(1, cols.length)}" style="text-align:center;color:#64748b;">${esc(emptyMsg)}</td></tr>`;
+      : `<tr><td colspan="${Math.max(1, cols.length)}" class="empty-cell">${esc(emptyMsg)}</td></tr>`;
 
     const totHtml = tRow
       ? `<tr class="total-row">${cols
@@ -84,12 +83,12 @@ export function buildReportPrintHtml(payload) {
             (c) =>
               `<td style="text-align:${c.align || "left"}"><strong>${esc(
                 tRow[c.key] ?? ""
-              )}</strong></td>`
+              ).replace(/\n/g, "<br/>")}</strong></td>`
           )
           .join("")}</tr>`
       : "";
 
-    return `<table><thead><tr>${ths}</tr></thead><tbody>${body}${totHtml}</tbody></table>`;
+    return `<table class="report-table"><thead><tr>${ths}</tr></thead><tbody>${body}${totHtml}</tbody></table>`;
   };
 
   const secondaryHtml = (secondaryTables || [])
@@ -114,66 +113,339 @@ export function buildReportPrintHtml(payload) {
 <html>
 <head>
   <meta charset="utf-8" />
+  <base href="${esc(origin)}/" />
   <title>${esc(report.title || "Concordia ERP Report")}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Alex+Brush&family=Great+Vibes&family=Playfair+Display:ital,wght@0,600;0,700;1,600&display=swap" rel="stylesheet">
   <style>
-    @page { size: A4 landscape; margin: 12mm; }
+    @page { size: A4 landscape; margin: 10mm; }
     * { box-sizing: border-box; }
-    body { font-family: Arial, Helvetica, sans-serif; color: #1e293b; margin: 0; font-size: 11px; background: #fff; }
-    .banner { border-bottom: 3px solid #F7941E; padding-bottom: 10px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: flex-end; }
-    .brand { font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: #F7941E; margin-bottom: 4px; }
-    .title { font-size: 18px; font-weight: 700; color: #0f172a; margin: 0; }
-    .subtitle { font-size: 11px; color: #475569; margin-top: 3px; }
-    .purpose { margin: 8px 0 12px; padding: 8px 10px; background: #fff7ed; border-left: 3px solid #F7941E; font-size: 11px; }
-    .filter-table { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
-    .filter-table th { background: #F7941E; color: #fff; text-align: left; padding: 5px 8px; font-size: 10px; letter-spacing: 0.05em; }
-    .filter-table td { border: 1px solid #fed7aa; padding: 4px 8px; font-size: 10px; }
-    .filter-table .fk { width: 28%; font-weight: 700; color: #7c2d12; background: #fffbf5; }
-    .sec-title { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; color: #c2410c; text-transform: uppercase; margin: 14px 0 6px; }
-    .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
-    .kpi { border: 1px solid #fed7aa; border-top: 3px solid #F7941E; border-radius: 6px; padding: 8px 10px; background: #fff; }
-    .kpi-val { font-size: 15px; font-weight: 700; color: #0f172a; }
-    .kpi-lbl { font-size: 10px; color: #64748b; margin-top: 2px; }
-    table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
-    th { background: #F7941E; color: #fff; padding: 6px 8px; font-size: 10px; font-weight: 700; border: 1px solid #ea580c; }
-    td { padding: 5px 8px; border: 1px solid #e2e8f0; font-size: 10px; }
-    tbody tr:nth-child(even) { background: #fffbf5; }
-    .total-row td { background: #ffedd5; font-weight: 700; border-top: 2px solid #F7941E; }
-    .insight { margin-top: 12px; padding: 9px 11px; border: 1px solid #fed7aa; border-left: 4px solid #F7941E; background: #fff7ed; border-radius: 4px; font-size: 10.5px; color: #7c2d12; }
-    .insight-lbl { font-weight: 700; font-size: 10px; letter-spacing: 0.05em; margin-bottom: 3px; color: #c2410c; }
-    .sigs { display: flex; justify-content: space-between; gap: 24px; margin-top: 28px; page-break-inside: avoid; }
-    .sig-box { flex: 1; text-align: center; }
-    .sig-line { border-top: 1px solid #334155; margin-bottom: 5px; height: 24px; }
-    .sig-lbl { font-size: 10px; font-weight: 600; color: #334155; }
-    .footer { margin-top: 14px; padding-top: 8px; border-top: 1px solid #e2e8f0; font-size: 9.5px; color: #64748b; display: flex; justify-content: space-between; }
+    body {
+      font-family: Arial, Helvetica, sans-serif;
+      color: #1e293b;
+      margin: 0;
+      font-size: 10px;
+      background: #fff;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+
+    /* Top Institutional Header Banner */
+    .banner {
+      border-bottom: 2px solid #F7941E;
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .banner-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .report-logo {
+      height: 48px;
+      width: auto;
+      max-width: 140px;
+      object-fit: contain;
+      flex-shrink: 0;
+    }
+    .brand-block {
+      display: flex;
+      flex-direction: column;
+    }
+    .brand {
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: #c2410c;
+      text-transform: uppercase;
+      margin-bottom: 1px;
+    }
+    .title {
+      font-family: 'Great Vibes', 'Alex Brush', 'Playfair Display', 'Brush Script MT', 'Lucida Calligraphy', 'Apple Chancery', cursive, serif;
+      font-size: 28px;
+      font-weight: 500;
+      color: #0f172a;
+      margin: 1px 0 2px;
+      line-height: 1.15;
+      letter-spacing: 0.02em;
+    }
+    .subtitle {
+      font-size: 10px;
+      color: #475569;
+    }
+    .banner-right {
+      text-align: right;
+      font-size: 9px;
+      color: #64748b;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      align-items: flex-end;
+    }
+    .meta-item {
+      white-space: nowrap;
+    }
+    .meta-k {
+      font-weight: 600;
+      color: #475569;
+    }
+    .report-badge {
+      display: inline-block;
+      margin-top: 2px;
+      padding: 1px 6px;
+      background: #fff7ed;
+      border: 1px solid #fed7aa;
+      border-radius: 3px;
+      font-size: 8.5px;
+      font-weight: 700;
+      color: #c2410c;
+    }
+
+    /* Purpose / Narrative */
+    .purpose {
+      margin: 6px 0 10px;
+      padding: 6px 10px;
+      background: #fff7ed;
+      border-left: 3px solid #F7941E;
+      border-radius: 3px;
+      font-size: 10px;
+      color: #7c2d12;
+    }
+
+    /* Small texts at top for counts and numbers (no bulky cards) */
+    .summary-line {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 14px;
+      padding: 5px 10px;
+      background: #fffbf5;
+      border: 1px solid #fed7aa;
+      border-left: 3px solid #F7941E;
+      border-radius: 4px;
+      margin-bottom: 10px;
+      font-size: 9.5px;
+      color: #334155;
+    }
+    .summary-lbl-prefix {
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      color: #c2410c;
+      text-transform: uppercase;
+    }
+    .summary-items {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+    }
+    .metric-item {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 3px;
+    }
+    .metric-lbl {
+      color: #64748b;
+      font-size: 9px;
+    }
+    .metric-val {
+      color: #0f172a;
+      font-size: 10px;
+      font-weight: 700;
+    }
+    .metric-sep {
+      color: #fdba74;
+      font-size: 10px;
+    }
+
+    /* Filter Table */
+    .filter-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 10px;
+    }
+    .filter-table th {
+      background: #f8fafc;
+      color: #475569;
+      text-align: left;
+      padding: 4px 8px;
+      font-size: 9px;
+      font-weight: 700;
+      border: 1px solid #e2e8f0;
+      border-bottom: 2px solid #F7941E;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .filter-table td {
+      border: 1px solid #e2e8f0;
+      padding: 3.5px 8px;
+      font-size: 9.5px;
+    }
+    .filter-table .fk {
+      width: 25%;
+      font-weight: 600;
+      color: #475569;
+      background: #fafafa;
+    }
+    .filter-table .fv {
+      color: #0f172a;
+      font-weight: 500;
+    }
+
+    /* Section Headings */
+    .sec-title {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: #c2410c;
+      text-transform: uppercase;
+      margin: 10px 0 5px;
+    }
+
+    /* Proper Printable Table Design */
+    table.report-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 10px;
+      page-break-inside: auto;
+    }
+    table.report-table thead {
+      display: table-header-group;
+    }
+    table.report-table tr {
+      page-break-inside: avoid;
+      page-break-after: auto;
+    }
+    table.report-table th {
+      background: #f8fafc;
+      color: #0f172a;
+      padding: 6px 8px;
+      font-size: 9px;
+      font-weight: 700;
+      border: 1px solid #cbd5e1;
+      border-bottom: 2px solid #F7941E;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+    }
+    table.report-table td {
+      padding: 4.5px 8px;
+      border: 1px solid #e2e8f0;
+      font-size: 9.5px;
+      color: #1e293b;
+      line-height: 1.35;
+    }
+    table.report-table tbody tr.even-row {
+      background: #f8fafc;
+    }
+    table.report-table tbody tr.odd-row {
+      background: #ffffff;
+    }
+    table.report-table tbody tr:hover {
+      background: #fff7ed;
+    }
+    table.report-table .empty-cell {
+      text-align: center;
+      padding: 16px 10px;
+      color: #64748b;
+      font-style: italic;
+    }
+    table.report-table .total-row td {
+      background: #ffedd5;
+      font-weight: 700;
+      border-top: 2px solid #F7941E;
+      border-bottom: 2px solid #F7941E;
+      color: #9a3412;
+    }
+
+    /* Management Insight / Exceptions */
+    .insight {
+      margin-top: 10px;
+      padding: 7px 10px;
+      border: 1px solid #fed7aa;
+      border-left: 3px solid #F7941E;
+      background: #fff7ed;
+      border-radius: 4px;
+      font-size: 9.5px;
+      color: #7c2d12;
+    }
+    .insight-lbl {
+      font-weight: 700;
+      font-size: 9px;
+      letter-spacing: 0.05em;
+      margin-bottom: 2px;
+      color: #c2410c;
+    }
+
+    /* Institutional Signatures */
+    .sigs {
+      display: flex;
+      justify-content: space-between;
+      gap: 20px;
+      margin-top: 24px;
+      page-break-inside: avoid;
+    }
+    .sig-box {
+      flex: 1;
+      text-align: center;
+    }
+    .sig-line {
+      border-top: 1px solid #334155;
+      margin-bottom: 4px;
+      height: 20px;
+    }
+    .sig-lbl {
+      font-size: 9px;
+      font-weight: 600;
+      color: #334155;
+    }
+
+    /* Footer */
+    .footer {
+      margin-top: 12px;
+      padding-top: 6px;
+      border-top: 1px solid #e2e8f0;
+      font-size: 8.5px;
+      color: #64748b;
+      display: flex;
+      justify-content: space-between;
+    }
   </style>
 </head>
 <body>
   <div class="banner">
-    <div>
-      <div class="brand">${esc(instName)}</div>
-      <h1 class="title">${esc(report.title || "ERP Report")}</h1>
-      <div class="subtitle">${esc(report.module || "")} &bull; ${esc(meta.sessionLabel || "Current Session")}</div>
+    <div class="banner-left">
+      <img src="${esc(logoUrl)}" alt="Concordia College" class="report-logo" onerror="this.style.display='none'" />
+      <div class="brand-block">
+        <div class="brand">${esc(instName)}</div>
+        <h1 class="title">${esc(report.title || "ERP Report")}</h1>
+        <div class="subtitle">${esc(report.module || "")}${meta.sessionLabel ? ` &bull; ${esc(meta.sessionLabel)}` : ""}</div>
+      </div>
     </div>
-    <div style="text-align:right;font-size:10px;color:#64748b;">
-      ${report.pageNumber ? `Report #${report.pageNumber}` : ""}
+    <div class="banner-right">
+      <div class="meta-item"><span class="meta-k">Date:</span> ${esc(genDate)}</div>
+      ${meta.generatedBy ? `<div class="meta-item"><span class="meta-k">Generated By:</span> ${esc(meta.generatedBy)}</div>` : ""}
+      ${report.pageNumber ? `<div class="report-badge">Report #${esc(report.pageNumber)}</div>` : ""}
     </div>
   </div>
-  ${report.purpose ? `<div class="purpose"><strong>Purpose:</strong> ${esc(report.purpose)}</div>` : ""}
+
   ${
-    filterRowsHtml
-      ? `<table class="filter-table"><thead><tr><th>FILTER</th><th>SELECTED VALUE</th></tr></thead><tbody>${filterRowsHtml}</tbody></table>`
+    summaryMetricsHtml
+      ? `<div class="summary-line">
+           <span class="summary-items">${summaryMetricsHtml}</span>
+         </div>`
       : ""
   }
-  ${kpiCardsHtml ? `<div class="sec-title">AT-A-GLANCE SUMMARY</div><div class="kpis">${kpiCardsHtml}</div>` : ""}
-  <div class="sec-title">REPORT DETAILS</div>
+
   ${renderTable(columns, rows, totalsRow)}
   ${secondaryHtml}
-  ${
-    insight?.message
-      ? `<div class="insight"><div class="insight-lbl">MANAGEMENT INSIGHT / EXCEPTIONS</div>${esc(insight.message)}</div>`
-      : ""
-  }
+
   ${signaturesHtml}
+
   <div class="footer">
     <span>Generated on ${esc(genDate)} | Generated by: ${esc(meta.generatedBy || "Administrator")}</span>
     <span>${esc(meta.disclaimer || "Confidential — for authorized institutional use only")}</span>
@@ -183,7 +455,10 @@ export function buildReportPrintHtml(payload) {
 }
 
 export async function printOrExportPdfReport(payload, { format = "PRINT", toast } = {}) {
-  const html = buildReportPrintHtml(payload);
+  const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "";
+  const html = buildReportPrintHtml(payload, {
+    logoUrl: origin ? `${origin}/logo.png` : "/logo.png",
+  });
   const ok = await openManagedPrintWindow({
     html,
     title: payload?.report?.title || "Concordia ERP Report",
@@ -210,16 +485,39 @@ export async function exportReportWorkbook(payload, { extraSheets = [], toast } 
     const cols = payload?.columns || [];
     const rows = payload?.rows || [];
 
+    // Helper to calculate column widths so Excel columns fit data without truncation
+    const computeColWidths = (headerRow = [], dataRows = []) => {
+      return headerRow.map((h, colIdx) => {
+        let maxLen = String(h ?? "").length;
+        for (const row of dataRows) {
+          const cellVal = String(row[colIdx] ?? "");
+          if (cellVal.length > maxLen) maxLen = cellVal.length;
+        }
+        return { wch: Math.min(Math.max(maxLen + 3, 10), 45) };
+      });
+    };
+
+    // Sanitize cell values for spreadsheet export
+    const sanitizeValue = (val) => {
+      if (val === null || val === undefined) return "";
+      if (typeof val === "boolean") return val ? "Yes" : "No";
+      if (typeof val === "string") {
+        return val.replace(/<[^>]+>/g, "").trim();
+      }
+      return val;
+    };
+
     // Sheet 1: Report Details (clean structured table)
     const detailHeader = cols.map((c) => c.label);
-    const detailRows = rows.map((r) => cols.map((c) => r[c.key] ?? ""));
+    const detailRows = rows.map((r) => cols.map((c) => sanitizeValue(r[c.key])));
     if (payload?.totalsRow) {
-      detailRows.push(cols.map((c) => payload.totalsRow[c.key] ?? ""));
+      detailRows.push(cols.map((c) => sanitizeValue(payload.totalsRow[c.key])));
     }
     const detailSheet = XLSX.utils.aoa_to_sheet([detailHeader, ...detailRows]);
+    detailSheet["!cols"] = computeColWidths(detailHeader, detailRows);
     XLSX.utils.book_append_sheet(wb, detailSheet, "Report Details");
 
-    // Sheet 2: Summary & Filters
+    // Sheet 2: Summary & Filters (structured metadata & audit trail)
     const summaryAoa = [
       [meta.brandTitle || "CONCORDIA COLLEGE PESHAWAR | ERP REPORT CENTRE"],
       [report.title || "Report"],
@@ -229,20 +527,27 @@ export async function exportReportWorkbook(payload, { extraSheets = [], toast } 
       ["Generated On", meta.generatedAt || new Date().toISOString()],
       [],
       ["FILTER", "SELECTED VALUE"],
-      ...(report.selectedFilters || []).map((f) => [f.label, f.value]),
+      ...(report.selectedFilters || []).map((f) => [f.label, sanitizeValue(f.value)]),
       [],
       ["AT-A-GLANCE KPI", "VALUE"],
-      ...kpis.map((k) => [k.label, k.value]),
+      ...kpis.map((k) => [k.label, sanitizeValue(k.value)]),
       [],
       ["MANAGEMENT INSIGHT", payload?.insight?.message || ""],
     ];
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summaryAoa), "Summary & Filters");
+    const summarySheet = XLSX.utils.aoa_to_sheet(summaryAoa);
+    summarySheet["!cols"] = [{ wch: 28 }, { wch: 50 }];
+    XLSX.utils.book_append_sheet(wb, summarySheet, "Summary & Filters");
 
-    // Optional secondary tables & legacy preserved sheets
+    // Optional secondary tables & breakdown sheets
     (payload?.secondaryTables || []).forEach((st, idx) => {
       const sCols = st.columns || [];
-      const sRows = (st.rows || []).map((r) => sCols.map((c) => r[c.key] ?? ""));
-      const ws = XLSX.utils.aoa_to_sheet([sCols.map((c) => c.label), ...sRows]);
+      const sHeader = sCols.map((c) => c.label);
+      const sRows = (st.rows || []).map((r) => sCols.map((c) => sanitizeValue(r[c.key])));
+      if (st.totalsRow) {
+        sRows.push(sCols.map((c) => sanitizeValue(st.totalsRow[c.key])));
+      }
+      const ws = XLSX.utils.aoa_to_sheet([sHeader, ...sRows]);
+      ws["!cols"] = computeColWidths(sHeader, sRows);
       const safeName = String(st.title || `SubTable ${idx + 1}`).replace(/[\\/?*[\]:]/g, "").slice(0, 28);
       XLSX.utils.book_append_sheet(wb, ws, safeName || `Breakdown ${idx + 1}`);
     });
@@ -250,6 +555,9 @@ export async function exportReportWorkbook(payload, { extraSheets = [], toast } 
     (extraSheets || []).forEach((es) => {
       if (es?.name && Array.isArray(es.aoa)) {
         const ws = XLSX.utils.aoa_to_sheet(es.aoa);
+        if (es.aoa.length > 0 && Array.isArray(es.aoa[0])) {
+          ws["!cols"] = computeColWidths(es.aoa[0], es.aoa.slice(1));
+        }
         const safeName = String(es.name).replace(/[\\/?*[\]:]/g, "").slice(0, 28);
         XLSX.utils.book_append_sheet(wb, ws, safeName);
       }
@@ -286,3 +594,4 @@ export async function exportReportWorkbook(payload, { extraSheets = [], toast } 
     return false;
   }
 }
+

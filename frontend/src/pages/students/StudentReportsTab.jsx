@@ -262,7 +262,6 @@ export const StudentReportsTab = ({
   };
 
   return (
-    <ReportsModeWrapper reports={MODULE_REPORT_LISTS.Students}>
     <div className="space-y-6 max-w-full">
       {/* Header Banner */}
       <div className="relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 sm:p-6 shadow-xs">
@@ -669,7 +668,6 @@ export const StudentReportsTab = ({
         sectionsData={sectionsData}
       />
     </div>
-    </ReportsModeWrapper>
   );
 };
 

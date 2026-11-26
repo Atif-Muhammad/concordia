@@ -113,6 +113,7 @@ export const NAV_MODULES = [
       { id: "marks", label: "Marks Entry", path: "/examination/marks", icon: PenSquare, description: "Input and edit subject marks for examination terms" },
       { id: "results", label: "Results", path: "/examination/results", icon: Award, description: "Compute results, grade sheets, and student transcripts" },
       { id: "positions", label: "Positions", path: "/examination/positions", icon: Award, description: "Position holders and merit ranking lists" },
+      { id: "grading", label: "Grading Setup", path: "/examination/grading", icon: Sliders, description: "Configure grading schemes, mark thresholds, and remarks" },
       { id: "reports", label: "Reports", path: "/examination/reports", icon: BarChart3, description: "Institutional exam analysis, gazettes, subject performance & grade distributions" },
     ],
   },
@@ -538,7 +539,7 @@ export const TEACHER_NAV_MODULES = [
     label: "Examination",
     path: "/teacher/examination",
     componentKey: "TeacherExamination",
-    description: "Enter marks, view results, and manage exam data for your subjects",
+    description: "Enter and manage student exam marks for your assigned subjects",
   },
   {
     icon: Clock,

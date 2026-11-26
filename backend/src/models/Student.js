@@ -96,7 +96,9 @@ const StudentSchema = new mongoose.Schema({
   },
   session: { type: String, default: '' },
   sessionId: { type: mongoose.Schema.Types.ObjectId, ref: 'AcademicSession' },
-  inquiryId: { type: mongoose.Schema.Types.ObjectId, ref: 'FrontOfficeInquiry' }
+  inquiryId: { type: mongoose.Schema.Types.ObjectId, ref: 'FrontOfficeInquiry' },
+  assignedOfficerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Staff', default: null },
+  assignedOfficerName: { type: String, default: '' }
 }, { timestamps: true });
 
 StudentSchema.virtual('id').get(function () {

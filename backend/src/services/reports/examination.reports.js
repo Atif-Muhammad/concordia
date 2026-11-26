@@ -65,7 +65,7 @@ function buildDefaultGradeScheme(passPct = 50) {
   };
 }
 
-async function resolveGradeScheme(gradeSchemeId, exam = null) {
+async function resolveGradeScheme(gradeSchemeId, exam = null, level = null) {
   if (gradeSchemeId && gradeSchemeId !== 'all' && gradeSchemeId !== 'default' && mongoose.Types.ObjectId.isValid(gradeSchemeId)) {
     const chosen = await GradeScheme.findById(gradeSchemeId).lean();
     if (chosen && Array.isArray(chosen.bands) && chosen.bands.length > 0) {
@@ -84,6 +84,28 @@ async function resolveGradeScheme(gradeSchemeId, exam = null) {
       }
     }
   }
+
+  let targetLevel = level;
+  if (!targetLevel && exam?.programId) {
+    if (typeof exam.programId === 'object' && exam.programId.level) {
+      targetLevel = exam.programId.level;
+    } else if (mongoose.Types.ObjectId.isValid(exam.programId)) {
+      const prog = await Program.findById(exam.programId).select('level').lean();
+      targetLevel = prog?.level || null;
+    }
+  }
+
+  if (targetLevel) {
+    const levelDefault = await GradeScheme.findOne({ level: targetLevel, isDefault: true }).lean();
+    if (levelDefault && Array.isArray(levelDefault.bands) && levelDefault.bands.length > 0) {
+      return { ...levelDefault, id: String(levelDefault._id) };
+    }
+    const anyLevelScheme = await GradeScheme.findOne({ level: targetLevel }).lean();
+    if (anyLevelScheme && Array.isArray(anyLevelScheme.bands) && anyLevelScheme.bands.length > 0) {
+      return { ...anyLevelScheme, id: String(anyLevelScheme._id) };
+    }
+  }
+
   const dbDefault = await GradeScheme.findOne({ isDefault: true }).sort({ updatedAt: -1 }).lean();
   if (dbDefault && Array.isArray(dbDefault.bands) && dbDefault.bands.length > 0) {
     return { ...dbDefault, id: String(dbDefault._id) };
@@ -91,21 +113,31 @@ async function resolveGradeScheme(gradeSchemeId, exam = null) {
   return buildDefaultGradeScheme(exam?.passPercentage ?? 50);
 }
 
-function computeGradeWithScheme(pct, scheme) {
+function computeGradeWithScheme(pct, scheme, level = null) {
   const numPct = Number(pct || 0);
-  const activeScheme = scheme && Array.isArray(scheme.bands) && scheme.bands.length > 0
-    ? scheme
-    : buildDefaultGradeScheme(scheme?.passPercentage ?? 50);
-  const passPct = Number(activeScheme.passPercentage ?? 50);
-  const sortedBands = [...activeScheme.bands].sort((a, b) => Number(b.minPct) - Number(a.minPct));
+  if (!scheme || !Array.isArray(scheme.bands) || scheme.bands.length === 0) {
+    return {
+      grade: 'N/A',
+      gpa: null,
+      interpretation: '',
+      isPass: false,
+    };
+  }
+
+  const isUg = (level === 'UNDERGRADUATE') || (scheme.level === 'UNDERGRADUATE');
+  const passPct = Number(scheme.passPercentage ?? 50);
+  const sortedBands = [...scheme.bands].sort((a, b) => Number(b.minPct) - Number(a.minPct));
   const matched =
     sortedBands.find(b => numPct >= Number(b.minPct) && numPct <= Number(b.maxPct ?? 100)) ||
     sortedBands.find(b => numPct >= Number(b.minPct)) ||
     sortedBands[sortedBands.length - 1];
 
+  const grade = matched?.grade || (numPct >= passPct ? 'Pass' : 'Fail');
+  const gpa = isUg && matched?.gpa !== null && matched?.gpa !== undefined ? Number(matched.gpa) : null;
+
   return {
-    grade: matched?.grade || (numPct >= passPct ? 'Pass' : 'Fail'),
-    gpa: matched?.gpa ?? null,
+    grade,
+    gpa,
     interpretation: matched?.interpretation || '',
     isPass: numPct >= passPct,
   };
@@ -249,13 +281,24 @@ function summarizeStudentMarksForExam(marks = [], passPct = 50) {
   const anyAbsent = nonExempt.some(m => m.isAbsent);
   let obtained = 0;
   let total = 0;
+  let failedSubjectsCount = 0;
+
   nonExempt.forEach(m => {
     const tot = Number(m.totalMarks || 100);
     total += tot;
-    obtained += m.isAbsent ? 0 : Number(m.obtainedMarks || 0);
+    const obt = m.isAbsent ? 0 : Number(m.obtainedMarks || 0);
+    obtained += obt;
+
+    const passMarks = Math.round((tot * Number(passPct)) / 100);
+    const subPct = tot > 0 ? (obt / tot) * 100 : 0;
+    if (m.isAbsent || obt < passMarks || subPct < Number(passPct)) {
+      failedSubjectsCount++;
+    }
   });
+
   const pct = total > 0 ? (obtained / total) * 100 : 0;
-  const isPass = !anyWithheld && pct >= passPct;
+  const isPass = !anyWithheld && pct >= passPct && failedSubjectsCount === 0;
+
   return {
     status: anyWithheld ? 'WITHHELD' : (isPass ? 'PASSED' : 'FAILED'),
     isAppeared: true,
@@ -263,6 +306,7 @@ function summarizeStudentMarksForExam(marks = [], passPct = 50) {
     anyAbsent,
     isWithheld: anyWithheld,
     isPass,
+    failedSubjectsCount,
     obtained,
     total,
     pct,
@@ -282,6 +326,9 @@ function sortMeritRows(list, tieBreakRule = 'HIGHEST_PERCENTAGE') {
       return (b.coreMarks ?? b.obtained) - (a.coreMarks ?? a.obtained);
     }
     if (b.obtained !== a.obtained) return b.obtained - a.obtained;
+    if (a.absenteesCount !== undefined && b.absenteesCount !== undefined && a.absenteesCount !== b.absenteesCount) {
+      return a.absenteesCount - b.absenteesCount;
+    }
     return String(a.rollNumber || '').localeCompare(String(b.rollNumber || ''), undefined, {
       numeric: true,
       sensitivity: 'base',
@@ -616,7 +663,9 @@ async function buildClassGazette(query = {}) {
       if (summary.isPass) passedCount += 1;
       const g = summary.isWithheld
         ? 'WH'
-        : computeGradeWithScheme(summary.pct, { ...scheme, passPercentage: passPct }).grade;
+        : (!summary.isPass
+          ? 'F'
+          : computeGradeWithScheme(summary.pct, { ...scheme, passPercentage: passPct }).grade);
       row.total = `${summary.obtained} / ${summary.total}`;
       row.percentage = `${summary.pct.toFixed(1)}%`;
       row.grade = g;
@@ -806,14 +855,16 @@ async function buildStudentResultCard(query = {}) {
     }
     const obt = Number(m.obtainedMarks || 0);
     const subPct = pctValue(obt, tot);
+    const passMarks = Math.round((tot * Number(passPct)) / 100);
+    const isSubPassed = obt >= passMarks && subPct >= Number(passPct);
     const g = computeGradeWithScheme(subPct, { ...scheme, passPercentage: passPct });
     return {
       subjectName: sub.subjectName,
       totalMarks: tot,
       obtainedMarks: obt,
       percentage: `${subPct.toFixed(1)}%`,
-      grade: g.grade,
-      teacherRemarks: m.teacherRemarks || (g.isPass ? 'Satisfactory' : 'Needs Improvement'),
+      grade: !isSubPassed ? 'F' : g.grade,
+      teacherRemarks: m.teacherRemarks || (isSubPassed ? 'Satisfactory' : 'Needs Improvement'),
     };
   });
 
@@ -891,23 +942,27 @@ async function buildStudentResultCard(query = {}) {
   });
   const attWorking = attPresent + attAbsent;
 
+  const isUg = (scheme?.level === 'UNDERGRADUATE') || (exam?.programId?.level === 'UNDERGRADUATE') || (student?.programId?.level === 'UNDERGRADUATE');
+  const legendColumns = [
+    { key: 'grade', label: 'Grade', align: 'center' },
+    { key: 'range', label: 'Percentage Range', align: 'center' },
+    ...(isUg ? [{ key: 'gpa', label: 'GPA', align: 'right' }] : []),
+    { key: 'interpretation', label: 'Interpretation', align: 'left' },
+  ];
+  const legendRows = [...(scheme.bands || [])]
+    .sort((a, b) => Number(b.minPct) - Number(a.minPct))
+    .map(b => ({
+      grade: b.grade,
+      range: `${b.minPct}% – ${b.maxPct ?? 100}%`,
+      ...(isUg ? { gpa: b.gpa != null ? Number(b.gpa).toFixed(1) : '—' } : {}),
+      interpretation: b.interpretation || '—',
+    }));
+
   const secondaryTables = [
     {
       title: 'Grading Boundaries Legend',
-      columns: [
-        { key: 'grade', label: 'Grade', align: 'center' },
-        { key: 'range', label: 'Percentage Range', align: 'center' },
-        { key: 'gpa', label: 'GPA', align: 'right' },
-        { key: 'interpretation', label: 'Interpretation', align: 'left' },
-      ],
-      rows: [...(scheme.bands || [])]
-        .sort((a, b) => Number(b.minPct) - Number(a.minPct))
-        .map(b => ({
-          grade: b.grade,
-          range: `${b.minPct}% – ${b.maxPct ?? 100}%`,
-          gpa: b.gpa != null ? Number(b.gpa).toFixed(1) : '—',
-          interpretation: b.interpretation || '—',
-        })),
+      columns: legendColumns,
+      rows: legendRows,
     },
     {
       title: 'Attendance Summary',
@@ -1513,8 +1568,8 @@ async function buildGradeDistribution(query = {}) {
     if (summary.isPass) passedCount += 1;
     else failedCount += 1;
 
-    const gObj = computeGradeWithScheme(summary.pct, { ...scheme, passPercentage: passPct });
-    countsByGrade.set(gObj.grade, (countsByGrade.get(gObj.grade) || 0) + 1);
+    const finalGrade = !summary.isPass ? 'F' : computeGradeWithScheme(summary.pct, { ...scheme, passPercentage: passPct }).grade;
+    countsByGrade.set(finalGrade, (countsByGrade.get(finalGrade) || 0) + 1);
   }
 
   const rows = sortedBands.map(b => {

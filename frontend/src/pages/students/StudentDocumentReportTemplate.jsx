@@ -26,6 +26,22 @@ import { openManagedPrintWindow } from "@/lib/managedPrint";
 import { getStudents } from "../../../config/apis";
 import { extractId } from "./StudentProfilePrintTemplate";
 import { formatNormalizedFullName, matchesSearchTokens } from "@/lib/studentSearch";
+import {
+  getRequiredDocumentsForLevel,
+  normalizeProgramLevel,
+  isDocumentSubmitted,
+  INTERMEDIATE_DOCUMENTS,
+  UNDERGRADUATE_DOCUMENTS,
+  OTHER_LEVEL_DOCUMENTS,
+} from "./studentDocumentUtils";
+
+export {
+  getRequiredDocumentsForLevel,
+  normalizeProgramLevel,
+  INTERMEDIATE_DOCUMENTS,
+  UNDERGRADUATE_DOCUMENTS,
+  OTHER_LEVEL_DOCUMENTS,
+};
 
 const STUDENT_DOCUMENT_FIELDS = [
   '_id', 'fName', 'lName', 'fatherOrguardian', 'fatherName', 'rollNumber',
@@ -34,58 +50,9 @@ const STUDENT_DOCUMENT_FIELDS = [
 ].join(' ');
 
 /**
- * Canonical documents exactly matching StudentForm.jsx (create/edit forms):
- * 1. Form B / Domicile
- * 2. 4 Passport Size Pictures
- * 3. DMC Matric
- * 4. DMC Intermediate
- * 5. Father CNIC
- * 6. Migration (if from other board)
- * 7. Affidavit
- * 8. Admission Form
+ * Default / canonical document list for backward compatibility.
  */
-export const STUDENT_FORM_DOCUMENTS = [
-  {
-    key: "formB",
-    label: "Form B / Domicile",
-    aliases: ["formB", "bForm", "b_form", "B Form", "Form B", "Form B / Domicile", "form_b"],
-  },
-  {
-    key: "pictures",
-    label: "4 Passport Size Pictures",
-    aliases: ["pictures", "photos", "photo", "4 Photos", "4 Passport Size Pictures", "4 Passport Size Photographs"],
-  },
-  {
-    key: "dmcMatric",
-    label: "DMC Matric",
-    aliases: ["dmcMatric", "matricDmc", "matric", "DMC Matric", "Matric DMC"],
-  },
-  {
-    key: "dmcIntermediate",
-    label: "DMC Intermediate",
-    aliases: ["dmcIntermediate", "interDmc", "intermediate", "DMC Intermediate", "Inter DMC"],
-  },
-  {
-    key: "fatherCnic",
-    label: "Father CNIC",
-    aliases: ["fatherCnic", "father_cnic", "guardianCnic", "Father CNIC", "Father / Guardian CNIC Copy"],
-  },
-  {
-    key: "migration",
-    label: "Migration (if from other board)",
-    aliases: ["migration", "migrationCertificate", "Migration", "Migration (if from other board)", "Migration / NOC Certificate"],
-  },
-  {
-    key: "affidavit",
-    label: "Affidavit",
-    aliases: ["affidavit", "Affidavit", "characterCertificate", "Character Certificate / Affidavit"],
-  },
-  {
-    key: "admissionForm",
-    label: "Admission Form",
-    aliases: ["admissionForm", "admission_form", "Admission Form", "College Admission Form"],
-  },
-];
+export const STUDENT_FORM_DOCUMENTS = INTERMEDIATE_DOCUMENTS;
 
 /**
  * Normalizes document submission data for a single student matching the create/edit forms.
@@ -106,9 +73,11 @@ export const resolveStudentDocumentData = (
   const studentSessId = extractId(student.sessionId || student.session);
 
   let programName = typeof student.program === "object" ? student.program?.name : "";
-  if (!programName && studentProgId) {
+  let programLevel = typeof student.program === "object" ? student.program?.level : "";
+  if (studentProgId) {
     const p = programData.find((item) => extractId(item) === studentProgId);
-    programName = p?.name || "";
+    if (!programName) programName = p?.name || "";
+    if (!programLevel) programLevel = p?.level || "";
   }
   if (!programName && typeof student.program === "string" && student.program.length > 3) {
     programName = student.program;
@@ -117,6 +86,10 @@ export const resolveStudentDocumentData = (
     programName = student.programName;
   }
   if (!programName) programName = "—";
+
+  if (!programLevel && student.programLevel) {
+    programLevel = student.programLevel;
+  }
 
   let className = typeof student.class === "object" ? student.class?.name : "";
   if (!className && studentClassId) {
@@ -156,7 +129,9 @@ export const resolveStudentDocumentData = (
   }
   if (!sessionName) sessionName = "—";
 
-  // Documents resolution strictly matching student create/edit forms
+  // Documents resolution strictly matching student program level
+  const requiredDocDefs = getRequiredDocumentsForLevel(programLevel, programName);
+
   let rawDocs = student.documents || {};
   if (typeof rawDocs === "string") {
     try {
@@ -166,23 +141,18 @@ export const resolveStudentDocumentData = (
     }
   }
 
-  const docsList = STUDENT_FORM_DOCUMENTS.map((doc) => {
-    let isSubmitted = false;
-    for (const alias of doc.aliases) {
-      if (rawDocs[alias] === true || rawDocs[alias] === "true" || rawDocs[alias] === 1) {
-        isSubmitted = true;
-        break;
-      }
-    }
+  const docsList = requiredDocDefs.map((doc) => {
+    const isSubmitted = isDocumentSubmitted(doc, rawDocs);
     return {
       key: doc.key,
       label: doc.label,
+      requirement: doc.requirement,
       isSubmitted,
     };
   });
 
   const submittedCount = docsList.filter((d) => d.isSubmitted).length;
-  const totalCount = docsList.length; // strictly 8
+  const totalCount = docsList.length;
   const missingCount = totalCount - submittedCount;
 
   return {
@@ -191,6 +161,7 @@ export const resolveStudentDocumentData = (
     fatherName,
     rollNumber,
     programName,
+    programLevel: normalizeProgramLevel(programLevel, programName),
     className,
     sectionName: sectionName || "—",
     sessionName,

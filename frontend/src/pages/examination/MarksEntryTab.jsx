@@ -32,6 +32,16 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
   FileText,
   SlidersHorizontal,
   LayoutGrid,
@@ -41,6 +51,7 @@ import {
   Loader2,
   Search,
   Award,
+  AlertTriangle,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import {
@@ -54,8 +65,10 @@ import {
   delMarks,
   getSubjects,
   getTeacherClasses,
+  getTeacherSubjects,
   getAcademicSessions,
   generateResults,
+  getResults,
 } from "@/services/api";
 import { hasExplicitModuleAccess, isDualRoleStaff } from "@/lib/navigation.jsx";
 import { extractId } from "@/lib/utils.jsx";
@@ -83,7 +96,7 @@ const formatDateDisplay = (dateString) => {
   return clean;
 };
 
-export const MarksEntryTab = () => {
+export const MarksEntryTab = ({ isTeacherPortal = false }) => {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -107,6 +120,77 @@ export const MarksEntryTab = () => {
   const [bulkSectionId, setBulkSectionId] = useState("");
   const [bulkMarksData, setBulkMarksData] = useState({});
   const [bulkAbsentees, setBulkAbsentees] = useState({});
+  const [bulkStudentRemarks, setBulkStudentRemarks] = useState({});
+  const [hasUnsavedBulkMarks, setHasUnsavedBulkMarks] = useState(false);
+  const [showSwitchFilterConfirm, setShowSwitchFilterConfirm] = useState(false);
+  const [pendingFilterChange, setPendingFilterChange] = useState(null);
+
+  const handleExamFilterChange = useCallback((newExamId) => {
+    if (newExamId === bulkExamId) return;
+
+    if (hasUnsavedBulkMarks) {
+      setPendingFilterChange({ type: "exam", value: newExamId });
+      setShowSwitchFilterConfirm(true);
+      return;
+    }
+
+    setBulkExamId(newExamId);
+    setBulkSectionId("*");
+    setBulkMarksData({});
+    setBulkAbsentees({});
+    setBulkStudentRemarks({});
+    setBulkStudentSearch("");
+    setHasUnsavedBulkMarks(false);
+  }, [bulkExamId, hasUnsavedBulkMarks]);
+
+  const handleSectionFilterChange = useCallback((newSectionId) => {
+    if (newSectionId === bulkSectionId) return;
+
+    if (hasUnsavedBulkMarks) {
+      setPendingFilterChange({ type: "section", value: newSectionId });
+      setShowSwitchFilterConfirm(true);
+      return;
+    }
+
+    setBulkSectionId(newSectionId);
+    setBulkMarksData({});
+    setBulkAbsentees({});
+    setBulkStudentRemarks({});
+    setHasUnsavedBulkMarks(false);
+  }, [bulkSectionId, hasUnsavedBulkMarks]);
+
+  const handleDialogCloseAttempt = useCallback(() => {
+    if (hasUnsavedBulkMarks) {
+      setPendingFilterChange({ type: "close" });
+      setShowSwitchFilterConfirm(true);
+      return;
+    }
+    setBulkMarksDialog(false);
+    setHasUnsavedBulkMarks(false);
+  }, [hasUnsavedBulkMarks]);
+
+  const handleConfirmFilterSwitch = useCallback(() => {
+    if (pendingFilterChange) {
+      if (pendingFilterChange.type === "exam") {
+        setBulkExamId(pendingFilterChange.value);
+        setBulkSectionId("*");
+        setBulkMarksData({});
+        setBulkAbsentees({});
+        setBulkStudentRemarks({});
+        setBulkStudentSearch("");
+      } else if (pendingFilterChange.type === "section") {
+        setBulkSectionId(pendingFilterChange.value);
+        setBulkMarksData({});
+        setBulkAbsentees({});
+        setBulkStudentRemarks({});
+      } else if (pendingFilterChange.type === "close") {
+        setBulkMarksDialog(false);
+      }
+    }
+    setHasUnsavedBulkMarks(false);
+    setPendingFilterChange(null);
+    setShowSwitchFilterConfirm(false);
+  }, [pendingFilterChange]);
 
   // Cascading filter resets
   useEffect(() => {
@@ -133,10 +217,10 @@ export const MarksEntryTab = () => {
     currentUser?.role === "TEACHER" || currentUser?.role === "Teacher" || !!currentUser?.isTeaching;
   const dualRoleStaff = isDualRoleStaff(currentUser);
   const hasExaminationPermission = hasExplicitModuleAccess(currentUser, "Examination");
-  const isTeacher = isTeacherRole && (!dualRoleStaff || !hasExaminationPermission);
+  const isTeacher = isTeacherPortal || (isTeacherRole && (!dualRoleStaff || !hasExaminationPermission));
   const canEnterMarks = isTeacher || isSuperAdmin || canCreate || canUpdate;
   const canEditMarks = isTeacher || isSuperAdmin || canUpdate;
-  const canDeleteMarks = isSuperAdmin || canDelete;
+  const canDeleteMarks = !isTeacher && (isSuperAdmin || canDelete);
 
   const teacherStaffId = currentUser?.refId || currentUser?.staffDbId || currentUser?.id;
   const { data: rawTeacherClassMappings = [] } = useQuery({
@@ -145,11 +229,23 @@ export const MarksEntryTab = () => {
     enabled: isTeacher && !!teacherStaffId,
   });
 
+  const { data: rawTeacherSubjects = [] } = useQuery({
+    queryKey: ["teacherSubjects", teacherStaffId],
+    queryFn: () => getTeacherSubjects(teacherStaffId),
+    enabled: isTeacher && !!teacherStaffId,
+  });
+
   const teacherClassMappings = useMemo(() => {
     return Array.isArray(rawTeacherClassMappings)
       ? rawTeacherClassMappings
       : rawTeacherClassMappings?.data || [];
   }, [rawTeacherClassMappings]);
+
+  const teacherSubjectsList = useMemo(() => {
+    return Array.isArray(rawTeacherSubjects)
+      ? rawTeacherSubjects
+      : rawTeacherSubjects?.data || [];
+  }, [rawTeacherSubjects]);
 
   const { data: programs = [] } = useQuery({
     queryKey: ["programs"],
@@ -225,26 +321,45 @@ export const MarksEntryTab = () => {
         );
       }
     });
+    teacherSubjectsList.forEach((m) => {
+      const cls = m.class || m.classId;
+      const prog = cls?.programId || cls?.program || m.program || m.programId;
+      const pId = extractId(prog);
+      if (pId) {
+        teacherProgMap.set(
+          pId,
+          prog?.name ? prog : (programs.find((p) => extractId(p) === pId) || { _id: pId, id: pId, name: pId })
+        );
+      }
+    });
     return Array.from(teacherProgMap.values());
-  }, [programs, isTeacher, teacherClassMappings]);
+  }, [programs, isTeacher, teacherClassMappings, teacherSubjectsList]);
 
   const availableClasses = useMemo(() => {
     if (isTeacher) {
-      return teacherClassMappings
-        .filter((m) => {
-          if (!marksFilterProgram || marksFilterProgram === "*") return true;
-          const cls = m.class || m.classId;
-          const progId = extractId(cls?.programId || cls?.program || m.programId || m.program);
-          return progId === marksFilterProgram;
-        })
-        .map((m) => m.class || m.classId)
-        .filter(Boolean)
-        .filter((c, idx, arr) => arr.findIndex((x) => extractId(x) === extractId(c)) === idx);
+      const list = [];
+      teacherClassMappings.forEach((m) => {
+        const cls = m.class || m.classId;
+        if (!cls) return;
+        const progId = extractId(cls?.programId || cls?.program || m.programId || m.program);
+        if (!marksFilterProgram || marksFilterProgram === "*" || progId === marksFilterProgram) {
+          list.push(cls);
+        }
+      });
+      teacherSubjectsList.forEach((m) => {
+        const cls = m.class || m.classId;
+        if (!cls) return;
+        const progId = extractId(cls?.programId || cls?.program || m.program || m.programId);
+        if (!marksFilterProgram || marksFilterProgram === "*" || progId === marksFilterProgram) {
+          list.push(cls);
+        }
+      });
+      return list.filter((c, idx, arr) => arr.findIndex((x) => extractId(x) === extractId(c)) === idx);
     }
     return marksFilterProgram && marksFilterProgram !== "*"
       ? classesData.filter((c) => extractId(c.programId || c.program) === marksFilterProgram)
       : classesData;
-  }, [isTeacher, teacherClassMappings, marksFilterProgram, classesData]);
+  }, [isTeacher, teacherClassMappings, teacherSubjectsList, marksFilterProgram, classesData]);
 
   const selectedExamObj = useMemo(() => {
     return exams.find((e) => extractId(e.id || e._id) === marksFilterExam);
@@ -257,51 +372,74 @@ export const MarksEntryTab = () => {
   const selectedClassObj =
     classesData.find((c) => extractId(c) === selectedClassId) ||
     selectedExamObj?.class ||
-    teacherClassMappings.find((m) => extractId(m.class || m.classId) === selectedClassId)?.class;
+    teacherClassMappings.find((m) => extractId(m.class || m.classId) === selectedClassId)?.class ||
+    teacherSubjectsList.find((m) => extractId(m.class || m.classId) === selectedClassId)?.class;
   const isSectionApplicable = selectedClassObj ? selectedClassObj.allowSections !== false : true;
 
   const availableSections = useMemo(() => {
     if (!isSectionApplicable || !selectedClassId) return [];
     if (isTeacher) {
-      const matching = teacherClassMappings.filter(
-        (m) => extractId(m.class || m.classId) === selectedClassId
-      );
-      const secs = matching.map((m) => m.section || m.sectionId).filter(Boolean);
+      const secs = [];
+      teacherClassMappings.forEach((m) => {
+        if (extractId(m.class || m.classId) === selectedClassId) {
+          if (m.section || m.sectionId) secs.push(m.section || m.sectionId);
+        }
+      });
+      teacherSubjectsList.forEach((m) => {
+        if (extractId(m.class || m.classId) === selectedClassId) {
+          if (m.section || m.sectionId) secs.push(m.section || m.sectionId);
+        }
+      });
       const uniqueSecs = secs.filter((s, idx, arr) => arr.findIndex((x) => extractId(x) === extractId(s)) === idx);
       if (uniqueSecs.length > 0) return uniqueSecs;
-      if (matching.some((m) => !(m.sectionId || m.section)) && selectedClassObj?.sections?.length) {
+      if (selectedClassObj?.sections?.length) {
         return selectedClassObj.sections;
       }
       return [];
     }
     return sectionsData.filter((s) => extractId(s.classId || s.class) === selectedClassId);
-  }, [isSectionApplicable, isTeacher, teacherClassMappings, selectedClassId, selectedClassObj, sectionsData]);
+  }, [isSectionApplicable, isTeacher, teacherClassMappings, teacherSubjectsList, selectedClassId, selectedClassObj, sectionsData]);
 
   const teacherClassIds = useMemo(() => {
     if (!isTeacher) return null;
-    return new Set(teacherClassMappings.map((m) => extractId(m.class || m.classId)).filter(Boolean));
-  }, [isTeacher, teacherClassMappings]);
+    const ids = new Set();
+    teacherClassMappings.forEach((m) => {
+      const cid = extractId(m.class || m.classId);
+      if (cid) ids.add(cid);
+    });
+    teacherSubjectsList.forEach((m) => {
+      const cid = extractId(m.class || m.classId);
+      if (cid) ids.add(cid);
+    });
+    return ids;
+  }, [isTeacher, teacherClassMappings, teacherSubjectsList]);
 
   const getTeacherAssignedSubjectsForClass = useCallback(
     (cId, sId) => {
       if (!isTeacher) return null;
-      const matching = teacherClassMappings.filter((m) => {
-        const classMatches = extractId(m.class || m.classId) === cId;
-        if (!classMatches) return false;
-        if (sId && sId !== "*" && (m.sectionId || m.section)) {
-          return extractId(m.sectionId || m.section) === sId;
-        }
-        return true;
-      });
       const subSet = new Set();
-      matching.forEach((m) => {
+      teacherClassMappings.forEach((m) => {
+        const classMatches = extractId(m.class || m.classId) === cId;
+        if (!classMatches) return;
+        if (sId && sId !== "*" && (m.sectionId || m.section)) {
+          if (extractId(m.sectionId || m.section) !== sId) return;
+        }
         (m.subjects || []).forEach((s) => subSet.add(extractId(s?._id || s?.id || s)));
         (m.subjectIds || []).forEach((id) => subSet.add(extractId(id)));
         if (m.subject || m.subjectId) subSet.add(extractId(m.subject?._id || m.subject?.id || m.subjectId || m.subject));
       });
+      teacherSubjectsList.forEach((m) => {
+        const classMatches = extractId(m.class || m.classId) === cId;
+        if (!classMatches) return;
+        if (sId && sId !== "*" && (m.sectionId || m.section)) {
+          if (extractId(m.sectionId || m.section) !== sId) return;
+        }
+        const s = m.subject || m.subjectId;
+        if (s) subSet.add(extractId(s?._id || s?.id || s));
+      });
       return subSet;
     },
-    [isTeacher, teacherClassMappings]
+    [isTeacher, teacherClassMappings, teacherSubjectsList]
   );
 
   const availableExams = useMemo(() => {
@@ -468,6 +606,12 @@ export const MarksEntryTab = () => {
     enabled: bulkMarksDialog && !!bulkExamId,
   });
 
+  const { data: existingResultsForBulk = [], isLoading: isLoadingExistingResults } = useQuery({
+    queryKey: ["results", "bulk-entry", bulkExamId],
+    queryFn: () => getResults({ examId: bulkExamId }),
+    enabled: bulkMarksDialog && !!bulkExamId,
+  });
+
   useEffect(() => {
     if (!bulkMarksDialog || !bulkExamId) {
       lastLoadedSessionKeyRef.current = null;
@@ -475,7 +619,7 @@ export const MarksEntryTab = () => {
     }
 
     // Do NOT seed defaults or clobber state while existing server marks are still loading
-    if (isLoadingExistingMarks || isLoadingStudents) {
+    if (isLoadingExistingMarks || isLoadingStudents || isLoadingExistingResults) {
       return;
     }
 
@@ -536,6 +680,7 @@ export const MarksEntryTab = () => {
 
     setBulkMarksData((prev) => {
       if (isNewExamOrSection) {
+        setHasUnsavedBulkMarks(false);
         return marksData;
       }
       const updated = { ...marksData };
@@ -566,14 +711,47 @@ export const MarksEntryTab = () => {
       return updated;
     });
 
+    // 3. Pre-populate custom remarks from existing results
+    const remarksData = {};
+    const resultsList = Array.isArray(existingResultsForBulk)
+      ? existingResultsForBulk
+      : existingResultsForBulk?.results || [];
+
+    resultsList.forEach((r) => {
+      const sId = extractId(r.studentId || r.student);
+      if (!sId || sId === "[object Object]") return;
+      if (r.remarks && typeof r.remarks === "string") {
+        const isAutoGenerated =
+          r.remarks.startsWith("Failed in ") ||
+          r.remarks === "Passed" ||
+          r.remarks === "Needs Improvement" ||
+          r.remarks === "Absent" ||
+          r.remarks === "Failed";
+        if (!isAutoGenerated) {
+          remarksData[sId] = r.remarks;
+        } else {
+          remarksData[sId] = "";
+        }
+      }
+    });
+
+    setBulkStudentRemarks((prev) => {
+      if (isNewExamOrSection) {
+        return remarksData;
+      }
+      return { ...remarksData, ...prev };
+    });
+
     lastLoadedSessionKeyRef.current = currentKey;
   }, [
     bulkMarksDialog,
     bulkExamId,
     bulkSectionId,
     existingMarksForBulk,
+    existingResultsForBulk,
     studentsForMarksEntry,
     isLoadingExistingMarks,
+    isLoadingExistingResults,
     isLoadingStudents,
     exams,
     subjects,
@@ -586,7 +764,7 @@ export const MarksEntryTab = () => {
       if (bulkExamId) {
         const exam = exams.find((e) => extractId(e) === bulkExamId);
         const classId = extractId(exam?.classId || exam?.class);
-        await generateResults(bulkExamId, classId).catch(() => null);
+        await generateResults(bulkExamId, classId, payload.studentRemarks).catch(() => null);
       }
       return result;
     },
@@ -598,6 +776,7 @@ export const MarksEntryTab = () => {
         title: "Marks saved & results generated",
         description: "Student marks and class examination results are now up to date.",
       });
+      setHasUnsavedBulkMarks(false);
       setBulkMarksDialog(false);
     },
     onError: (error) => {
@@ -632,7 +811,9 @@ export const MarksEntryTab = () => {
     mutationFn: delMarks,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["marks"] });
-      toast({ title: "Marks deleted successfully" });
+      queryClient.invalidateQueries({ queryKey: ["results"] });
+      queryClient.invalidateQueries({ queryKey: ["positions"] });
+      toast({ title: "Marks deleted & results updated" });
     },
     onError: (err) =>
       toast({ title: err.message || "Failed to delete marks", variant: "destructive" }),
@@ -773,8 +954,10 @@ export const MarksEntryTab = () => {
                   setBulkSectionId(isSectionApplicable && marksFilterSection !== "*" ? marksFilterSection : (isSectionApplicable ? "*" : ""));
                   setBulkMarksData({});
                   setBulkAbsentees({});
+                  setBulkStudentRemarks({});
                   setBulkMarksEditMode(false);
                   setBulkStudentSearch("");
+                  setHasUnsavedBulkMarks(false);
                   setBulkMarksDialog(true);
                 }}
               >
@@ -782,7 +965,7 @@ export const MarksEntryTab = () => {
                 Bulk Marks Entry
               </Button>
             )}
-            {marksFilterExam && marksFilterExam !== "*" && (
+            {!isTeacher && marksFilterExam && marksFilterExam !== "*" && (
               <Button
                 variant="secondary"
                 className="w-full sm:w-auto"
@@ -813,12 +996,16 @@ export const MarksEntryTab = () => {
           open={bulkMarksDialog}
           onOpenChange={(open) => {
             if (!bulkMarksMutation.isPending) {
-              setBulkMarksDialog(open);
+              if (!open) {
+                handleDialogCloseAttempt();
+              } else {
+                setBulkMarksDialog(true);
+              }
             }
           }}
         >
           <DialogContent
-            className="max-w-7xl h-[100dvh] sm:h-[95vh] flex flex-col p-0"
+            className="max-w-[96vw] w-[96vw] lg:max-w-[98vw] lg:w-[98vw] h-[100dvh] sm:h-[95vh] flex flex-col p-0"
             onPointerDownOutside={(e) => {
               if (bulkMarksMutation.isPending) e.preventDefault();
             }}
@@ -843,13 +1030,7 @@ export const MarksEntryTab = () => {
                       <SearchableSelect
                         options={examOptions}
                         value={bulkExamId}
-                        onChange={(v) => {
-                          setBulkExamId(v);
-                          setBulkSectionId("*");
-                          setBulkMarksData({});
-                          setBulkAbsentees({});
-                          setBulkStudentSearch("");
-                        }}
+                        onChange={handleExamFilterChange}
                         allowAll={false}
                         placeholder="Select examination"
                         isLoading={isLoadingExams}
@@ -866,11 +1047,7 @@ export const MarksEntryTab = () => {
                       <Label>Select Section</Label>
                       <Select
                         value={!isBulkSectionApplicable ? "" : bulkSectionId}
-                        onValueChange={(v) => {
-                          setBulkSectionId(v);
-                          setBulkMarksData({});
-                          setBulkAbsentees({});
-                        }}
+                        onValueChange={handleSectionFilterChange}
                         disabled={!isBulkSectionApplicable}
                       >
                         <SelectTrigger>
@@ -949,6 +1126,7 @@ export const MarksEntryTab = () => {
                             subjectId: subId,
                             name: resolvedName,
                             totalMarks: s.totalMarks || 100,
+                            passingMarks: s.passingMarks !== undefined && s.passingMarks !== null ? Number(s.passingMarks) : 0,
                           };
                         });
 
@@ -969,7 +1147,7 @@ export const MarksEntryTab = () => {
                           extractId(exam.classId || exam.class),
                           bulkSectionId
                         );
-                        if (assignedSubSet && assignedSubSet.size > 0) {
+                        if (assignedSubSet) {
                           examSubjects = examSubjects.filter((s) => {
                             return (
                               assignedSubSet.has(s.id) ||
@@ -980,6 +1158,8 @@ export const MarksEntryTab = () => {
                               )
                             );
                           });
+                        } else {
+                          examSubjects = [];
                         }
                       }
 
@@ -1044,7 +1224,7 @@ export const MarksEntryTab = () => {
                                       >
                                         <div className="font-bold text-orange-700">{s.name}</div>
                                         <div className="text-[10px] text-muted-foreground">
-                                          Total: {s.totalMarks || 100}
+                                          Total: {s.totalMarks || 100} · Pass: {s.passingMarks ?? 0}
                                         </div>
                                       </TableHead>
                                     ))}
@@ -1054,8 +1234,8 @@ export const MarksEntryTab = () => {
                                   {visibleStudents.map((student) => {
                               const sId = extractId(student);
                               return (
+                                <React.Fragment key={sId}>
                                 <TableRow
-                                  key={sId}
                                   className="hover:bg-orange-50/30 transition-colors"
                                 >
                                   <TableCell className="text-sm px-3 py-2 font-medium border-r sticky left-0 bg-white z-[5]">
@@ -1130,6 +1310,7 @@ export const MarksEntryTab = () => {
                                                   [s.id]: val,
                                                 },
                                               }));
+                                              setHasUnsavedBulkMarks(true);
                                             }}
                                             onBlur={(e) => {
                                               const maxMarks = Number(s.totalMarks) || 100;
@@ -1165,6 +1346,7 @@ export const MarksEntryTab = () => {
                                                     },
                                                   }));
                                                 }
+                                                setHasUnsavedBulkMarks(true);
                                               }}
                                             />
                                             <label
@@ -1180,6 +1362,26 @@ export const MarksEntryTab = () => {
                                     );
                                   })}
                                 </TableRow>
+                                <TableRow key={`${sId}-remarks`} className="bg-muted/15 border-b-2 border-border/80 hover:bg-muted/25 transition-colors">
+                                  <TableCell colSpan={examSubjects.length + 1} className="py-2 px-3">
+                                    <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full">
+                                      <span className="text-xs font-semibold text-muted-foreground whitespace-nowrap flex items-center gap-1.5">
+                                        <FileText className="w-3.5 h-3.5 text-primary" /> Overall Remarks / Notes:
+                                      </span>
+                                      <Input
+                                        type="text"
+                                        placeholder={`Enter overall exam remarks for ${getFullName(student)}...`}
+                                        value={bulkStudentRemarks[sId] ?? ""}
+                                        onChange={(e) => {
+                                          setBulkStudentRemarks((prev) => ({ ...prev, [sId]: e.target.value }));
+                                          setHasUnsavedBulkMarks(true);
+                                        }}
+                                        className="h-8 text-xs flex-1 bg-background"
+                                      />
+                                    </div>
+                                  </TableCell>
+                                </TableRow>
+                                </React.Fragment>
                               );
                             })}
                           </TableBody>
@@ -1201,7 +1403,7 @@ export const MarksEntryTab = () => {
                 <Button
                   variant="outline"
                   disabled={bulkMarksMutation.isPending}
-                  onClick={() => setBulkMarksDialog(false)}
+                  onClick={handleDialogCloseAttempt}
                 >
                   Cancel
                 </Button>
@@ -1226,6 +1428,7 @@ export const MarksEntryTab = () => {
                         subjectId: subId,
                         name: resolvedName,
                         totalMarks: s.totalMarks || 100,
+                        passingMarks: s.passingMarks !== undefined && s.passingMarks !== null ? Number(s.passingMarks) : 0,
                       };
                     });
 
@@ -1235,7 +1438,7 @@ export const MarksEntryTab = () => {
                         extractId(exam?.classId || exam?.class),
                         bulkSectionId
                       );
-                      if (assignedSubSet && assignedSubSet.size > 0) {
+                      if (assignedSubSet) {
                         filteredExamSubjects = examSubjects.filter((s) => {
                           return (
                             assignedSubSet.has(s.id) ||
@@ -1246,6 +1449,8 @@ export const MarksEntryTab = () => {
                             )
                           );
                         });
+                      } else {
+                        filteredExamSubjects = [];
                       }
                     }
 
@@ -1275,11 +1480,33 @@ export const MarksEntryTab = () => {
                         if (processedPairs.has(pairKey)) return;
                         processedPairs.add(pairKey);
 
-                        const isAbs = !!(
-                          bulkAbsentees[studentId]?.[cleanSubId] ||
-                          bulkAbsentees[studentId]?.[subj.name] ||
-                          bulkAbsentees[studentId]?.[subj.id]
-                        );
+                        const existingMark =
+                          (Array.isArray(existingMarksForBulk) &&
+                            existingMarksForBulk.find(
+                              (m) =>
+                                extractId(m.studentId || m.student) === studentId &&
+                                extractId(m.examId || m.exam) === extractId(bulkExamId) &&
+                                (extractId(m.subjectId) === cleanSubId || m.subject === subj.name)
+                            )) ||
+                          marks.find(
+                            (m) =>
+                              extractId(m.studentId || m.student) === studentId &&
+                              extractId(m.examId || m.exam) === extractId(bulkExamId) &&
+                              (extractId(m.subjectId) === cleanSubId || m.subject === subj.name)
+                          );
+
+                        const hasEnteredAbs =
+                          bulkAbsentees[studentId]?.[cleanSubId] !== undefined ||
+                          bulkAbsentees[studentId]?.[subj.name] !== undefined ||
+                          bulkAbsentees[studentId]?.[subj.id] !== undefined;
+
+                        const isAbs = hasEnteredAbs
+                          ? !!(
+                              bulkAbsentees[studentId]?.[cleanSubId] ||
+                              bulkAbsentees[studentId]?.[subj.name] ||
+                              bulkAbsentees[studentId]?.[subj.id]
+                            )
+                          : !!existingMark?.isAbsent;
 
                         const enteredVal =
                           bulkMarksData[studentId]?.[cleanSubId] ??
@@ -1288,12 +1515,6 @@ export const MarksEntryTab = () => {
 
                         let finalMarks = enteredVal;
                         if (finalMarks === undefined || finalMarks === "") {
-                          const existingMark = marks.find(
-                            (m) =>
-                              extractId(m.studentId || m.student) === studentId &&
-                              extractId(m.examId || m.exam) === extractId(exam) &&
-                              (extractId(m.subjectId) === cleanSubId || m.subject === subj.name)
-                          );
                           if (existingMark && existingMark.obtainedMarks !== undefined && existingMark.obtainedMarks !== null) {
                             finalMarks = existingMark.obtainedMarks;
                           } else {
@@ -1311,6 +1532,7 @@ export const MarksEntryTab = () => {
                           classId: extractId(exam?.classId || exam?.class),
                           sectionId: isBulkSectionApplicable && bulkSectionId && bulkSectionId !== "*" ? extractId(bulkSectionId) : null,
                           totalMarks: Number(subj.totalMarks) || 100,
+                          passingMarks: subj.passingMarks !== undefined && subj.passingMarks !== null ? Number(subj.passingMarks) : 0,
                           obtainedMarks,
                           isAbsent: isAbs,
                         });
@@ -1343,6 +1565,7 @@ export const MarksEntryTab = () => {
                           classId: extractId(exam?.classId || exam?.class),
                           sectionId: isBulkSectionApplicable && bulkSectionId && bulkSectionId !== "*" ? extractId(bulkSectionId) : null,
                           totalMarks: Number(subj.totalMarks) || 100,
+                          passingMarks: subj.passingMarks !== undefined && subj.passingMarks !== null ? Number(subj.passingMarks) : 0,
                           obtainedMarks,
                           isAbsent: isAbs,
                         });
@@ -1383,7 +1606,7 @@ export const MarksEntryTab = () => {
                       return;
                     }
 
-                    bulkMarksMutation.mutate({ records: payload });
+                    bulkMarksMutation.mutate({ records: payload, studentRemarks: bulkStudentRemarks });
                   }}
                 >
                   {bulkMarksMutation.isPending ? (
@@ -1401,6 +1624,37 @@ export const MarksEntryTab = () => {
               </DialogFooter>
             </DialogContent>
           </Dialog>
+
+          {/* Unsaved Marks Confirmation Dialog on Filter Switch or Close */}
+          <AlertDialog open={showSwitchFilterConfirm} onOpenChange={setShowSwitchFilterConfirm}>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle className="flex items-center gap-2 text-destructive">
+                  <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0" />
+                  Unsaved Marks Detected
+                </AlertDialogTitle>
+                <AlertDialogDescription className="space-y-2 text-sm text-muted-foreground">
+                  <p>
+                    You have entered marks that have not been saved yet. Switching filters will refetch students and marks from the database and discard all your unsaved entries.
+                  </p>
+                  <p className="font-medium text-foreground">
+                    Are you sure you want to discard your entered marks and switch filters?
+                  </p>
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel onClick={() => setPendingFilterChange(null)}>
+                  Keep Editing
+                </AlertDialogCancel>
+                <AlertDialogAction
+                  className="bg-destructive hover:bg-destructive/90 text-white font-medium"
+                  onClick={handleConfirmFilterSwitch}
+                >
+                  Discard &amp; Switch
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
         </CardHeader>
 
       <CardContent>
@@ -1460,7 +1714,7 @@ export const MarksEntryTab = () => {
                       )
                     );
                     const percentage =
-                      totalMarks > 0 ? ((obtainedMarks / totalMarks) * 100).toFixed(1) : "0.0";
+                      totalMarks > 0 ? ((obtainedMarks / totalMarks) * 100).toFixed(2) : "0.00";
                     const subjectSummary = group.marks
                       .map((m) => {
                         const subId = extractId(m.subjectId || m.subject);
@@ -1524,7 +1778,9 @@ export const MarksEntryTab = () => {
                                       setBulkSectionId(group.student?.sectionId ? extractId(group.student.sectionId) : "*");
                                       setBulkMarksData({});
                                       setBulkAbsentees({});
+                                      setBulkStudentRemarks({});
                                       setBulkMarksEditMode(true);
+                                      setHasUnsavedBulkMarks(false);
                                       setBulkMarksDialog(true);
                                     }}
                                   >
@@ -1578,7 +1834,7 @@ export const MarksEntryTab = () => {
           </DialogHeader>
           {viewMarksDetail &&
             (() => {
-              const exam = exams.find((e) => e.id === viewMarksDetail.examId);
+              const exam = exams.find((e) => extractId(e.id || e._id || e) === extractId(viewMarksDetail.examId));
               const student = viewMarksDetail.student;
               const totalMarks = roundMarksValue(
                 viewMarksDetail.marks.reduce(
@@ -1626,9 +1882,12 @@ export const MarksEntryTab = () => {
                     </TableHeader>
                     <TableBody>
                       {viewMarksDetail.marks.map((m) => {
+                        const obt = m.isAbsent ? 0 : (Number(m.obtainedMarks) || 0);
                         const pct =
-                          m.totalMarks > 0
-                            ? ((m.obtainedMarks / m.totalMarks) * 100).toFixed(1)
+                          m.isAbsent
+                            ? "0.0"
+                            : m.totalMarks > 0
+                            ? ((obt / m.totalMarks) * 100).toFixed(1)
                             : "0.0";
                         const subId = extractId(m.subjectId || m.subject);
                         const subObj = subjects.find((s) => extractId(s.id || s._id) === subId);

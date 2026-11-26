@@ -46,57 +46,12 @@ import {
   getDefaultReportFieldSelection,
   exportStudentReportToExcel,
 } from "./studentReportFieldsConfig";
+import {
+  getRequiredDocumentsForLevel,
+  UNDERGRADUATE_DOCUMENTS,
+} from "./studentDocumentUtils";
 
-export const STANDARD_DOCUMENTS = [
-  {
-    key: "formB",
-    label: "Form B / Domicile",
-    requirement: "Mandatory",
-    aliases: ["formB", "bForm", "b_form", "B Form", "Form B", "Form B / Domicile"],
-  },
-  {
-    key: "pictures",
-    label: "4 Passport Size Pictures",
-    requirement: "Mandatory",
-    aliases: ["pictures", "photos", "photo", "4 Photos", "4 Passport Size Pictures", "4 Passport Size Photographs"],
-  },
-  {
-    key: "dmcMatric",
-    label: "DMC Matric",
-    requirement: "Mandatory",
-    aliases: ["dmcMatric", "matricDmc", "matric", "DMC Matric", "Matric DMC"],
-  },
-  {
-    key: "dmcIntermediate",
-    label: "DMC Intermediate",
-    requirement: "Optional",
-    aliases: ["dmcIntermediate", "interDmc", "intermediate", "DMC Intermediate", "Inter DMC"],
-  },
-  {
-    key: "fatherCnic",
-    label: "Father CNIC",
-    requirement: "Mandatory",
-    aliases: ["fatherCnic", "father_cnic", "guardianCnic", "Father CNIC", "Father / Guardian CNIC Copy"],
-  },
-  {
-    key: "migration",
-    label: "Migration (if from other board)",
-    requirement: "Optional",
-    aliases: ["migration", "migrationCertificate", "Migration", "Migration (if from other board)", "Migration / NOC Certificate"],
-  },
-  {
-    key: "affidavit",
-    label: "Affidavit",
-    requirement: "Optional",
-    aliases: ["affidavit", "Affidavit", "characterCertificate", "Character Certificate / Affidavit"],
-  },
-  {
-    key: "admissionForm",
-    label: "Admission Form",
-    requirement: "Mandatory",
-    aliases: ["admissionForm", "admission_form", "Admission Form", "College Admission Form"],
-  },
-];
+export const STANDARD_DOCUMENTS = UNDERGRADUATE_DOCUMENTS;
 
 export const extractId = (val) => {
   if (!val) return "";
@@ -190,10 +145,17 @@ export const resolveStudentProfileData = ({
     }
   }
 
-  const allAliases = new Set();
-  STANDARD_DOCUMENTS.forEach((d) => (d.aliases || [d.key]).forEach((a) => allAliases.add(a)));
+  let programLevel = typeof student.program === "object" ? student.program?.level : "";
+  if (!programLevel && studentProgId) {
+    const p = programData.find((item) => extractId(item) === studentProgId);
+    programLevel = p?.level || "";
+  }
+  const targetDocDefs = getRequiredDocumentsForLevel(programLevel, programName);
 
-  const docsList = STANDARD_DOCUMENTS.map((doc) => {
+  const allAliases = new Set();
+  targetDocDefs.forEach((d) => (d.aliases || [d.key]).forEach((a) => allAliases.add(a)));
+
+  const docsList = targetDocDefs.map((doc) => {
     let isSubmitted = false;
     const aliases = doc.aliases || [doc.key];
     for (const alias of aliases) {

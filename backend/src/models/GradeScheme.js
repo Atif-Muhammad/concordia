@@ -10,6 +10,11 @@ const GradeBandSchema = new mongoose.Schema({
 
 const GradeSchemeSchema = new mongoose.Schema({
   name: { type: String, required: true },
+  level: {
+    type: String,
+    enum: ['INTERMEDIATE', 'UNDERGRADUATE', 'DIPLOMA', 'COACHING', 'SHORT_COURSE'],
+    required: true,
+  },
   sessionId: { type: mongoose.Schema.Types.ObjectId, ref: 'AcademicSession' },
   effectiveFrom: { type: Date, default: Date.now },
   isDefault: { type: Boolean, default: false },

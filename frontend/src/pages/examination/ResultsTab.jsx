@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Award, PlusCircle, Printer, SlidersHorizontal, Loader2, Search, PenSquare } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 import { StudentResultsTab } from "../StudentResultsTab";
 import { CheckboxMultiSelect } from "@/components/ui/CheckboxMultiSelect";
@@ -38,7 +39,6 @@ import {
   getSections,
   getProgramNames,
   getResults,
-  getMarks,
   getStudents,
   generateResults,
   getStudentResult,
@@ -47,6 +47,7 @@ import {
   getAcademicSessions,
   getSubjects,
 } from "@/services/api";
+import { getGradeSchemes } from "../../../config/apis";
 import { extractId } from "@/lib/utils.jsx";
 import { isStudentActive } from "@/lib/studentStatus";
 import { formatNormalizedFullName, matchesSearchTokens } from "@/lib/studentSearch";
@@ -222,6 +223,11 @@ export const ResultsTab = () => {
     queryFn: getSubjects,
   });
 
+  const { data: gradeSchemes = [] } = useQuery({
+    queryKey: ["grade-schemes"],
+    queryFn: () => getGradeSchemes(),
+  });
+
   const { data: sessions = [], isError: isSessionsError } = useQuery({
     queryKey: ["academicSessions"],
     queryFn: getAcademicSessions,
@@ -302,12 +308,6 @@ export const ResultsTab = () => {
       }),
   });
 
-  const { data: examMarks = [] } = useQuery({
-    queryKey: ["examMarksResults", effectiveExamId],
-    queryFn: () => getMarks(effectiveExamId),
-    enabled: !!effectiveExamId && effectiveExamId !== "*",
-  });
-
   const resultsSessionObj = sessions.find((s) => extractId(s.id || s._id) === resultsSessionFilter);
   const resultsSessionName = resultsSessionObj?.name;
   const resultsSessionFilteredExams = resultsSessionFilter
@@ -351,51 +351,53 @@ export const ResultsTab = () => {
     return formatNormalizedFullName(student?.fName, student?.lName) || student?.name || "Student";
   };
 
-  const calculateGrade = (percentage) => {
-    if (percentage >= 90) return { grade: "A+", gpa: 4.0 };
-    if (percentage >= 80) return { grade: "A", gpa: 3.7 };
-    if (percentage >= 70) return { grade: "B+", gpa: 3.3 };
-    if (percentage >= 60) return { grade: "B", gpa: 3.0 };
-    if (percentage >= 50) return { grade: "C", gpa: 2.5 };
-    if (percentage >= 40) return { grade: "D", gpa: 2.0 };
-    if (percentage >= 33) return { grade: "E", gpa: 1.0 };
-    return { grade: "F", gpa: 0.0 };
-  };
+  const resolveGradeSchemeForExam = useCallback((examOrId) => {
+    const examId = extractId(examOrId?.id || examOrId?._id || examOrId);
+    const examObj = exams.find((e) => extractId(e.id || e._id) === examId);
+    if (!examObj) return null;
 
-  const marksByStudentId = useMemo(() => {
-    const map = new Map();
-    if (Array.isArray(examMarks)) {
-      examMarks.forEach((m) => {
-        const sId = extractId(m.studentId || m.student);
-        if (sId) {
-          if (!map.has(sId)) map.set(sId, []);
-          map.get(sId).push(m);
-        }
-      });
+    const linkedSchemeId = extractId(examObj.gradeSchemeId?._id || examObj.gradeSchemeId);
+    if (linkedSchemeId) {
+      const explicitScheme = gradeSchemes.find((gs) => extractId(gs.id || gs._id) === linkedSchemeId);
+      if (explicitScheme && Array.isArray(explicitScheme.bands) && explicitScheme.bands.length > 0) {
+        return explicitScheme;
+      }
     }
-    return map;
-  }, [examMarks]);
 
-  const computeStudentResult = useCallback((r) => {
-    const sId = extractId(r.student?.id || r.student?._id || r.studentId);
-    const studentMarks = sId ? (marksByStudentId.get(sId) || []) : [];
-    if (studentMarks.length > 0) {
-      const totalMarks = studentMarks.reduce((sum, m) => sum + (Number(m.totalMarks) || 0), 0);
-      const obtainedMarks = studentMarks.reduce((sum, m) => sum + (m.isAbsent ? 0 : (Number(m.obtainedMarks) || 0)), 0);
-      const roundedTotal = Math.round(totalMarks * 100) / 100;
-      const roundedObtained = Math.round(obtainedMarks * 100) / 100;
-      const percentage = roundedTotal > 0 ? (roundedObtained / roundedTotal) * 100 : 0;
-      const grade = calculateGrade(percentage).grade;
-      return {
-        ...r,
-        totalMarks: roundedTotal,
-        obtainedMarks: roundedObtained,
-        percentage,
-        grade,
-      };
+    const progId = extractId(examObj.programId?._id || examObj.programId || examObj.program?._id || examObj.program);
+    const progObj = programs.find((p) => extractId(p.id || p._id) === progId);
+    const academicLevel = progObj?.level;
+
+    if (academicLevel) {
+      const levelDefault = gradeSchemes.find((gs) => gs.level === academicLevel && gs.isDefault);
+      if (levelDefault && Array.isArray(levelDefault.bands) && levelDefault.bands.length > 0) return levelDefault;
+      const anyLevel = gradeSchemes.find((gs) => gs.level === academicLevel);
+      if (anyLevel && Array.isArray(anyLevel.bands) && anyLevel.bands.length > 0) return anyLevel;
     }
-    return r;
-  }, [marksByStudentId]);
+
+    const defScheme = gradeSchemes.find((gs) => gs.isDefault);
+    if (defScheme && Array.isArray(defScheme.bands) && defScheme.bands.length > 0) return defScheme;
+
+    return null;
+  }, [exams, gradeSchemes, programs]);
+
+  const computeGradeWithScheme = useCallback((pct, scheme, academicLevel) => {
+    const numPct = Number(pct || 0);
+    if (!scheme || !Array.isArray(scheme.bands) || scheme.bands.length === 0) {
+      return { grade: "N/A", gpa: null, remarks: "" };
+    }
+    const isUg = (academicLevel === "UNDERGRADUATE") || (scheme.level === "UNDERGRADUATE");
+    const sortedBands = [...scheme.bands].sort((a, b) => Number(b.minPct) - Number(a.minPct));
+    const matched =
+      sortedBands.find((b) => numPct >= Number(b.minPct) && numPct <= Number(b.maxPct ?? 100)) ||
+      sortedBands.find((b) => numPct >= Number(b.minPct)) ||
+      sortedBands[sortedBands.length - 1];
+
+    const grade = matched?.grade || "F";
+    const gpa = isUg && matched?.gpa !== null && matched?.gpa !== undefined ? Number(matched.gpa) : null;
+    const remarks = matched?.interpretation || "";
+    return { grade, gpa, remarks };
+  }, []);
 
   const generateResultsMutation = useMutation({
     mutationFn: ({ examId, classId }) => generateResults(examId, classId),
@@ -432,7 +434,7 @@ export const ResultsTab = () => {
     const exam = exams.find((e) => extractId(e.id || e._id) === extractId(examId));
     if (!exam) return;
     let filtered = results
-      .filter((r) => extractId(r.examId || r.exam?.id || r.exam?._id) === extractId(examId));
+      .filter((r) => extractId(r.examId || r.exam?.id || r.exam?._id || r.exam) === extractId(examId));
 
     if (selectedProgramIds.length > 0) {
       filtered = filtered.filter((r) => {
@@ -460,11 +462,22 @@ export const ResultsTab = () => {
       });
     }
 
-    filtered = filtered.map(computeStudentResult);
-    filtered.sort((a, b) => (b.percentage || 0) - (a.percentage || 0));
+    filtered.sort((a, b) => (a.position || 0) - (b.position || 0) || (b.percentage || 0) - (a.percentage || 0));
+
+    const scheme = resolveGradeSchemeForExam(exam);
+    const progId = extractId(exam.programId?._id || exam.programId || exam.program?._id || exam.program);
+    const progObj = programs.find((p) => extractId(p.id || p._id) === progId);
+    const academicLevel = progObj?.level || scheme?.level;
+    const isUgExam = academicLevel === "UNDERGRADUATE";
+    const passThreshold = scheme?.passPercentage != null ? Number(scheme.passPercentage) : null;
 
     const totalStudents = filtered.length;
-    const passedStudents = filtered.filter((r) => r.grade !== "F").length;
+    const passedStudents = filtered.filter((r) => {
+      if (r.isPass !== undefined) return r.isPass === true;
+      if (r.failedSubjectsCount && r.failedSubjectsCount > 0) return false;
+      if (passThreshold != null) return (Number(r.percentage) || 0) >= passThreshold && r.grade !== "F";
+      return r.grade !== "F";
+    }).length;
     const failedStudents = totalStudents - passedStudents;
     const passPercentage = totalStudents > 0 ? ((passedStudents / totalStudents) * 100).toFixed(1) : "0";
 
@@ -684,21 +697,23 @@ export const ResultsTab = () => {
               <th class="text-center" style="width: 60px;">Obt.</th>
               <th class="text-center" style="width: 60px;">%</th>
               <th class="text-center" style="width: 50px;">Grade</th>
+              ${isUgExam ? '<th class="text-center" style="width: 50px;">GPA</th>' : ''}
               <th class="text-center" style="width: 60px;">Status</th>
+              <th style="width: 100px;">Remarks</th>
             </tr>
           </thead>
           <tbody>
             ${filtered.length === 0 ? `
               <tr>
-                <td colspan="10" class="text-center" style="padding: 20px; color: #64748b;">No results found for the selected criteria</td>
+                <td colspan="${isUgExam ? 12 : 11}" class="text-center" style="padding: 20px; color: #64748b;">No results found for the selected criteria</td>
               </tr>
             ` : filtered
               .map((r, i) => {
                 const s = r.student;
-                const isFail = r.grade === "F";
+                const isFail = r.isPass === false || (r.failedSubjectsCount && r.failedSubjectsCount > 0) || (passThreshold != null && (Number(r.percentage) || 0) < passThreshold) || r.grade === "F";
                 return `
                 <tr>
-                  <td class="text-center" style="font-weight: 700;">${r.position || i + 1}</td>
+                  <td class="text-center" style="font-weight: 700;">${i + 1}</td>
                   <td style="font-family: monospace; font-weight: 600;">${s?.rollNumber || "—"}</td>
                   <td style="font-weight: 600;">${getFullName(s) || "N/A"}</td>
                   <td style="color: #475569;">${s?.fatherOrguardian || s?.fatherName || "—"}</td>
@@ -707,7 +722,9 @@ export const ResultsTab = () => {
                   <td class="text-center" style="font-weight: 700;">${r.obtainedMarks}</td>
                   <td class="text-center">${(r.percentage || 0).toFixed(2)}%</td>
                   <td class="text-center" style="font-weight: 700; color: ${isFail ? '#b91c1c' : '#0f172a'};">${r.grade}</td>
+                  ${isUgExam ? `<td class="text-center" style="font-weight: 700;">${r.gpa !== null && r.gpa !== undefined ? Number(r.gpa).toFixed(2) : "—"}</td>` : ''}
                   <td class="text-center ${isFail ? 'badge-fail' : 'badge-pass'}">${isFail ? 'FAIL' : 'PASS'}</td>
+                  <td style="color: #475569; font-style: italic;">${r.remarks || "—"}</td>
                 </tr>
               `;
               })
@@ -752,6 +769,14 @@ export const ResultsTab = () => {
     const { student, exam, marks, result, position } = studentResultData;
 
     try {
+      const examId = extractId(exam?.id || exam?._id || exam);
+      const examObj = exams.find((e) => extractId(e.id || e._id) === examId);
+      const scheme = resolveGradeSchemeForExam(examObj);
+      const progId = extractId(examObj?.programId?._id || examObj?.programId || examObj?.program?._id || examObj?.program || student?.programId || student?.program?.id || student?.program?._id);
+      const progObj = programs.find((p) => extractId(p.id || p._id) === progId);
+      const academicLevel = progObj?.level || scheme?.level;
+      const isUgExam = academicLevel === "UNDERGRADUATE";
+
       const subjectsData = marks.map((mark) => {
         const subId = extractId(mark.subjectId || mark.subject);
         const foundSub = allSubjects.find((s) => extractId(s.id || s._id) === subId);
@@ -759,15 +784,24 @@ export const ResultsTab = () => {
           (mark.subject && !mark.subject.startsWith("Subject #") && !/^[0-9a-fA-F]{24}$/.test(mark.subject))
             ? mark.subject
             : (foundSub?.name || "Subject");
-        const tot = mark.totalMarks || 100;
-        const obt = mark.isAbsent ? 0 : (mark.obtainedMarks ?? 0);
-        const pct = tot > 0 ? ((obt / tot) * 100).toFixed(2) : "0.00";
+        const tot = Number(mark.totalMarks) || 100;
+        const obt = mark.isAbsent ? 0 : Number(mark.obtainedMarks ?? 0);
+        const schedItem = examObj?.schedule?.find((s) => extractId(s.subjectId) === subId);
+        const passMarks = mark.passingMarks !== undefined && mark.passingMarks !== null
+          ? Number(mark.passingMarks)
+          : (schedItem && schedItem.passingMarks !== undefined && schedItem.passingMarks !== null
+            ? Number(schedItem.passingMarks)
+            : 0);
+        const isPassed = !mark.isAbsent && obt >= passMarks;
+        const statusText = mark.isAbsent ? "F (Absent)" : (isPassed ? "P" : "F");
+
         return {
           name: sName,
           totalMarks: tot,
           obtainedMarks: obt,
-          percentage: pct,
-          grade: mark.isAbsent ? "F" : calculateGrade(Number(pct)).grade,
+          passingMarks: passMarks,
+          isPassed,
+          statusText,
           isAbsent: mark.isAbsent || false,
         };
       });
@@ -782,9 +816,9 @@ export const ResultsTab = () => {
             <td style="text-align: center; border: 1px solid #cbd5e1; padding: 6px 8px; font-weight: 700; ${subject.isAbsent ? 'color: #dc2626;' : ''}">
               ${subject.isAbsent ? "ABSENT" : subject.obtainedMarks}
             </td>
-            <td style="text-align: center; border: 1px solid #cbd5e1; padding: 6px 8px;">${subject.percentage}%</td>
-            <td style="text-align: center; border: 1px solid #cbd5e1; padding: 6px 8px; font-weight: 700; ${subject.grade === 'F' ? 'color: #dc2626;' : ''}">
-              ${subject.grade}
+            <td style="text-align: center; border: 1px solid #cbd5e1; padding: 6px 8px; color: #64748b; font-weight: 600;">${subject.passingMarks}</td>
+            <td style="text-align: center; border: 1px solid #cbd5e1; padding: 6px 8px; font-weight: 700; ${!subject.isPassed ? 'color: #dc2626;' : 'color: #047857;'}">
+              ${subject.statusText}
             </td>
           </tr>`
         )
@@ -800,8 +834,24 @@ export const ResultsTab = () => {
       const roundedTotal = Math.round(totalMarks * 100) / 100;
       const roundedObtained = Math.round(obtainedMarks * 100) / 100;
       const percentage = roundedTotal > 0 ? (roundedObtained / roundedTotal) * 100 : 0;
-      const overallGrade = calculateGrade(percentage).grade;
-      const isFail = overallGrade === "F";
+
+      const failedSubjects = subjectsData.filter((s) => !s.isPassed);
+      const failedCount = result?.failedSubjectsCount ?? failedSubjects.length;
+
+      let isFail = false;
+      let overallGrade = "F";
+      let overallGpa = isUgExam ? 0.0 : null;
+
+      if (failedCount > 0) {
+        isFail = true;
+        overallGrade = "F";
+        overallGpa = isUgExam ? 0.0 : null;
+      } else {
+        const overallEval = computeGradeWithScheme(percentage, scheme, academicLevel);
+        isFail = overallEval.grade === "F";
+        overallGrade = isFail ? "F" : overallEval.grade;
+        overallGpa = isFail ? (isUgExam ? 0.0 : null) : overallEval.gpa;
+      }
       const className = exam?.class?.name || student?.class?.name || "Class";
       const programName = exam?.program?.name || student?.program?.name || "";
       const sectionName = student?.section?.name || "";
@@ -1030,10 +1080,10 @@ export const ResultsTab = () => {
               <tr>
                 <th style="width: 40px; text-align: center;">#</th>
                 <th style="text-align: left;">Subject</th>
-                <th style="width: 80px; text-align: center;">Total Marks</th>
-                <th style="width: 90px; text-align: center;">Obtained Marks</th>
-                <th style="width: 80px; text-align: center;">Percentage</th>
-                <th style="width: 70px; text-align: center;">Grade</th>
+                <th style="width: 90px; text-align: center;">Total Marks</th>
+                <th style="width: 100px; text-align: center;">Obtained Marks</th>
+                <th style="width: 95px; text-align: center;">Passing Marks</th>
+                <th style="width: 80px; text-align: center;">Status</th>
               </tr>
             </thead>
             <tbody>
@@ -1046,6 +1096,7 @@ export const ResultsTab = () => {
             <span>Obtained Marks: <strong>${roundedObtained}</strong></span>
             <span>Percentage: <strong>${percentage.toFixed(2)}%</strong></span>
             <span>Grade: <strong style="color: ${isFail ? '#b91c1c' : '#047857'};">${overallGrade}</strong></span>
+            ${isUgExam && overallGpa !== null && overallGpa !== undefined ? `<span>GPA: <strong>${Number(overallGpa).toFixed(2)}</strong></span>` : ''}
             <span>Position: <strong>${position || result?.position || "—"}</strong></span>
           </div>
 
@@ -1389,7 +1440,7 @@ export const ResultsTab = () => {
                   })
                   .map((exam) => {
                   const examIdStr = extractId(exam.id || exam._id);
-                  let examResults = results.filter((r) => extractId(r.examId || r.exam?.id || r.exam?._id) === examIdStr);
+                  let examResults = results.filter((r) => extractId(r.examId || r.exam?.id || r.exam?._id || r.exam) === examIdStr);
 
                   if (allowSections && resultsSectionId && resultsSectionId !== "*") {
                     examResults = examResults.filter((r) => {
@@ -1461,56 +1512,91 @@ export const ResultsTab = () => {
                         </div>
                       </CardHeader>
                       <CardContent>
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead className="py-2 px-3 text-sm">Position</TableHead>
-                              <TableHead className="py-2 px-3 text-sm">Student</TableHead>
-                              <TableHead className="py-2 px-3 text-sm">Reg. No</TableHead>
-                              <TableHead className="py-2 px-3 text-sm">Class</TableHead>
-                              <TableHead className="py-2 px-3 text-sm">Total Marks</TableHead>
-                              <TableHead className="py-2 px-3 text-sm">Obtained</TableHead>
-                              <TableHead className="py-2 px-3 text-sm">Percentage</TableHead>
-                              <TableHead className="py-2 px-3 text-sm">Grade</TableHead>
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {examResults
-                              .map(computeStudentResult)
-                              .sort((a, b) => (b.percentage || 0) - (a.percentage || 0))
-                              .map((result, idx) => {
-                                const student = result.student;
-                                return (
-                                  <TableRow key={result.id || idx}>
-                                    <TableCell className="text-sm px-3 py-2 font-bold">
-                                      {result.position || idx + 1}
-                                    </TableCell>
-                                    <TableCell className="py-2 px-3 text-sm">
-                                      {student ? getFullName(student) : "N/A"}
-                                    </TableCell>
-                                    <TableCell className="py-2 px-3 text-sm">
-                                      {student?.rollNumber}
-                                    </TableCell>
-                                    <TableCell className="py-2 px-3 text-sm">
-                                      {student?.class?.name || exam.class?.name || "N/A"}
-                                    </TableCell>
-                                    <TableCell className="py-2 px-3 text-sm">
-                                      {result.totalMarks}
-                                    </TableCell>
-                                    <TableCell className="py-2 px-3 text-sm">
-                                      {result.obtainedMarks}
-                                    </TableCell>
-                                    <TableCell className="py-2 px-3 text-sm">
-                                      {(result.percentage || 0).toFixed(2)}%
-                                    </TableCell>
-                                    <TableCell className="py-2 px-3 text-sm font-semibold">
-                                      {result.grade}
-                                    </TableCell>
-                                  </TableRow>
-                                );
-                              })}
-                          </TableBody>
-                        </Table>
+                        {(() => {
+                          const scheme = resolveGradeSchemeForExam(exam);
+                          const progId = extractId(exam?.programId?._id || exam?.programId || exam?.program?._id || exam?.program);
+                          const progObj = programs.find((p) => extractId(p.id || p._id) === progId);
+                          const academicLevel = progObj?.level || scheme?.level;
+                          const isUgExam = academicLevel === "UNDERGRADUATE";
+
+                          return (
+                            <Table>
+                              <TableHeader>
+                                <TableRow>
+                                  <TableHead className="py-2 px-3 text-sm">Position</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Student</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Reg. No</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Class</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Total Marks</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Obtained</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Percentage</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Grade</TableHead>
+                                  <TableHead className="py-2 px-3 text-sm">Status</TableHead>
+                                  {isUgExam && <TableHead className="py-2 px-3 text-sm">GPA</TableHead>}
+                                  <TableHead className="py-2 px-3 text-sm">Remarks</TableHead>
+                                </TableRow>
+                              </TableHeader>
+                              <TableBody>
+                                {examResults
+                                  .sort((a, b) => (a.position || 0) - (b.position || 0) || (b.percentage || 0) - (a.percentage || 0))
+                                  .map((result, idx) => {
+                                    const student = result.student;
+                                    const failedCount = result.failedSubjectsCount !== undefined ? Number(result.failedSubjectsCount) : 0;
+                                    const isFail = result.isPass === false || failedCount > 0 || result.grade === "F";
+                                    return (
+                                      <TableRow key={result.id || idx}>
+                                        <TableCell className="text-sm px-3 py-2 font-bold">
+                                          {result.position || idx + 1}
+                                        </TableCell>
+                                        <TableCell className="py-2 px-3 text-sm">
+                                          {student ? getFullName(student) : "N/A"}
+                                        </TableCell>
+                                        <TableCell className="py-2 px-3 text-sm">
+                                          {student?.rollNumber}
+                                        </TableCell>
+                                        <TableCell className="py-2 px-3 text-sm">
+                                          {student?.class?.name || exam.class?.name || "N/A"}
+                                        </TableCell>
+                                        <TableCell className="py-2 px-3 text-sm">
+                                          {result.totalMarks}
+                                        </TableCell>
+                                        <TableCell className="py-2 px-3 text-sm">
+                                          {result.obtainedMarks}
+                                        </TableCell>
+                                        <TableCell className="py-2 px-3 text-sm">
+                                          {(result.percentage || 0).toFixed(2)}%
+                                        </TableCell>
+                                        <TableCell className="py-2 px-3 text-sm font-semibold">
+                                          <span className={isFail ? "text-destructive font-bold" : "text-foreground font-bold"}>
+                                            {result.grade}
+                                          </span>
+                                        </TableCell>
+                                        <TableCell className="py-2 px-3 text-sm">
+                                          {!isFail ? (
+                                            <Badge variant="outline" className="text-emerald-700 bg-emerald-50 border-emerald-300 font-semibold text-xs">
+                                              Passed
+                                            </Badge>
+                                          ) : (
+                                            <Badge variant="destructive" className="font-semibold text-xs" title={result.remarks || undefined}>
+                                              Fail {failedCount > 0 ? `(${failedCount} sub)` : ""}
+                                            </Badge>
+                                          )}
+                                        </TableCell>
+                                        {isUgExam && (
+                                          <TableCell className="py-2 px-3 text-sm font-semibold">
+                                            {result.gpa !== null && result.gpa !== undefined ? Number(result.gpa).toFixed(2) : "—"}
+                                          </TableCell>
+                                        )}
+                                        <TableCell className="py-2 px-3 text-sm text-muted-foreground italic max-w-xs truncate" title={result.remarks || ""}>
+                                          {result.remarks || "—"}
+                                        </TableCell>
+                                      </TableRow>
+                                    );
+                                  })}
+                              </TableBody>
+                            </Table>
+                          );
+                        })()}
                       </CardContent>
                     </Card>
                   );

@@ -64,7 +64,7 @@ export const CheckboxMultiSelect = ({
           aria-expanded={open}
           disabled={disabled}
           className={cn(
-            "h-9 w-full justify-between text-xs font-normal px-2.5 bg-background border-input hover:bg-muted/30",
+            "h-9 w-full justify-between text-xs font-normal px-2.5 bg-background border-input hover:bg-muted/40 hover:text-foreground text-foreground",
             disabled && "cursor-not-allowed opacity-60",
             className
           )}
@@ -113,7 +113,7 @@ export const CheckboxMultiSelect = ({
                 <div
                   key={opt.value}
                   onClick={() => handleToggle(opt.value)}
-                  className="flex items-center gap-2 px-2 py-1.5 text-xs rounded hover:bg-muted cursor-pointer transition-colors"
+                  className="flex items-center gap-2 px-2 py-1.5 text-xs rounded hover:bg-muted/70 hover:text-foreground text-foreground cursor-pointer transition-colors"
                 >
                   <Checkbox
                     checked={isChecked}

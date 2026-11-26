@@ -82,6 +82,7 @@ import {
 import { BoardingRegistrationHistoryPanel } from "./BoardingRegistrationHistoryPanel";
 import { StudentProfilePrintDialog } from "./StudentProfilePrintTemplate";
 import { StudentProfileSkeleton } from "@/skeletons/StudentProfileSkeleton";
+import { getRequiredDocumentsForLevel, isDocumentSubmitted } from "./studentDocumentUtils";
 
 export const StudentProfileDialog = ({
   open,
@@ -491,29 +492,44 @@ export const StudentProfileDialog = ({
   // Helper grade badge
   const getGradeBadge = (grade, percentage) => {
     const g = (grade || "").toUpperCase();
-    const p = Number(percentage) || 0;
-    if (g.startsWith("A") || p >= 80)
+    const p = Math.round((Number(percentage) || 0) * 100) / 100;
+    const pStr = `${p}%`;
+
+    if (g === "F") {
+      return (
+        <Badge variant="destructive" className="font-semibold">
+          F
+        </Badge>
+      );
+    }
+    if (g.startsWith("A") || (!grade && p >= 80))
       return (
         <Badge className="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">
-          {grade || `${p}%`}
+          {grade || pStr}
         </Badge>
       );
-    if (g.startsWith("B") || p >= 60)
+    if (g.startsWith("B") || (!grade && p >= 60))
       return (
         <Badge className="bg-blue-600 hover:bg-blue-700 text-white font-semibold">
-          {grade || `${p}%`}
+          {grade || pStr}
         </Badge>
       );
-    if (g.startsWith("C") || p >= 50)
+    if (g.startsWith("C") || (!grade && p >= 50))
       return (
         <Badge className="bg-amber-500 hover:bg-amber-600 text-white font-semibold">
-          {grade || `${p}%`}
+          {grade || pStr}
         </Badge>
       );
-    if (g.startsWith("D") || p >= 40)
+    if (g.startsWith("D") || (!grade && p >= 40))
       return (
         <Badge className="bg-orange-500 hover:bg-orange-600 text-white font-semibold">
-          {grade || `${p}%`}
+          {grade || pStr}
+        </Badge>
+      );
+    if (g.startsWith("E") || (!grade && p >= 33))
+      return (
+        <Badge className="bg-yellow-600 hover:bg-yellow-700 text-white font-semibold">
+          {grade || pStr}
         </Badge>
       );
     return (
@@ -1080,14 +1096,17 @@ export const StudentProfileDialog = ({
       (sum, r) => sum + (Number(r.percentage) || 0),
       0
     );
-    const avgPercentage = Math.round(totalPercentage / total);
-    const passed = filteredResults.filter(
-      (r) => (Number(r.percentage) || 0) >= 40
-    ).length;
+    const avgPercentage = total > 0 ? Math.round((totalPercentage / total) * 100) / 100 : 0;
+    const passed = filteredResults.filter((r) => {
+      if (r.isPass !== undefined && r.isPass !== null) return Boolean(r.isPass);
+      if (r.failedSubjectsCount !== undefined && r.failedSubjectsCount !== null) return Number(r.failedSubjectsCount) === 0;
+      return (Number(r.percentage) || 0) >= 33;
+    }).length;
     const failed = total - passed;
-    const bestScore = Math.max(
+    const maxVal = Math.max(
       ...filteredResults.map((r) => Number(r.percentage) || 0)
     );
+    const bestScore = isFinite(maxVal) && maxVal >= 0 ? Math.round(maxVal * 100) / 100 : 0;
     return { total, avgPercentage, passed, failed, bestScore };
   }, [filteredResults]);
 
@@ -1113,28 +1132,26 @@ export const StudentProfileDialog = ({
     const className = result.exam?.class?.name || result.exam?.classId?.name || viewStudent?.class?.name || "N/A";
 
     const marksList = result.marks || [];
+    const failedSubjectsCount = result.failedSubjectsCount !== undefined && result.failedSubjectsCount !== null
+      ? Number(result.failedSubjectsCount)
+      : marksList.filter(m => m.isAbsent || (Number(m.obtainedMarks ?? 0) < (Number(m.passingMarks) || 0))).length;
+    const overallGrade = failedSubjectsCount > 0 ? "F" : (result.grade || "—");
+
     const marksRowsHtml = marksList
       .map((m, idx) => {
         const sName = m.subjectName || m.subject || "Subject";
         const total = Number(m.totalMarks) || 100;
         const obtained = m.isAbsent ? "Absent" : Number(m.obtainedMarks ?? 0);
-        const pct =
-          total > 0 && !m.isAbsent
-            ? ((Number(m.obtainedMarks ?? 0) / total) * 100).toFixed(1)
-            : m.isAbsent
-            ? "0.0"
-            : "0.0";
+        const passMarks = m.passingMarks !== undefined && m.passingMarks !== null
+          ? Number(m.passingMarks)
+          : 0;
 
-        let subGrade = "F";
-        const pNum = Number(pct);
-        if (pNum >= 80) subGrade = "A+";
-        else if (pNum >= 70) subGrade = "A";
-        else if (pNum >= 60) subGrade = "B";
-        else if (pNum >= 50) subGrade = "C";
-        else if (pNum >= 40) subGrade = "D";
+        const isPassed = m.isPassed !== undefined && m.isPassed !== null
+          ? Boolean(m.isPassed)
+          : (!m.isAbsent && (m.obtainedMarks ?? 0) >= passMarks);
 
-        const statusText = m.isAbsent ? "ABSENT" : pNum >= 40 ? "PASS" : "FAIL";
-        const statusColor = m.isAbsent ? "#dc2626" : pNum >= 40 ? "#16a34a" : "#dc2626";
+        const statusText = m.isAbsent ? "ABSENT" : isPassed ? "P" : "F";
+        const statusColor = m.isAbsent || !isPassed ? "#dc2626" : "#16a34a";
 
         return `
         <tr>
@@ -1144,11 +1161,8 @@ export const StudentProfileDialog = ({
           <td style="padding: 8px; text-align: center; border: 1px solid #cbd5e1; font-weight: 600; ${
             m.isAbsent ? "color: #dc2626;" : ""
           }">${obtained}</td>
-          <td style="padding: 8px; text-align: center; border: 1px solid #cbd5e1;">${pct}%</td>
-          <td style="padding: 8px; text-align: center; border: 1px solid #cbd5e1; font-weight: bold;">${
-            m.isAbsent ? "—" : subGrade
-          }</td>
-          <td style="padding: 8px; text-align: center; border: 1px solid #cbd5e1; font-weight: 600; color: ${statusColor};">${statusText}</td>
+          <td style="padding: 8px; text-align: center; border: 1px solid #cbd5e1; color: #475569;">${passMarks}</td>
+          <td style="padding: 8px; text-align: center; border: 1px solid #cbd5e1; font-weight: 700; color: ${statusColor};">${statusText}</td>
         </tr>
       `;
       })
@@ -1172,7 +1186,7 @@ export const StudentProfileDialog = ({
           .info-val { font-size: 13px; font-weight: 700; color: #0f172a; margin-top: 2px; }
           table { width: 100%; border-collapse: collapse; margin-bottom: 20px; font-size: 12px; }
           th { background: #0f172a; color: #fff; padding: 8px; border: 1px solid #0f172a; font-weight: 600; }
-          .summary-box { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 6px; padding: 12px; text-align: center; margin-bottom: 20px; }
+          .summary-box { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 6px; padding: 12px; text-align: center; margin-bottom: 20px; }
           .summary-item .num { font-size: 18px; font-weight: 800; color: #0f172a; }
           .summary-item .lbl { font-size: 10px; color: #475569; text-transform: uppercase; font-weight: 600; margin-top: 2px; }
           .legend { font-size: 10px; color: #64748b; margin-bottom: 30px; border-top: 1px dashed #cbd5e1; padding-top: 8px; text-align: center; }
@@ -1208,13 +1222,12 @@ export const StudentProfileDialog = ({
                 <th style="text-align: left;">Subject</th>
                 <th>Total Marks</th>
                 <th>Obtained Marks</th>
-                <th>Percentage</th>
-                <th>Grade</th>
+                <th>Passing Marks</th>
                 <th>Status</th>
               </tr>
             </thead>
             <tbody>
-              ${marksRowsHtml || '<tr><td colspan="7" style="text-align:center; padding:16px; color:#64748b;">No subject marks recorded for this examination.</td></tr>'}
+              ${marksRowsHtml || '<tr><td colspan="6" style="text-align:center; padding:16px; color:#64748b;">No subject marks recorded for this examination.</td></tr>'}
             </tbody>
           </table>
 
@@ -1228,16 +1241,24 @@ export const StudentProfileDialog = ({
               <div class="lbl">Obtained Marks</div>
             </div>
             <div class="summary-item">
-              <div class="num" style="color: ${result.percentage >= 50 ? "#16a34a" : "#dc2626"};">${result.percentage || 0}%</div>
+              <div class="num" style="color: ${result.percentage >= 50 ? "#16a34a" : "#dc2626"};">${result.percentage !== undefined && result.percentage !== null ? Number(result.percentage).toFixed(2) : "0.00"}%</div>
               <div class="lbl">Percentage</div>
             </div>
             <div class="summary-item">
-              <div class="num" style="color: #7c3aed;">${result.grade || "—"}</div>
+              <div class="num" style="color: ${overallGrade === 'F' ? '#dc2626' : '#7c3aed'};">${overallGrade}</div>
               <div class="lbl">Grade</div>
             </div>
             <div class="summary-item">
-              <div class="num" style="color: #059669;">${result.position ? `${result.position}` : result.percentage >= 40 ? "PASS" : "FAIL"}</div>
-              <div class="lbl">${result.position ? "Position" : "Status"}</div>
+              <div class="num" style="color: #059669;">${result.position ? `${result.position}` : "—"}</div>
+              <div class="lbl">Position</div>
+            </div>
+            <div class="summary-item">
+              <div class="num" style="color: ${result.isPass !== false && (!result.failedSubjectsCount || result.failedSubjectsCount === 0) ? '#16a34a' : '#dc2626'};">${
+                result.failedSubjectsCount && result.failedSubjectsCount > 0
+                  ? `FAIL (${result.failedSubjectsCount})`
+                  : (result.isPass ? "PASS" : "FAIL")
+              }</div>
+              <div class="lbl">Status</div>
             </div>
           </div>
 
@@ -1287,11 +1308,16 @@ export const StudentProfileDialog = ({
         const sName = r.exam?.session || r.exam?.sessionId?.name || "—";
         const total = r.totalMarks || 0;
         const obt = r.obtainedMarks || 0;
-        const pct = r.percentage || 0;
-        const gr = r.grade || "—";
+        const pct = r.percentage !== undefined && r.percentage !== null ? Number(r.percentage).toFixed(2) : "0.00";
+        const gr = (r.failedSubjectsCount !== undefined && r.failedSubjectsCount !== null && Number(r.failedSubjectsCount) > 0) ? "F" : (r.grade || "—");
         const pos = r.position || "—";
-        const st = pct >= 40 ? "PASS" : "FAIL";
-        const stColor = pct >= 40 ? "#16a34a" : "#dc2626";
+        const isPass = r.isPass !== undefined && r.isPass !== null
+          ? Boolean(r.isPass)
+          : (r.failedSubjectsCount !== undefined && r.failedSubjectsCount !== null
+            ? Number(r.failedSubjectsCount) === 0
+            : Number(pct) >= 33);
+        const st = isPass ? "PASS" : "FAIL";
+        const stColor = isPass ? "#16a34a" : "#dc2626";
 
         return `
         <tr>
@@ -1301,7 +1327,7 @@ export const StudentProfileDialog = ({
           <td style="padding: 6px; text-align: center; border: 1px solid #e2e8f0;">${total}</td>
           <td style="padding: 6px; text-align: center; border: 1px solid #e2e8f0; font-weight: 600;">${obt}</td>
           <td style="padding: 6px; text-align: center; border: 1px solid #e2e8f0; font-weight: 600;">${pct}%</td>
-          <td style="padding: 6px; text-align: center; border: 1px solid #e2e8f0; font-weight: bold;">${gr}</td>
+          <td style="padding: 6px; text-align: center; border: 1px solid #e2e8f0; font-weight: bold; ${gr === 'F' ? 'color: #dc2626;' : ''}">${gr}</td>
           <td style="padding: 6px; text-align: center; border: 1px solid #e2e8f0;">${pos}</td>
           <td style="padding: 6px; text-align: center; border: 1px solid #e2e8f0; font-weight: bold; color: ${stColor};">${st}</td>
         </tr>
@@ -1416,6 +1442,14 @@ export const StudentProfileDialog = ({
   if (!viewStudent) return null;
 
   const student = studentDetails || viewStudent;
+
+  const studentProgId = (student.programId?._id || student.programId || student.program?._id || student.program || "").toString();
+  const allProgs = Array.isArray(programData) && programData.length > 0 ? programData : programs;
+  const studentProg = (typeof student.program === "object" && student.program !== null)
+    ? student.program
+    : (Array.isArray(allProgs) ? allProgs.find((p) => (p.id || p._id)?.toString() === studentProgId) : null);
+  const studentProgLevel = studentProg?.level || (student.program && typeof student.program === "object" ? student.program.level : null);
+  const requiredDocuments = getRequiredDocumentsForLevel(studentProgLevel, studentProg?.name);
 
   const academicPath = getStudentAcademicPath(
     student,
@@ -1651,29 +1685,32 @@ export const StudentProfileDialog = ({
 
               {/* Documents */}
               <div className="mt-6">
-                <h4 className="text-lg font-semibold mb-3">Required Documents</h4>
+                <div className="flex items-center justify-between mb-3">
+                  <h4 className="text-lg font-semibold">
+                    Required Documents ({requiredDocuments.length})
+                  </h4>
+                  {studentProgLevel && (
+                    <Badge variant="outline" className="text-xs">
+                      {studentProgLevel}
+                    </Badge>
+                  )}
+                </div>
                 <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                  {[
-                    { key: "formB", label: "Form B / Domicile" },
-                    { key: "pictures", label: "4 Passport Size Pictures" },
-                    { key: "dmcMatric", label: "DMC Matric" },
-                    { key: "dmcIntermediate", label: "DMC Intermediate" },
-                    { key: "fatherCnic", label: "Father CNIC" },
-                    { key: "migration", label: "Migration" },
-                    { key: "affidavit", label: "Affidavit" },
-                    { key: "admissionForm", label: "Admission Form" },
-                  ].map((doc) => {
-                    const isSubmitted = student.documents?.[doc.key] === true;
+                  {requiredDocuments.map((doc) => {
+                    const isSubmitted = isDocumentSubmitted(doc, student.documents);
                     return (
                       <div
                         key={doc.key}
-                        className={`rounded-lg border p-3 text-sm font-medium flex items-center justify-center transition-all ${
+                        className={`rounded-lg border p-3 text-sm font-medium flex items-center justify-between transition-all ${
                           isSubmitted
                             ? "bg-green-600 text-white border-green-600"
                             : "bg-red-50 text-red-700 border-red-300"
                         }`}
                       >
-                        {isSubmitted ? "Submitted" : "Missing"} {doc.label}
+                        <span className="truncate pr-1">{doc.label}</span>
+                        <span className="text-xs font-semibold shrink-0">
+                          {isSubmitted ? "Submitted" : "Missing"}
+                        </span>
                       </div>
                     );
                   })}
@@ -2757,7 +2794,7 @@ export const StudentProfileDialog = ({
                     <CardContent className="p-4 text-center">
                       <p className="text-xs font-medium text-rose-700 dark:text-rose-400 uppercase">Failed</p>
                       <p className="text-2xl font-bold text-rose-600 dark:text-rose-400 mt-1">{resultsStats.failed}</p>
-                      <p className="text-[11px] text-muted-foreground mt-1">Under 40%</p>
+                      <p className="text-[11px] text-muted-foreground mt-1">Examinations</p>
                     </CardContent>
                   </Card>
 
@@ -2789,7 +2826,11 @@ export const StudentProfileDialog = ({
                         "";
                       const examType = result.exam?.type;
                       const hasMarks = result.marks && result.marks.length > 0;
-                      const isPassing = (result.percentage || 0) >= 40;
+                      const isPassing = result.isPass !== undefined && result.isPass !== null
+                        ? Boolean(result.isPass)
+                        : (result.failedSubjectsCount !== undefined && result.failedSubjectsCount !== null
+                          ? Number(result.failedSubjectsCount) === 0
+                          : (Number(result.percentage) || 0) >= 33);
 
                       return (
                         <Card key={result.id || result._id} className="border shadow-sm overflow-hidden">
@@ -2839,7 +2880,7 @@ export const StudentProfileDialog = ({
 
                           <CardContent className="p-4 space-y-4">
                             {/* Performance summary tiles */}
-                            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 p-3 bg-muted/20 rounded-lg border">
+                            <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 p-3 bg-muted/20 rounded-lg border">
                               <div>
                                 <span className="text-[11px] font-medium text-muted-foreground uppercase block">Total Marks</span>
                                 <span className="text-lg font-bold text-foreground">{result.totalMarks || 0}</span>
@@ -2855,13 +2896,15 @@ export const StudentProfileDialog = ({
                                     isPassing ? "text-emerald-600" : "text-rose-600"
                                   }`}
                                 >
-                                  {result.percentage || 0}%
+                                  {result.percentage !== undefined && result.percentage !== null
+                                    ? `${Number(result.percentage).toFixed(2)}%`
+                                    : "0.00%"}
                                 </span>
                               </div>
                               <div>
                                 <span className="text-[11px] font-medium text-muted-foreground uppercase block">Overall Grade</span>
                                 <div className="mt-0.5">
-                                  {getGradeBadge(result.grade, result.percentage)}
+                                  {getGradeBadge(result.failedSubjectsCount > 0 ? "F" : result.grade, result.percentage)}
                                 </div>
                               </div>
                               <div>
@@ -2869,6 +2912,20 @@ export const StudentProfileDialog = ({
                                 <span className="text-lg font-bold text-indigo-600 dark:text-indigo-400">
                                   {result.position ? `${result.position}` : "—"}
                                 </span>
+                              </div>
+                              <div>
+                                <span className="text-[11px] font-medium text-muted-foreground uppercase block">Status</span>
+                                <div className="mt-0.5">
+                                  <Badge
+                                    className={`text-xs font-semibold ${
+                                      isPassing ? "bg-emerald-600 text-white" : "bg-rose-600 text-white"
+                                    }`}
+                                  >
+                                    {result.failedSubjectsCount && result.failedSubjectsCount > 0
+                                      ? `FAILED (${result.failedSubjectsCount} sub)`
+                                      : (isPassing ? "PASSED" : "FAILED")}
+                                  </Badge>
+                                </div>
                               </div>
                             </div>
 
@@ -2882,8 +2939,7 @@ export const StudentProfileDialog = ({
                                       <TableHead className="py-2 px-3 text-xs">Subject</TableHead>
                                       <TableHead className="py-2 px-3 text-xs text-center">Total</TableHead>
                                       <TableHead className="py-2 px-3 text-xs text-center">Obtained</TableHead>
-                                      <TableHead className="py-2 px-3 text-xs text-center">Percent</TableHead>
-                                      <TableHead className="py-2 px-3 text-xs text-center">Grade</TableHead>
+                                      <TableHead className="py-2 px-3 text-xs text-center">Passing Marks</TableHead>
                                       <TableHead className="py-2 px-3 text-xs text-center">Status</TableHead>
                                     </TableRow>
                                   </TableHeader>
@@ -2892,8 +2948,12 @@ export const StudentProfileDialog = ({
                                       const sName = mark.subjectName || mark.subject || "Subject";
                                       const tot = Number(mark.totalMarks) || 100;
                                       const obt = mark.isAbsent ? 0 : Number(mark.obtainedMarks || 0);
-                                      const pct = tot > 0 && !mark.isAbsent ? Math.round((obt / tot) * 100) : 0;
-                                      const subPass = pct >= 40 && !mark.isAbsent;
+                                      const passMarks = mark.passingMarks !== undefined && mark.passingMarks !== null
+                                        ? Number(mark.passingMarks)
+                                        : 0;
+                                      const subPass = mark.isPassed !== undefined && mark.isPassed !== null
+                                        ? Boolean(mark.isPassed)
+                                        : (!mark.isAbsent && obt >= passMarks);
 
                                       return (
                                         <TableRow key={mark.id || mIdx} className="hover:bg-muted/30">
@@ -2913,18 +2973,15 @@ export const StudentProfileDialog = ({
                                               <span>{obt}</span>
                                             )}
                                           </TableCell>
-                                          <TableCell className="py-2 px-3 text-xs text-center font-medium">
-                                            {mark.isAbsent ? "—" : `${pct}%`}
-                                          </TableCell>
-                                          <TableCell className="py-2 px-3 text-center">
-                                            {mark.isAbsent ? "—" : getGradeBadge(null, pct)}
+                                          <TableCell className="py-2 px-3 text-xs text-center font-medium text-muted-foreground">
+                                            {passMarks}
                                           </TableCell>
                                           <TableCell className="py-2 px-3 text-center">
                                             <Badge
                                               variant={mark.isAbsent || !subPass ? "destructive" : "outline"}
-                                              className="text-[10px] font-semibold py-0 px-2"
+                                              className={`text-[10px] font-semibold py-0 px-2 ${subPass ? "bg-emerald-50 text-emerald-700 border-emerald-300 dark:bg-emerald-950/20" : ""}`}
                                             >
-                                              {mark.isAbsent ? "ABSENT" : subPass ? "PASS" : "FAIL"}
+                                              {mark.isAbsent ? "ABSENT" : subPass ? "P" : "F"}
                                             </Badge>
                                           </TableCell>
                                         </TableRow>

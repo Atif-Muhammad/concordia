@@ -464,10 +464,13 @@ export const StudentPromotionDialog = ({
                       <TableRow key={sId}>
                         <TableCell className="py-2 px-3 text-sm">
                           <input
-                            type="checkbox"
+                            type={isRejoinMode ? "radio" : "checkbox"}
+                            name={isRejoinMode ? "selectedRejoinStudent" : undefined}
                             checked={isChecked}
                             onChange={(e) => {
-                              if (e.target.checked) {
+                              if (isRejoinMode) {
+                                setSelectedForPromotion([sId]);
+                              } else if (e.target.checked) {
                                 setSelectedForPromotion([...selectedForPromotion, sId]);
                               } else {
                                 setSelectedForPromotion(selectedForPromotion.filter((id) => id?.toString() !== sId));
@@ -481,6 +484,14 @@ export const StudentPromotionDialog = ({
                         <TableCell className="py-2 px-3 text-sm">{s.fatherOrguardian}</TableCell>
                         <TableCell className="py-2 px-3 text-sm">
                           {matchingClass?.name || s.class?.name || s.className || "-"}
+                          {(promotionAction === "promote_manual" || promotionAction === "promote") &&
+                            promoDetails.classId &&
+                            extractId(s.classId) === extractId(promoDetails.classId) &&
+                            (!promoDetails.sessionId || !s.sessionId || extractId(s.sessionId) === extractId(promoDetails.sessionId)) && (
+                              <span className="ml-1 text-[10px] text-amber-700 bg-amber-100 px-1 py-0.5 rounded font-medium">
+                                Current
+                              </span>
+                            )}
                         </TableCell>
                         {isRejoinMode && (
                           <TableCell className="py-2 px-3 text-sm">
@@ -610,11 +621,35 @@ export const StudentPromotionDialog = ({
                     className="w-4 h-4"
                   />
                   <Label htmlFor="rejoinSameClass" className="text-blue-900 font-semibold cursor-pointer">
-                    Re-join to same class/session (No new installments)
+                    Re-join to same class (Retain previous placement)
                   </Label>
                 </div>
 
-                {!rejoinDetails.sameClass && (
+                {rejoinDetails.sameClass ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+                    <div>
+                      <Label className="text-xs font-semibold text-blue-950">Target Session (Optional)</Label>
+                      <Select
+                        value={rejoinDetails.sessionId}
+                        onValueChange={(v) => setRejoinDetails((prev) => ({ ...prev, sessionId: v }))}
+                      >
+                        <SelectTrigger className="bg-white text-xs h-8">
+                          <SelectValue placeholder="Current / Student Session" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {academicSessions.map((s) => {
+                            const sId = extractId(s);
+                            return (
+                              <SelectItem key={sId} value={sId}>
+                                {s.name} {s.isActive ? "(Current)" : ""}
+                              </SelectItem>
+                            );
+                          })}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+                ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 animate-in fade-in duration-300">
                     <div className="col-span-1 md:col-span-2">
                       <h4 className="text-sm font-semibold text-blue-900 mb-2">New Placement Details</h4>

@@ -363,7 +363,8 @@ const Students = () => {
           : struckOffStudents;
 
       if (action === "promote" && !forcePromote) {
-        for (const id of ids) {
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
           const response = await fn(
             id,
             false,
@@ -380,7 +381,7 @@ const Students = () => {
               studentId: id,
               studentInfo: response.studentInfo,
               arrears: response.arrears,
-              remainingIds: ids,
+              remainingIds: ids.slice(i),
               targetClassId,
               targetSectionId,
               targetProgramId,

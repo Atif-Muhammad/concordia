@@ -472,6 +472,20 @@ class StudentService {
       throw err;
     }
 
+    const effectiveProgramId = targetProgramId || student.programId?._id || student.programId;
+    const effectiveSessionId = targetSessionId || student.sessionId?._id || student.sessionId;
+    const currentSessionIdStr = (student.sessionId?._id || student.sessionId || '').toString();
+    const effectiveSessionIdStr = (effectiveSessionId?._id || effectiveSessionId || '').toString();
+
+    if (
+      studentClassIdStr === nextClass._id.toString() &&
+      (!effectiveSessionIdStr || effectiveSessionIdStr === currentSessionIdStr)
+    ) {
+      const err = new Error(`Student ${student.rollNumber || ''} is already enrolled in ${nextClass.name}`.trim());
+      err.status = 400;
+      throw err;
+    }
+
     // Roll number prefix calculation
     const oldPrefix = getPrefix(student.programId?.rollPrefix, student.classId?.rollPrefix);
     const newPrefix = getPrefix(program?.rollPrefix, nextClass?.rollPrefix);
@@ -481,8 +495,6 @@ class StudentService {
       updatedRollNumber = newPrefix + updatedRollNumber.slice(oldPrefix.length);
     }
 
-    const effectiveProgramId = targetProgramId || student.programId?._id || student.programId;
-    const effectiveSessionId = targetSessionId || student.sessionId?._id || student.sessionId;
     let effectiveSession = targetSession || student.session;
 
     if (effectiveSessionId && (!targetSession || targetSession === student.session)) {
@@ -673,16 +685,28 @@ class StudentService {
         if (student.academicRecords[1].sessionId) {
           student.sessionId = student.academicRecords[1].sessionId;
         }
+      } else {
+        student.academicRecords.push({
+          sessionId: student.sessionId,
+          classId: prevClass._id,
+          sectionId: matchingSection ? matchingSection._id : null,
+          programId: program._id,
+          rollNumber: updatedRollNumber,
+          session: student.session,
+          isCurrent: true,
+          startDate: new Date(),
+          status: 'ACTIVE'
+        });
       }
     }
 
-    // Delete fee challans for the class we are LEAVING
+    // Delete fee challans for the class we are LEAVING (strictly unpaid for this specific class)
+    const leavingClassId = student.classId?._id || student.classId;
     await FeeChallan.deleteMany({
       studentId: student._id,
-      $or: [
-        { classId: student.classId?._id || student.classId },
-        { status: { $in: ['PENDING', 'OVERDUE'] } }
-      ]
+      classId: leavingClassId,
+      status: { $in: ['PENDING', 'OVERDUE'] },
+      $or: [{ paidAmount: 0 }, { paidAmount: { $exists: false } }, { paidAmount: null }]
     });
 
     // Remove installments for the current class from student document
@@ -727,6 +751,11 @@ class StudentService {
       err.status = 404;
       throw err;
     }
+    if (!isStudentActive(student)) {
+      const err = new Error(`Cannot pass out inactive student (status: ${student.status || 'UNKNOWN'})`);
+      err.status = 400;
+      throw err;
+    }
     // Check for remaining arrears before allowing passout
     const unpaidInstallments = (student.installments || []).filter((inst) => {
       const st = String(inst.status || '').toUpperCase();
@@ -768,6 +797,16 @@ class StudentService {
       date: new Date(),
     });
 
+    if (student.academicRecords && student.academicRecords.length > 0) {
+      student.academicRecords.forEach((ar) => {
+        if (ar.isCurrent) {
+          ar.isCurrent = false;
+          ar.endDate = new Date();
+          ar.status = 'GRADUATED';
+        }
+      });
+    }
+
     student.passedOut = true;
     student.status = 'GRADUATED';
     student.statusDate = new Date();
@@ -785,6 +824,11 @@ class StudentService {
       err.status = 404;
       throw err;
     }
+    if (!isStudentActive(student)) {
+      const err = new Error(`Cannot expel inactive student (status: ${student.status || 'UNKNOWN'})`);
+      err.status = 400;
+      throw err;
+    }
 
     if (!student.statusHistory) student.statusHistory = [];
     student.statusHistory.push({
@@ -794,6 +838,16 @@ class StudentService {
       reason: reason || 'Expelled from institute',
       date: new Date(),
     });
+
+    if (student.academicRecords && student.academicRecords.length > 0) {
+      student.academicRecords.forEach((ar) => {
+        if (ar.isCurrent) {
+          ar.isCurrent = false;
+          ar.endDate = new Date();
+          ar.status = 'EXPELLED';
+        }
+      });
+    }
 
     student.passedOut = true;
     student.status = 'EXPELLED';
@@ -812,6 +866,11 @@ class StudentService {
       err.status = 404;
       throw err;
     }
+    if (!isStudentActive(student)) {
+      const err = new Error(`Cannot strike off inactive student (status: ${student.status || 'UNKNOWN'})`);
+      err.status = 400;
+      throw err;
+    }
 
     if (!student.statusHistory) student.statusHistory = [];
     student.statusHistory.push({
@@ -821,6 +880,16 @@ class StudentService {
       reason: reason || 'Struck off',
       date: new Date(),
     });
+
+    if (student.academicRecords && student.academicRecords.length > 0) {
+      student.academicRecords.forEach((ar) => {
+        if (ar.isCurrent) {
+          ar.isCurrent = false;
+          ar.endDate = new Date();
+          ar.status = 'STRUCK_OFF';
+        }
+      });
+    }
 
     student.passedOut = true;
     student.status = 'STRUCK_OFF';
@@ -886,25 +955,47 @@ class StudentService {
     student.statusDate = new Date();
     student.statusReason = '';
     student.session = effectiveSession;
+    if (effectiveSessionId) student.sessionId = effectiveSessionId;
 
-    // Placement update if not same class
-    if (!isSameClass && details.programId && details.classId) {
+    if (isSameClass) {
+      if (student.academicRecords && student.academicRecords.length > 0) {
+        student.academicRecords.sort((a, b) => new Date(b.createdAt || b.startDate) - new Date(a.createdAt || a.startDate));
+        student.academicRecords[0].isCurrent = true;
+        student.academicRecords[0].endDate = null;
+        student.academicRecords[0].status = 'ACTIVE';
+        if (effectiveSessionId) student.academicRecords[0].sessionId = effectiveSessionId;
+        if (effectiveSession) student.academicRecords[0].session = effectiveSession;
+      }
+    } else if (details.programId && details.classId) {
       const newProgId = details.programId;
       const newClassId = details.classId;
+
+      const newProg = await Program.findById(newProgId).lean();
+      const newCls = await Class.findById(newClassId).lean();
+
+      // Roll number prefix calculation
+      const oldPrefix = getPrefix(student.programId?.rollPrefix, student.classId?.rollPrefix);
+      const newPrefix = getPrefix(newProg?.rollPrefix, newCls?.rollPrefix);
+
+      let updatedRollNumber = student.rollNumber;
+      if (oldPrefix && updatedRollNumber && updatedRollNumber.startsWith(oldPrefix)) {
+        updatedRollNumber = newPrefix + updatedRollNumber.slice(oldPrefix.length);
+      }
 
       student.programId = newProgId;
       student.classId = newClassId;
       student.sectionId = (details.sectionId && details.sectionId !== 'none') ? details.sectionId : null;
-      if (effectiveSessionId) student.sessionId = effectiveSessionId;
+      student.rollNumber = updatedRollNumber;
 
       // Update academic records
       if (!student.academicRecords) student.academicRecords = [];
       student.academicRecords.forEach((ar) => { ar.isCurrent = false; });
       student.academicRecords.push({
-        sessionId: effectiveSessionId,
+        sessionId: effectiveSessionId || student.sessionId,
         classId: newClassId,
         sectionId: student.sectionId,
         programId: newProgId,
+        rollNumber: updatedRollNumber,
         session: effectiveSession,
         isCurrent: true,
         startDate: new Date(),

@@ -1,21 +1,53 @@
-import React from "react";
+import React, { useState } from "react";
 import DashboardLayout from "@/components/DashboardLayout";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { MessageSquare } from "lucide-react";
-import { useLocation } from "react-router-dom";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  MessageSquare,
+  UserPlus,
+  PhoneCall,
+  ArrowRight,
+  ArrowLeft,
+  FileCheck2,
+  TrendingUp,
+  Users,
+  ExternalLink,
+} from "lucide-react";
+import { useLocation, Link } from "react-router-dom";
 import { getRouteSubmoduleId } from "@/lib/navigation.jsx";
+import { cn } from "@/lib/utils";
 import {
   InquiryTab,
   VisitorTab,
   ComplaintTab,
   ContactsTab,
 } from "./front-office/index.js";
-import ModuleReportsHub from "@/components/reports/ModuleReportsHub";
+import ReportEngineView from "@/components/reports/ReportEngineView";
 import { MODULE_REPORT_LISTS } from "@/components/reports/moduleReportConfigs";
+
+const SQUIRCLE_BG_MAP = {
+  "admissions-enrollment-summary": "bg-[#c85a17]",
+  "admissions-missing-documents": "bg-[#b88628]",
+  "admissions-source-conversion": "bg-[#4338ca]",
+  "admissions-inquiry-register": "bg-[#3d5a45]",
+  "front-office-visitor-inquiry": "bg-[#2d4d3a]",
+};
 
 const FrontOffice = () => {
   const location = useLocation();
   const routeTab = getRouteSubmoduleId(location.pathname, "Front Office", "inquiry");
+
+  // Multi-level report navigation states:
+  // Level 1: activeSection === null && activeReportKey === null
+  // Level 2: activeSection !== null && activeReportKey === null
+  // Level 3: activeReportKey !== null
+  const [activeReportSection, setActiveReportSection] = useState(null); // null | 'admissions' | 'inquiry'
+  const [activeReportKey, setActiveReportKey] = useState(null); // null | string
+
+  const currentReportsList = activeReportSection
+    ? MODULE_REPORT_LISTS[activeReportSection === "admissions" ? "Admissions" : "Inquiry"] || []
+    : [];
 
   return (
     <DashboardLayout>
@@ -57,8 +89,288 @@ const FrontOffice = () => {
             <ContactsTab />
           </TabsContent>
 
-          <TabsContent value="reports" className="space-y-4">
-            <ModuleReportsHub reports={MODULE_REPORT_LISTS["Front Office"]} />
+          <TabsContent value="reports" className="space-y-5">
+            {/* ───────────────────────────────────────────────────────────── */}
+            {/* LEVEL 3: TARGETED REPORT VIEW */}
+            {/* ───────────────────────────────────────────────────────────── */}
+            {activeReportKey ? (
+              <div className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-[#eae8df] dark:border-border/60">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setActiveReportKey(null)}
+                    className="gap-1.5 text-xs bg-white dark:bg-card border-slate-300 dark:border-border text-slate-800 dark:text-foreground hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-muted dark:hover:text-foreground font-semibold shadow-xs self-start"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
+                    Back to {activeReportSection === "admissions" ? "Admissions" : "Inquiry"} Reports
+                  </Button>
+
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <span>Front Office</span>
+                    <span>/</span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveReportKey(null)}
+                      className="hover:text-primary font-medium"
+                    >
+                      {activeReportSection === "admissions" ? "Admissions" : "Inquiry"} Reports
+                    </button>
+                    <span>/</span>
+                    <span className="text-foreground font-semibold">Report Viewer</span>
+                  </div>
+                </div>
+
+                <ReportEngineView reportKey={activeReportKey} />
+              </div>
+            ) : activeReportSection ? (
+              /* ───────────────────────────────────────────────────────────── */
+              /* LEVEL 2: SUB-REPORTS VIEW (TABS + CARDS) */
+              /* ───────────────────────────────────────────────────────────── */
+              <div className="space-y-5">
+                {/* Header Banner & Breadcrumb */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-[#eae8df] dark:border-border/60">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setActiveReportSection(null)}
+                    className="gap-1.5 text-xs bg-white dark:bg-card border-slate-300 dark:border-border text-slate-800 dark:text-foreground hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-muted dark:hover:text-foreground font-semibold shadow-xs self-start"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
+                    Back to Categories
+                  </Button>
+
+                  {/* Sub-report switcher tabs pill */}
+                  <div className="inline-flex rounded-xl bg-slate-100 dark:bg-muted p-1 border border-[#eae8df] dark:border-border self-start sm:self-auto">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveReportSection("admissions");
+                        setActiveReportKey(null);
+                      }}
+                      className={cn(
+                        "px-4 py-1.5 rounded-lg text-xs font-semibold transition-all",
+                        activeReportSection === "admissions"
+                          ? "bg-white dark:bg-card text-primary shadow-xs"
+                          : "text-slate-600 dark:text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      Admissions Reports ({MODULE_REPORT_LISTS["Admissions"]?.length || 0})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveReportSection("inquiry");
+                        setActiveReportKey(null);
+                      }}
+                      className={cn(
+                        "px-4 py-1.5 rounded-lg text-xs font-semibold transition-all",
+                        activeReportSection === "inquiry"
+                          ? "bg-white dark:bg-card text-primary shadow-xs"
+                          : "text-slate-600 dark:text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      Inquiry Reports ({MODULE_REPORT_LISTS["Inquiry"]?.length || 0})
+                    </button>
+                  </div>
+                </div>
+
+                {/* Sub-report Cards Header */}
+                <div className="relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-4 sm:p-4.5 shadow-xs">
+                  <div className="flex items-start gap-3.5">
+                    <div
+                      className={cn(
+                        "w-10 h-10 rounded-xl flex items-center justify-center text-white shadow-sm shrink-0",
+                        activeReportSection === "admissions" ? "bg-[#c85a17]" : "bg-[#3d5a45]"
+                      )}
+                    >
+                      {activeReportSection === "admissions" ? (
+                        <UserPlus className="w-5 h-5 text-white" strokeWidth={2} />
+                      ) : (
+                        <PhoneCall className="w-5 h-5 text-white" strokeWidth={2} />
+                      )}
+                    </div>
+                    <div>
+                      <h2 className="text-base sm:text-lg font-bold text-[#22211f] dark:text-foreground">
+                        {activeReportSection === "admissions"
+                          ? "Admissions Register & Analysis Reports"
+                          : "Front Desk & Inquiry Pipeline Reports"}
+                      </h2>
+                      <p className="text-xs text-[#6e6b62] dark:text-muted-foreground mt-0.5 leading-relaxed">
+                        {activeReportSection === "admissions"
+                          ? "Review enrolled admission summaries, verify missing document submissions, and analyze recruitment channel conversions."
+                          : "Track prospective student inquiries, assigned follow-up officers, reception visitor traffic, and conversion ratios."}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Grid of Sub Report Cards (4 per row, compact size) */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  {currentReportsList.map((rep) => {
+                    const Icon = rep.icon || FileCheck2;
+                    const squircleBg = SQUIRCLE_BG_MAP[rep.key] || "bg-[#c85a17]";
+
+                    return (
+                      <div
+                        key={rep.key}
+                        onClick={() => setActiveReportKey(rep.key)}
+                        className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-4 flex flex-col justify-between shadow-xs hover:border-amber-400/80 transition-all duration-200 cursor-pointer"
+                      >
+                        <div>
+                          <div
+                            className={cn(
+                              "w-10 h-10 rounded-xl flex items-center justify-center text-white shadow-sm shrink-0 mb-3",
+                              squircleBg
+                            )}
+                          >
+                            <Icon className="w-5 h-5 text-white" strokeWidth={2} />
+                          </div>
+
+                          <h3 className="font-bold text-sm text-[#22211f] dark:text-foreground tracking-tight group-hover:text-amber-700 transition-colors line-clamp-1 mb-1">
+                            {rep.title}
+                          </h3>
+
+                          <p className="mt-1.5 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed line-clamp-2">
+                            {rep.description}
+                          </p>
+                        </div>
+
+                        <div className="mt-4 pt-2.5 border-t border-[#f0eee6] dark:border-border/60">
+                          <Button
+                            type="button"
+                            className="w-full h-8 justify-between bg-white hover:bg-orange-50 text-slate-800 border border-slate-200 font-semibold text-xs shadow-xs"
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <Icon className="w-3.5 h-3.5 text-orange-600" />
+                              Launch Report
+                            </span>
+                            <ArrowRight className="w-3 h-3 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              /* ───────────────────────────────────────────────────────────── */
+              /* LEVEL 1: CATEGORY CARDS (Admissions & Inquiry) */
+              /* ───────────────────────────────────────────────────────────── */
+              <div className="space-y-6">
+                {/* Header Banner */}
+                <div className="relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 sm:p-6 shadow-xs">
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div className="min-w-0 max-w-2xl">
+                      <p className="text-[10.5px] font-bold tracking-[0.2em] text-[#8c887b] dark:text-muted-foreground uppercase mb-1">
+                        FRONT OFFICE • INSTITUTIONAL REPORTING
+                      </p>
+                      <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#22211f] dark:text-foreground">
+                        Front Office &amp; Admissions Reports
+                      </h1>
+                      <p className="text-xs sm:text-[13px] text-[#66645d] dark:text-muted-foreground mt-1.5 leading-relaxed">
+                        Select a reporting category below to access confirmed admissions registries, track missing document submissions, monitor visitor reception logs, or analyze inquiry lead conversions.
+                      </p>
+                      <div className="w-10 h-1 bg-[#d97c38] rounded-full mt-2.5" />
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Badge
+                        variant="outline"
+                        className="font-mono text-xs bg-white dark:bg-card px-3 py-1 border-[#eae8df]"
+                      >
+                        2 Report Categories Available
+                      </Badge>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Grid of Report Category Cards (4 per row, compact size) */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  {/* CARD 1: Admissions Reports */}
+                  <div
+                    onClick={() => setActiveReportSection("admissions")}
+                    className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-4 sm:p-4.5 flex flex-col justify-between shadow-xs hover:border-amber-400/80 transition-all duration-200 cursor-pointer"
+                  >
+                    <div>
+                      <div className="w-10 h-10 rounded-xl bg-[#c85a17] flex items-center justify-center text-white shadow-sm shrink-0 mb-3">
+                        <UserPlus className="w-5 h-5 text-white" strokeWidth={2} />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-1.5 mb-1">
+                        <h3 className="font-bold text-sm sm:text-base text-[#22211f] dark:text-foreground tracking-tight group-hover:text-amber-700 transition-colors">
+                          Admissions Reports
+                        </h3>
+                        <Badge
+                          variant="outline"
+                          className="bg-white dark:bg-card border-[#eae8df] text-[10px] font-semibold px-1.5 py-0 shrink-0"
+                        >
+                          {MODULE_REPORT_LISTS["Admissions"]?.length || 3} Reports
+                        </Badge>
+                      </div>
+
+                      <p className="mt-1.5 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed line-clamp-2">
+                        Confirmed enrollment summaries, itemized missing admission document checklists, and channel conversion ratios.
+                      </p>
+                    </div>
+
+                    <div className="mt-4 pt-2.5 border-t border-[#f0eee6] dark:border-border/60">
+                      <Button
+                        type="button"
+                        className="w-full h-8 justify-between bg-white hover:bg-orange-50 text-slate-800 border border-slate-200 font-semibold text-xs shadow-xs"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <UserPlus className="w-3.5 h-3.5 text-orange-600" />
+                          Explore Admissions
+                        </span>
+                        <ArrowRight className="w-3 h-3 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* CARD 2: Inquiry Reports */}
+                  <div
+                    onClick={() => setActiveReportSection("inquiry")}
+                    className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-4 sm:p-4.5 flex flex-col justify-between shadow-xs hover:border-emerald-500/80 transition-all duration-200 cursor-pointer"
+                  >
+                    <div>
+                      <div className="w-10 h-10 rounded-xl bg-[#3d5a45] flex items-center justify-center text-white shadow-sm shrink-0 mb-3">
+                        <PhoneCall className="w-5 h-5 text-white" strokeWidth={2} />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-1.5 mb-1">
+                        <h3 className="font-bold text-sm sm:text-base text-[#22211f] dark:text-foreground tracking-tight group-hover:text-emerald-700 transition-colors">
+                          Inquiry Reports
+                        </h3>
+                        <Badge
+                          variant="outline"
+                          className="bg-white dark:bg-card border-[#eae8df] text-[10px] font-semibold px-1.5 py-0 shrink-0"
+                        >
+                          {MODULE_REPORT_LISTS["Inquiry"]?.length || 3} Reports
+                        </Badge>
+                      </div>
+
+                      <p className="mt-1.5 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed line-clamp-2">
+                        Admission inquiry logs, assigned follow-up staff, reception visitor records, and funnel performance.
+                      </p>
+                    </div>
+
+                    <div className="mt-4 pt-2.5 border-t border-[#f0eee6] dark:border-border/60">
+                      <Button
+                        type="button"
+                        className="w-full h-8 justify-between bg-white hover:bg-emerald-50 text-slate-800 border border-slate-200 font-semibold text-xs shadow-xs"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <PhoneCall className="w-3.5 h-3.5 text-emerald-600" />
+                          Explore Inquiries
+                        </span>
+                        <ArrowRight className="w-3 h-3 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </TabsContent>
         </Tabs>
       </div>

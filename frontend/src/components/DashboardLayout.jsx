@@ -223,7 +223,7 @@ const DashboardLayout = ({ children }) => {
           {/* Logo */}
           <div
             className={cn(
-              "flex items-center gap-2 px-4 py-4 transition-all duration-300 bg-gray-100 mb-2",
+              "flex items-center gap-2 px-4 py-4 transition-all duration-300 mb-2",
               sidebarCollapsed && "px-2 justify-center "
             )}
           >

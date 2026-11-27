@@ -11,6 +11,52 @@ import {
  * Keys map directly to backend /api/reports/:reportKey endpoints (Pages 2–48).
  */
 export const MODULE_REPORT_LISTS = {
+  Admissions: [
+    {
+      key: "admissions-enrollment-summary",
+      title: "Enrollment & Admission Summary",
+      description: "Confirmed admissions deduplicated by unique enrolled student ID.",
+      icon: UserPlus,
+      badge: "#4",
+    },
+    {
+      key: "admissions-missing-documents",
+      title: "Missing Documents & Pending Actions",
+      description: "Itemized missing admission documents with assigned officer & next action.",
+      icon: FileCheck2,
+      badge: "#6",
+    },
+    {
+      key: "admissions-source-conversion",
+      title: "Source & Conversion Analysis",
+      description: "Lead-to-enrollment funnel conversion across inquiry channels.",
+      icon: TrendingUp,
+      badge: "#5",
+    },
+  ],
+  Inquiry: [
+    {
+      key: "admissions-inquiry-register",
+      title: "Inquiry & Lead Register",
+      description: "Track admission inquiries, assigned officers, and follow-up status.",
+      icon: PhoneCall,
+      badge: "#2",
+    },
+    {
+      key: "front-office-visitor-inquiry",
+      title: "Visitor & Inquiry Register",
+      description: "Combined reception log, follow-ups due, and inquiry outcomes.",
+      icon: Users,
+      badge: "#38",
+    },
+    {
+      key: "admissions-source-conversion",
+      title: "Source & Conversion Analysis",
+      description: "Compare inquiry channels by applications, enrollment, and conversion rate.",
+      icon: TrendingUp,
+      badge: "#5",
+    },
+  ],
   "Front Office": [
     {
       key: "admissions-inquiry-register",
@@ -20,11 +66,11 @@ export const MODULE_REPORT_LISTS = {
       badge: "#2",
     },
     {
-      key: "admissions-application-register",
-      title: "Application Register",
-      description: "Submitted applications, document completeness, and admission decisions.",
-      icon: FileCheck2,
-      badge: "#3",
+      key: "front-office-visitor-inquiry",
+      title: "Visitor & Inquiry Register",
+      description: "Combined reception log, follow-ups due, and inquiry outcomes.",
+      icon: Users,
+      badge: "#38",
     },
     {
       key: "admissions-source-conversion",
@@ -32,13 +78,6 @@ export const MODULE_REPORT_LISTS = {
       description: "Compare inquiry channels by applications, enrollment, and conversion rate.",
       icon: TrendingUp,
       badge: "#5",
-    },
-    {
-      key: "front-office-visitor-inquiry",
-      title: "Visitor & Inquiry Register",
-      description: "Combined reception log, follow-ups due, and inquiry outcomes.",
-      icon: Users,
-      badge: "#38",
     },
     {
       key: "complaints-resolution-tracker",
@@ -76,27 +115,6 @@ export const MODULE_REPORT_LISTS = {
       description: "Audit trail of transfers, graduations, expulsions, and withdrawals.",
       icon: UserMinus,
       badge: "#10",
-    },
-    {
-      key: "admissions-enrollment-summary",
-      title: "Enrollment & Admission Summary",
-      description: "Confirmed admissions deduplicated by unique enrolled student ID.",
-      icon: UserPlus,
-      badge: "#4",
-    },
-    {
-      key: "admissions-missing-documents",
-      title: "Missing Documents & Pending Actions",
-      description: "Itemized missing admission documents with assigned officer & next action.",
-      icon: FileCheck2,
-      badge: "#6",
-    },
-    {
-      key: "admissions-source-conversion",
-      title: "Source & Conversion Analysis",
-      description: "Lead-to-enrollment funnel conversion across inquiry channels.",
-      icon: TrendingUp,
-      badge: "#5",
     },
   ],
   "Fee Management": [

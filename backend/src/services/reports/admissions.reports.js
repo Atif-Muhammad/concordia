@@ -843,17 +843,24 @@ async function runEnrollmentSummary(query = {}, ctxOrUser = null) {
     })),
   ];
 
-  const rows = uniqueStudents.map((s) => ({
-    id: String(s._id),
-    rollNumber: s.rollNumber || '—',
-    studentName: fullName(s) || '—',
-    programName: s.programId?.name || '—',
-    className: s.classId?.name || '—',
-    gender: s.gender || '—',
-    officerName: s.assignedOfficerId?.name || s.assignedOfficerName || '—',
-    admissionDate: formatDate(s.admissionDate || s.createdAt),
-    status: s.status || 'ACTIVE',
-  }));
+  const rows = uniqueStudents.map((s) => {
+    const sName = fullName(s) || '—';
+    const roll = s.rollNumber || '—';
+    const father = s.fatherOrguardian || s.fatherName || '—';
+    return {
+      id: String(s._id),
+      rollNumber: roll,
+      studentName: sName,
+      fatherName: father,
+      studentInfo: `${sName}\nRoll #: ${roll} • S/O: ${father}`,
+      programName: s.programId?.name || '—',
+      className: s.classId?.name || '—',
+      gender: s.gender || '—',
+      officerName: s.assignedOfficerId?.name || s.assignedOfficerName || '—',
+      admissionDate: formatDate(s.admissionDate || s.createdAt),
+      status: s.status || 'ACTIVE',
+    };
+  });
 
   const cancelledOrInactive = uniqueStudents.length - activePool.length;
   const chartData = Array.from(progCounts.values()).map((p) => ({
@@ -865,8 +872,7 @@ async function runEnrollmentSummary(query = {}, ctxOrUser = null) {
     selectedFilters,
     kpis,
     columns: [
-      { key: 'rollNumber', label: 'Student ID' },
-      { key: 'studentName', label: 'Student' },
+      { key: 'studentInfo', label: 'Student / Roll # / Father' },
       { key: 'programName', label: 'Program' },
       { key: 'className', label: 'Class' },
       { key: 'gender', label: 'Gender' },
@@ -934,18 +940,26 @@ async function runSourceConversion(query = {}, ctxOrUser = null) {
     if (r.prospectusSold) cur.prospectusSold += 1;
     channelMap.set(ch, cur);
 
+    const sName = r.studentName || '—';
+    const fName = r.fatherName || '—';
+    const roll = r.studentDetails?.rollNumber;
+    const rollLine = roll ? `Roll #: ${roll}` : 'No Roll #';
+    const fatherLine = fName && fName !== '—' ? `S/O: ${fName}` : 'S/O: —';
+    const studentInfo = `${sName}\n${rollLine} • ${fatherLine}`;
+
     rows.push({
       id: r.inquiryId,
       inquiryDate: formatDate(r.inquiryDate),
-      studentName: r.studentName || '—',
-      fatherName: r.fatherName || '—',
+      studentName: sName,
+      fatherName: fName,
+      rollNumber: roll || '—',
+      studentInfo,
       contactNumber: r.contactNumber || '—',
       programInterest: r.programInterest || '—',
       inquiryType: r.inquiryType || '—',
       officerName: r.assignedOfficerName || '—',
       prospectusLabel: r.prospectusSold ? `Sold (PKR ${r.prospectusFee || 0})` : 'Not Sold',
       conversionStatus: r.conversionStatus === 'CONVERTED' ? 'Converted (Enrolled)' : r.conversionStatus === 'REJECTED' ? 'Rejected' : 'Pending',
-      rollNumber: r.studentDetails?.rollNumber || '—',
       admissionDate: r.studentDetails?.admissionDate ? formatDate(r.studentDetails.admissionDate) : '—',
     });
   }
@@ -972,15 +986,13 @@ async function runSourceConversion(query = {}, ctxOrUser = null) {
     ],
     columns: [
       { key: 'inquiryDate', label: 'Inquiry Date' },
-      { key: 'studentName', label: 'Applicant' },
-      { key: 'fatherName', label: 'Father Name' },
+      { key: 'studentInfo', label: 'Applicant / Roll # / Father' },
       { key: 'contactNumber', label: 'Phone' },
       { key: 'programInterest', label: 'Program' },
       { key: 'inquiryType', label: 'Inquiry Type' },
       { key: 'officerName', label: 'Officer / Staff' },
       { key: 'prospectusLabel', label: 'Prospectus' },
       { key: 'conversionStatus', label: 'Status' },
-      { key: 'rollNumber', label: 'Admitted Roll No' },
       { key: 'admissionDate', label: 'Admission Date' },
     ],
     rows,
@@ -1131,6 +1143,7 @@ async function runMissingDocuments(query = {}, ctxOrUser = null) {
       rollNumber: s.rollNumber || '—',
       studentName: sName,
       fatherName: fName,
+      studentInfo: `${sName}\nRoll #: ${s.rollNumber || '—'} • S/O: ${fName}`,
       programName: progName || '—',
       className: classSec,
       missingDocuments: missingLabels,
@@ -1148,9 +1161,7 @@ async function runMissingDocuments(query = {}, ctxOrUser = null) {
       { label: 'Missing Documents', value: formatNum(totalMissingItems) },
     ],
     columns: [
-      { key: 'rollNumber', label: 'Student ID / Roll No' },
-      { key: 'studentName', label: 'Student' },
-      { key: 'fatherName', label: 'Father Name' },
+      { key: 'studentInfo', label: 'Student / Roll # / Father' },
       { key: 'programName', label: 'Program' },
       { key: 'className', label: 'Class & Section' },
       { key: 'missingDocuments', label: 'Missing Documents' },

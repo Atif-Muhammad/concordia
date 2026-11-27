@@ -543,7 +543,7 @@ async function runClassStrength(query = {}, ctxOrUser = null) {
           type: 'bar',
           title: 'Section Strength Distribution',
           xKey: 'label',
-          height: 290,
+          height: 330,
           compact: true,
           data: rows.slice(0, 30).map((r) => ({
             label: r.programClassSection,

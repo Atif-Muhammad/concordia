@@ -819,9 +819,9 @@ export const ReportEngineView = ({
             variant="outline"
             size="sm"
             onClick={onBack}
-            className="h-8 text-xs gap-1.5 border-border text-foreground hover:bg-muted/50 hover:text-foreground font-medium cursor-pointer"
+            className="h-8 text-xs gap-1.5 bg-white dark:bg-card border-slate-300 dark:border-border text-slate-800 dark:text-foreground hover:bg-slate-100 hover:text-slate-900 font-semibold shadow-xs cursor-pointer"
           >
-            <ArrowLeft className="w-3.5 h-3.5" />
+            <ArrowLeft className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
             Back to Reports
           </Button>
         </div>
@@ -1011,9 +1011,9 @@ export const ReportEngineView = ({
             <div className={`grid grid-cols-1 ${charts.length > 1 ? "lg:grid-cols-2" : ""} gap-4`}>
               {charts.map((rawChart, idx) => {
                 const ch = normalizeChartSpec(rawChart);
-                const chartHeight = ch.height || (ch.compact ? 290 : 250);
-                const needsHorizontalScroll = Array.isArray(ch.data) && ch.data.length > 10;
-                const chartMinWidth = needsHorizontalScroll ? Math.max(680, ch.data.length * 52) : "100%";
+                const chartHeight = ch.height || (ch.compact ? 330 : 260);
+                const needsHorizontalScroll = Array.isArray(ch.data) && ch.data.length > 8;
+                const chartMinWidth = needsHorizontalScroll ? Math.max(760, ch.data.length * 68) : "100%";
                 return (
                   <ModernChartCard
                     key={`${ch.id || ch.title || "chart"}-${idx}`}
@@ -1077,7 +1077,7 @@ export const ReportEngineView = ({
                           ) : (
                             <BarChart
                               data={ch.data}
-                              margin={{ top: 10, right: 25, left: -10, bottom: ch.compact ? 85 : 20 }}
+                              margin={{ top: 12, right: 25, left: 20, bottom: ch.compact ? 105 : 25 }}
                             >
                               <CartesianGrid strokeDasharray="3 3" />
                               <XAxis
@@ -1086,23 +1086,27 @@ export const ReportEngineView = ({
                                 interval={0}
                                 angle={ch.compact ? -35 : 0}
                                 textAnchor={ch.compact ? "end" : "middle"}
-                                height={ch.compact ? 80 : 30}
-                                dx={ch.compact ? -6 : 0}
-                                dy={ch.compact ? 6 : 0}
+                                height={ch.compact ? 100 : 30}
+                                dx={ch.compact ? -4 : 0}
+                                dy={ch.compact ? 8 : 0}
                                 tickFormatter={(val) => {
                                   if (typeof val !== "string") return val;
                                   const shortened = val
+                                    .replace(/FSc\s+/gi, "")
+                                    .replace(/Faculty of Science/gi, "")
                                     .replace(/Pre-Engineering/gi, "Pre-Eng")
                                     .replace(/Pre-Medical/gi, "Pre-Med")
-                                    .replace(/Computer Science/gi, "Comp Sci")
+                                    .replace(/Computer Science/gi, "CS")
+                                    .replace(/Humanities/gi, "Arts")
                                     .replace(/1st year/gi, "1st Yr")
-                                    .replace(/2nd year/gi, "2nd Yr");
-                                  return shortened.length > 28 ? `${shortened.slice(0, 26)}…` : shortened;
+                                    .replace(/2nd year/gi, "2nd Yr")
+                                    .replace(/Model Class/gi, "Model");
+                                  return shortened.length > 25 ? `${shortened.slice(0, 23)}…` : shortened;
                                 }}
                               />
                               <YAxis tick={{ fontSize: 11 }} />
                               <Tooltip />
-                              <Legend verticalAlign="top" align="right" height={32} />
+                              <Legend verticalAlign="top" align="right" height={36} wrapperStyle={{ paddingBottom: 8 }} />
                               {ch.series.map((s) => (
                                 <Bar
                                   key={s.dataKey}

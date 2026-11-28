@@ -152,23 +152,28 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     const reqId = OID('creq1');
     const cshId = OID('csh1');
 
-    // P17 row disabledActions check on already-approved/synthetic concessions
-    stubMethod(models.FeeConcessionRequest, 'find', () =>
+    // P17 row direct challan discount verification
+    stubMethod(models.FeeChallan, 'find', () =>
       makeChain([
-        { _id: reqId, studentId: { _id: stuId, fName: 'Sara', lName: 'Ali', rollNumber: 'R-2', programId: { name: 'FSc' }, tuitionFee: 50000 }, concessionType: 'MERIT', amount: 5000, status: 'PENDING', reason: 'Top 5%' },
+        {
+          _id: reqId,
+          studentId: { _id: stuId, fName: 'Sara', lName: 'Ali', rollNumber: 'R-2', programId: { name: 'FSc' } },
+          challanNo: 'CH-DISC-01',
+          discountAmount: 5000,
+          grossAmount: 50000,
+          netPayable: 45000,
+          paidAmount: 20000,
+          status: 'PARTIAL',
+          remarks: 'Top 5% Merit',
+        },
       ])
     );
-    stubMethod(models.FeeChallan, 'find', () => makeChain([]));
     stubMethod(models.ExtraChallan, 'find', () => makeChain([]));
-    stubMethod(models.Student, 'find', () =>
-      makeChain([{ _id: OID('stu3'), fName: 'Zain', lName: 'Khan', rollNumber: 'R-3', programId: { name: 'FSc' }, tuitionFee: 50000, isScholarship100: true, status: 'ACTIVE' }])
-    );
     const p17 = await feesReports.HANDLERS['fees-discounts-concessions']({}, adminUser);
-    assert.strictEqual(p17.rows.length, 2);
-    const pendingRow = p17.rows.find((r) => r.id === String(reqId));
-    const scholarRow = p17.rows.find((r) => r.id.startsWith('scholarship-'));
-    assert.strictEqual(pendingRow.disabledActions, undefined);
-    assert.deepStrictEqual(scholarRow.disabledActions, ['approve-concession', 'reject-concession']);
+    assert.strictEqual(p17.rows.length, 1);
+    assert.strictEqual(p17.rows[0].challanAmount, 'Rs 50,000');
+    assert.strictEqual(p17.rows[0].discount, 'Rs 5,000');
+    assert.strictEqual(p17.rows[0].finalAmount, 'Rs 45,000');
 
     // create-concession validation + success
     await assert.rejects(
@@ -220,16 +225,12 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     stubMethod(models.FinanceClosing, 'find', () => makeChain([]));
     const p18 = await feesReports.HANDLERS['fees-cashier-reconciliation']({}, adminUser);
     assert.strictEqual(p18.rows.length, 1);
-    assert.strictEqual(p18.rows[0].actionContext.cashCollected, 8000);
-
-    stubMethod(models.FinanceClosing, 'findOne', () => makeChain(null));
-    stubMethod(models.FinanceClosing, 'create', async (doc) => ({ _id: OID('clsng1'), ...doc }));
-    const reconRes = await feesReports.ACTIONS['save-cashier-reconciliation'](
-      { date: '2026-10-20', cashierId: String(cshId), cashierName: 'Cashier One', openingCash: 1000, cashCollected: 8000, cashCounted: 9000, bankReference: 'DEP-99' },
-      { reqUser: adminUser }
-    );
-    assert.strictEqual(reconRes.ok, true);
-    assert.strictEqual(reconRes.record.variance, 0);
+    assert.strictEqual(p18.rows[0].cash, 'Rs 8,000');
+    assert.strictEqual(p18.rows[0].online, 'Rs 4,000');
+    assert.strictEqual(p18.rows[0].total, 'Rs 12,000');
+    assert.ok(p18.rows[0].childScreen, 'Child screen attached for drilldown');
+    assert.strictEqual(p18.rows[0].childScreen.rows.length, 2);
+    assert.strictEqual(feesReports.ACTIONS['save-cashier-reconciliation'], undefined, 'Close counter action removed');
   });
 
   // -------------------------------------------------------------------------

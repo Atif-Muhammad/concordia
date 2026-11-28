@@ -72,9 +72,17 @@ import {
   Coins,
   Layers,
   Tag,
+  Receipt,
+  CalendarClock,
+  AlertTriangle,
+  Percent,
+  Award,
+  Wallet,
+  BookOpen,
+  CheckSquare,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { ReportsModeWrapper } from "@/components/reports/ModuleReportsHub";
+import ReportEngineView from "@/components/reports/ReportEngineView";
 import { MODULE_REPORT_LISTS } from "@/components/reports/moduleReportConfigs";
 import { useToast } from "@/hooks/use-toast";
 import { openManagedPrintWindow } from "@/lib/managedPrint";
@@ -151,7 +159,9 @@ export const FeeReportsTab = ({
     hasPermission(currentUser, "Fee Management", "challans", "read")
   );
 
-  const [selectedReport, setSelectedReport] = useState(null); // null = cards menu; "installments" | "pending" | "analytics" | "fee-summary" | "fee-collection" | "fee-discount"
+  const [selectedReport, setSelectedReport] = useState(null); // null = cards menu; custom key or engine key
+  const [drillFilters, setDrillFilters] = useState({});
+  const [cardSearch, setCardSearch] = useState("");
 
   // Pending Fee Report Filters (Multi-Select arrays for programs, classes, sections)
   const [selectedSession, setSelectedSession] = useState("all");
@@ -1694,19 +1704,154 @@ export const FeeReportsTab = ({
     );
   }
 
-  // 4. Default View: selectedReport === null (Cards Menu Page ONLY)
+  // Combined Fee Reports: 6 interactive custom reports + 10 ERP standard Fee Management templates
+  const allFeeReports = useMemo(() => {
+    const list = [];
+
+    // 1. Student Installment Month Reports
+    if (canViewInstallments) {
+      list.push({
+        key: "installments",
+        title: "Student Installment Month Reports",
+        description: "Select program, class, and section to view complete installment numbers, scheduled months, fee amounts, and due dates.",
+        icon: CalendarRange,
+        iconBg: "bg-[#2e694d]",
+      });
+    }
+
+    // 2. Student Pending Fee Reports
+    if (canViewPending) {
+      list.push({
+        key: "pending",
+        title: "Student Pending Fee Reports",
+        description: "Audit outstanding challans, unpaid balances, and late fee accumulations with program, class, and section filters and itemized student drilldown.",
+        icon: FileSpreadsheet,
+        iconBg: "bg-[#c85a17]",
+      });
+    }
+
+    // 3. Revenue & Collection Analytics
+    if (canViewAnalytics) {
+      list.push({
+        key: "analytics",
+        title: "Revenue & Collection Analytics",
+        description: "Institutional collection timelines, historical 24-month revenue graphs, and comparative class-level recovery versus outstanding balances.",
+        icon: TrendingUp,
+        iconBg: "bg-[#4f46e5]",
+      });
+    }
+
+    // 4. Fee Summary (Month-Wise)
+    if (canViewFeeReports) {
+      list.push({
+        key: "fee-summary",
+        title: "Fee Summary (Month-Wise)",
+        description: "Category-wise breakdown for the month showing Tuition Fee, unified Fee Heads, Arrears, Late Fee Fines, and Discounts collected via that month's challans.",
+        icon: Layers,
+        iconBg: "bg-[#1b4332]",
+      });
+    }
+
+    // 5. Fee Collection Inflow Report
+    if (canViewFeeReports) {
+      list.push({
+        key: "fee-collection",
+        title: "Fee Collection Inflow Report",
+        description: "Month-wise payment audit showing which challans received what inflow in our system, payment dates, bank/cash modes, and cashier audit logs.",
+        icon: Coins,
+        iconBg: "bg-[#0369a1]",
+      });
+    }
+
+    // 6. Student Discount Report
+    if (canViewFeeReports) {
+      list.push({
+        key: "fee-discount",
+        title: "Student Discount Report",
+        description: "Program and class-wise breakdown of student fee discounts and concessions awarded for the month, with nominal gross versus net realized totals.",
+        icon: Tag,
+        iconBg: "bg-[#6b21a8]",
+      });
+    }
+
+    // 7–15: ERP Fee Management Category Templates
+    if (canViewFeeReports && Array.isArray(MODULE_REPORT_LISTS["Fee Management"])) {
+      const erpBgs = [
+        "bg-[#2563eb]",
+        "bg-[#059669]",
+        "bg-[#d97706]",
+        "bg-[#dc2626]",
+        "bg-[#7c3aed]",
+        "bg-[#ea580c]",
+        "bg-[#4f46e5]",
+        "bg-[#0891b2]",
+        "bg-[#0d9488]",
+      ];
+      MODULE_REPORT_LISTS["Fee Management"]
+        .filter((rep) => rep.key !== "combined-admission-first-fee")
+        .forEach((rep, idx) => {
+          list.push({
+            key: rep.key,
+            title: rep.title,
+            description: rep.description,
+            icon: rep.icon || FileSpreadsheet,
+            iconBg: erpBgs[idx % erpBgs.length],
+          });
+        });
+    }
+
+    return list;
+  }, [canViewInstallments, canViewPending, canViewAnalytics, canViewFeeReports]);
+
+  const filteredCards = useMemo(() => {
+    if (!cardSearch.trim()) return allFeeReports;
+    const q = cardSearch.toLowerCase().trim();
+    return allFeeReports.filter((r) =>
+      r.title.toLowerCase().includes(q) ||
+      (r.description && r.description.toLowerCase().includes(q))
+    );
+  }, [allFeeReports, cardSearch]);
+
+  // 4. If any unified ERP report key is selected
+  if (selectedReport) {
+    return (
+      <div className="space-y-4 max-w-full">
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => {
+            setDrillFilters({});
+            setSelectedReport(null);
+          }}
+          className="gap-2 text-xs font-semibold text-muted-foreground hover:text-foreground -ml-1 h-8"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Back to Reports
+        </Button>
+        <ReportEngineView
+          reportKey={selectedReport}
+          initialFilters={drillFilters}
+          onDrillDown={(targetKey, nextFilters) => {
+            setDrillFilters(nextFilters || {});
+            setSelectedReport(targetKey);
+          }}
+        />
+      </div>
+    );
+  }
+
+  // 5. Default View: selectedReport === null (Cards Menu Page ONLY)
   return (
-    <ReportsModeWrapper reports={MODULE_REPORT_LISTS["Fee Management"]}>
     <div className="space-y-6 max-w-full">
       {/* Header Banner */}
       <div className="relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 sm:p-6 shadow-xs">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="min-w-0 max-w-2xl">
             <p className="text-[10.5px] font-bold tracking-[0.2em] text-[#8c887b] dark:text-muted-foreground uppercase mb-1">
-              FEE MANAGEMENT • REPORTS &amp; SCHEDULES
+              FEE MANAGEMENT • REPORTS &amp; AUDITS
             </p>
             <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#22211f] dark:text-foreground">
-              Institutional Fee Reports &amp; Installment Audits
+              Institutional Fee Reports &amp; Analytics
             </h1>
             <p className="text-xs sm:text-[13px] text-[#66645d] dark:text-muted-foreground mt-1.5 leading-relaxed">
               Select a report module below to view detailed records, generate printable audits, or analyze collection metrics across academic programs.
@@ -1716,244 +1861,90 @@ export const FeeReportsTab = ({
 
           <div className="flex items-center gap-2 shrink-0">
             <Badge variant="outline" className="font-mono text-xs bg-white dark:bg-card px-3 py-1 border-[#eae8df]">
-              6 Report Modules Available
+              {allFeeReports.length} Report Modules Available
             </Badge>
+          </div>
+        </div>
+
+        {/* Search within reports */}
+        <div className="mt-4 pt-3 border-t border-[#f0eee6] dark:border-border/60 flex items-center justify-between gap-3">
+          <div className="relative w-full max-w-sm">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+            <Input
+              type="text"
+              placeholder="Search fee reports..."
+              value={cardSearch}
+              onChange={(e) => setCardSearch(e.target.value)}
+              className="pl-8 pr-8 h-8 text-xs bg-white dark:bg-background border-[#eae8df] dark:border-border rounded-xl"
+            />
+            {cardSearch && (
+              <button
+                type="button"
+                onClick={() => setCardSearch("")}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
           </div>
         </div>
       </div>
 
-      {/* Grid of Report Navigation Boxes (Matching Concordia ERP Navigation Boxes) */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-        {/* BOX 1: Student Installment Month Reports */}
-        {canViewInstallments && (
-          <div
-            onClick={() => setSelectedReport("installments")}
-            className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 flex flex-col justify-between shadow-xs hover:border-emerald-500/80 transition-all duration-200 cursor-pointer"
-          >
-            <div>
-              <div className="w-11 h-11 rounded-xl bg-[#2e694d] flex items-center justify-center text-white shadow-sm shrink-0 mb-4">
-                <CalendarRange className="w-5 h-5 text-white" strokeWidth={2.2} />
-              </div>
-
-              <div className="flex items-center gap-2">
-                <h3 className="font-bold text-base text-[#22211f] dark:text-foreground tracking-tight group-hover:text-emerald-700 transition-colors">
-                  Student Installment Month Reports
-                </h3>
-              </div>
-              <p className="mt-2 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed">
-                Select program, class, and section (or search student via name / roll number) to view complete installment numbers, scheduled months, fee amounts, and due dates.
-              </p>
-            </div>
-
-            <div className="mt-6 pt-3 border-t border-[#f0eee6] dark:border-border/60">
-              <Button
-                variant="outline"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedReport("installments");
+      {/* Grid of Report Navigation Boxes (4 per row on desktop) */}
+      {filteredCards.length === 0 ? (
+        <Card className="border-dashed">
+          <CardContent className="p-10 text-center text-sm text-muted-foreground">
+            No reports found matching "{cardSearch}".
+          </CardContent>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+          {filteredCards.map((rep) => {
+            const Icon = rep.icon || FileSpreadsheet;
+            return (
+              <div
+                key={rep.key}
+                onClick={() => {
+                  setDrillFilters({});
+                  setSelectedReport(rep.key);
                 }}
-                className="w-full justify-between text-xs font-semibold shadow-xs bg-white hover:bg-emerald-50 text-slate-800 border-slate-200"
+                className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-4 sm:p-5 flex flex-col justify-between shadow-xs hover:border-primary/80 hover:shadow-md transition-all duration-200 cursor-pointer"
               >
-                <span className="flex items-center gap-2">
-                  <CalendarRange className="w-4 h-4 text-emerald-600" />
-                  Open Installment Reports
-                </span>
-                <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-              </Button>
-            </div>
-          </div>
-        )}
+                <div>
+                  <div className={`w-10 h-10 rounded-xl ${rep.iconBg || "bg-primary"} flex items-center justify-center text-white shadow-xs shrink-0 mb-3.5`}>
+                    <Icon className="w-5 h-5 text-white" strokeWidth={2.2} />
+                  </div>
 
-        {/* BOX 2: Student Pending Fee Report */}
-        {canViewPending && (
-          <div
-            onClick={() => setSelectedReport("pending")}
-            className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 flex flex-col justify-between shadow-xs hover:border-amber-400/80 transition-all duration-200 cursor-pointer"
-          >
-            <div>
-              <div className="w-11 h-11 rounded-xl bg-[#c85a17] flex items-center justify-center text-white shadow-sm shrink-0 mb-4">
-                <FileSpreadsheet className="w-5 h-5 text-white" strokeWidth={2.2} />
+                  <h3 className="font-bold text-sm sm:text-base text-[#22211f] dark:text-foreground tracking-tight group-hover:text-primary transition-colors leading-snug">
+                    {rep.title}
+                  </h3>
+                  <p className="mt-2 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed line-clamp-3">
+                    {rep.description}
+                  </p>
+                </div>
+
+                <div className="mt-5 pt-3 border-t border-[#f0eee6] dark:border-border/60">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setDrillFilters({});
+                      setSelectedReport(rep.key);
+                    }}
+                    className="w-full justify-between text-xs font-semibold shadow-2xs bg-white dark:bg-background hover:bg-primary/5 text-slate-800 dark:text-foreground border-slate-200 dark:border-border group-hover:border-primary/40 h-8"
+                  >
+                    <span className="flex items-center gap-1.5 truncate">
+                      Open Report
+                    </span>
+                    <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform text-muted-foreground group-hover:text-primary" />
+                  </Button>
+                </div>
               </div>
-
-              <h3 className="font-bold text-base text-[#22211f] dark:text-foreground tracking-tight group-hover:text-amber-700 transition-colors">
-                Student Pending Fee Reports
-              </h3>
-              <p className="mt-2 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed">
-                Audit outstanding challans, unpaid balances, and late fee accumulations with program, class, and section filters and itemized student drilldown.
-              </p>
-            </div>
-
-            <div className="mt-6 pt-3 border-t border-[#f0eee6] dark:border-border/60">
-              <Button
-                variant="outline"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedReport("pending");
-                }}
-                className="w-full justify-between text-xs font-semibold shadow-xs bg-white hover:bg-orange-50 text-slate-800 border-slate-200"
-              >
-                <span className="flex items-center gap-2">
-                  <FileSpreadsheet className="w-4 h-4 text-amber-600" />
-                  Open Pending Fee Report
-                </span>
-                <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {/* BOX 3: Revenue & Collection Analytics */}
-        {canViewAnalytics && (
-          <div
-            onClick={() => setSelectedReport("analytics")}
-            className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 flex flex-col justify-between shadow-xs hover:border-indigo-400/80 transition-all duration-200 cursor-pointer"
-          >
-            <div>
-              <div className="w-11 h-11 rounded-xl bg-[#4f46e5] flex items-center justify-center text-white shadow-sm shrink-0 mb-4">
-                <TrendingUp className="w-5 h-5 text-white" strokeWidth={2.2} />
-              </div>
-
-              <h3 className="font-bold text-base text-[#22211f] dark:text-foreground tracking-tight group-hover:text-indigo-700 transition-colors">
-                Revenue &amp; Collection Analytics
-              </h3>
-              <p className="mt-2 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed">
-                Institutional collection timelines, historical 24-month revenue graphs, and comparative class-level recovery versus outstanding balances.
-              </p>
-            </div>
-
-            <div className="mt-6 pt-3 border-t border-[#f0eee6] dark:border-border/60">
-              <Button
-                variant="outline"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedReport("analytics");
-                }}
-                className="w-full justify-between text-xs font-semibold shadow-xs bg-white hover:bg-indigo-50 text-slate-800 border-slate-200"
-              >
-                <span className="flex items-center gap-2">
-                  <TrendingUp className="w-4 h-4 text-indigo-600" />
-                  Open Revenue Analytics
-                </span>
-                <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {/* BOX 4: Fee Summary (Month-Wise) */}
-        {canViewFeeReports && (
-          <div
-            onClick={() => setSelectedReport("fee-summary")}
-            className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 flex flex-col justify-between shadow-xs hover:border-emerald-600/80 transition-all duration-200 cursor-pointer"
-          >
-            <div>
-              <div className="w-11 h-11 rounded-xl bg-[#1b4332] flex items-center justify-center text-white shadow-sm shrink-0 mb-4">
-                <Layers className="w-5 h-5 text-white" strokeWidth={2.2} />
-              </div>
-
-              <h3 className="font-bold text-base text-[#22211f] dark:text-foreground tracking-tight group-hover:text-emerald-700 transition-colors">
-                Fee Summary (Month-Wise)
-              </h3>
-              <p className="mt-2 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed">
-                Category-wise breakdown for the month showing Tuition Fee, unified Fee Heads, Arrears, Late Fee Fines, and Discounts collected via that month's challans.
-              </p>
-            </div>
-
-            <div className="mt-6 pt-3 border-t border-[#f0eee6] dark:border-border/60">
-              <Button
-                variant="outline"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedReport("fee-summary");
-                }}
-                className="w-full justify-between text-xs font-semibold shadow-xs bg-white hover:bg-emerald-50 text-slate-800 border-slate-200"
-              >
-                <span className="flex items-center gap-2">
-                  <Layers className="w-4 h-4 text-emerald-600" />
-                  Open Fee Summary
-                </span>
-                <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {/* BOX 5: Fee Collection Report (Month-Wise) */}
-        {canViewFeeReports && (
-          <div
-            onClick={() => setSelectedReport("fee-collection")}
-            className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 flex flex-col justify-between shadow-xs hover:border-sky-500/80 transition-all duration-200 cursor-pointer"
-          >
-            <div>
-              <div className="w-11 h-11 rounded-xl bg-[#0369a1] flex items-center justify-center text-white shadow-sm shrink-0 mb-4">
-                <Coins className="w-5 h-5 text-white" strokeWidth={2.2} />
-              </div>
-
-              <h3 className="font-bold text-base text-[#22211f] dark:text-foreground tracking-tight group-hover:text-sky-700 transition-colors">
-                Fee Collection Inflow Report
-              </h3>
-              <p className="mt-2 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed">
-                Month-wise payment audit showing which challans received what inflow in our system, payment dates, bank/cash modes, and cashier audit logs.
-              </p>
-            </div>
-
-            <div className="mt-6 pt-3 border-t border-[#f0eee6] dark:border-border/60">
-              <Button
-                variant="outline"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedReport("fee-collection");
-                }}
-                className="w-full justify-between text-xs font-semibold shadow-xs bg-white hover:bg-sky-50 text-slate-800 border-slate-200"
-              >
-                <span className="flex items-center gap-2">
-                  <Coins className="w-4 h-4 text-sky-600" />
-                  Open Collection Report
-                </span>
-                <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {/* BOX 6: Student Discount Report (Month-Wise) */}
-        {canViewFeeReports && (
-          <div
-            onClick={() => setSelectedReport("fee-discount")}
-            className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 flex flex-col justify-between shadow-xs hover:border-purple-500/80 transition-all duration-200 cursor-pointer"
-          >
-            <div>
-              <div className="w-11 h-11 rounded-xl bg-[#6b21a8] flex items-center justify-center text-white shadow-sm shrink-0 mb-4">
-                <Tag className="w-5 h-5 text-white" strokeWidth={2.2} />
-              </div>
-
-              <h3 className="font-bold text-base text-[#22211f] dark:text-foreground tracking-tight group-hover:text-purple-700 transition-colors">
-                Student Discount Report
-              </h3>
-              <p className="mt-2 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed">
-                Program and class-wise breakdown of student fee discounts and concessions awarded for the month, with nominal gross versus net realized totals.
-              </p>
-            </div>
-
-            <div className="mt-6 pt-3 border-t border-[#f0eee6] dark:border-border/60">
-              <Button
-                variant="outline"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedReport("fee-discount");
-                }}
-                className="w-full justify-between text-xs font-semibold shadow-xs bg-white hover:bg-purple-50 text-slate-800 border-slate-200"
-              >
-                <span className="flex items-center gap-2">
-                  <Tag className="w-4 h-4 text-purple-600" />
-                  Open Discount Report
-                </span>
-                <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-              </Button>
-            </div>
-          </div>
-        )}
-      </div>
+            );
+          })}
+        </div>
+      )}
 
       {!canViewInstallments && !canViewPending && !canViewAnalytics && !canViewFeeReports && (
         <div className="rounded-2xl border border-dashed border-border p-12 text-center bg-card">
@@ -1965,6 +1956,5 @@ export const FeeReportsTab = ({
         </div>
       )}
     </div>
-    </ReportsModeWrapper>
   );
 };

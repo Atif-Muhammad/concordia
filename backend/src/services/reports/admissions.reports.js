@@ -1330,6 +1330,9 @@ const NAVIGATE_TO_INQUIRY_DEF = {
   scope: 'row',
   type: 'navigate',
   path: '/front-office/inquiry',
+  fields: [
+    { key: 'inquiryId', label: 'Inquiry ID', type: 'hidden' },
+  ],
 };
 
 const UPDATE_INQUIRY_STAGE_DEF = {

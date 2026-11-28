@@ -42,7 +42,6 @@ export function buildReportPrintHtml(payload, options = {}) {
 
   // Counts & numbers rendered as small clean text at top (no bulky cards, no 'AT-A-GLANCE SUMMARY:' label)
   const summaryMetricsHtml = (kpis || [])
-    .slice(0, 4)
     .map(
       (k) => `
       <span class="metric-item">
@@ -100,8 +99,17 @@ export function buildReportPrintHtml(payload, options = {}) {
     )
     .join("");
 
-  const signaturesHtml = Array.isArray(report.signatures) && report.signatures.length
-    ? `<div class="sigs">${report.signatures
+  const rawSignatures = Array.isArray(report.signatures) && report.signatures.length
+    ? report.signatures
+    : (Array.isArray(payload?.signatures) && payload.signatures.length ? payload.signatures : []);
+  const normalizedSignatures = rawSignatures.map((sig) => {
+    const s = String(sig || "").trim();
+    if (/fee\s*clerk/i.test(s)) return "Admin & Accounts Manager";
+    if (/^principal$/i.test(s)) return "Principal / Director";
+    return s;
+  });
+  const signaturesHtml = normalizedSignatures.length
+    ? `<div class="sigs">${normalizedSignatures
         .map(
           (sig) =>
             `<div class="sig-box"><div class="sig-line"></div><div class="sig-lbl">${esc(sig)}</div></div>`

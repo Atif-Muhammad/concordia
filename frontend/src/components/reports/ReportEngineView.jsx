@@ -308,12 +308,16 @@ export const ReportEngineView = ({
   const [sortConfig, setSortConfig] = useState({ key: null, dir: "asc" });
   const [studentQuery, setStudentQuery] = useState("");
   const [actionModal, setActionModal] = useState({ open: false, action: null, row: null, form: {} });
+  const [childScreen, setChildScreen] = useState(null);
+  const [childSearch, setChildSearch] = useState("");
 
   useEffect(() => {
     setFilters({ ...initialFilters });
     setAppliedFilters({ ...initialFilters });
     setLocalSearch("");
     setSortConfig({ key: null, dir: "asc" });
+    setChildScreen(null);
+    setChildSearch("");
   }, [reportKey]);
 
   const { data: payload, isLoading, isFetching, error, refetch } = useQuery({
@@ -782,10 +786,26 @@ export const ReportEngineView = ({
   };
 
   const handleRowClick = (row) => {
-    if (row?.drilldownKey && onDrillDown) {
+    if (row?.childScreen) {
+      setChildScreen(row.childScreen);
+      setChildSearch("");
+    } else if (row?.drilldownKey && onDrillDown) {
       onDrillDown(row.drilldownKey, row.drilldownFilters || {});
     }
   };
+
+  const filteredChildRows = useMemo(() => {
+    if (!childScreen) return [];
+    const list = childScreen.rows || [];
+    if (!childSearch.trim()) return list;
+    const q = childSearch.toLowerCase().trim();
+    return list.filter((r) =>
+      (childScreen.columns || []).some((col) => {
+        const v = r[col.key];
+        return v != null && String(v).toLowerCase().includes(q);
+      })
+    );
+  }, [childScreen, childSearch]);
 
   if (error) {
     return (
@@ -809,6 +829,219 @@ export const ReportEngineView = ({
   const reportActions = (rep.inlineActions || []).filter(
     (a) => a.key !== "save-grade-scheme" && a.label?.toLowerCase() !== "grading setup"
   );
+
+  if (childScreen) {
+    return (
+      <div className="space-y-4">
+        {/* Child Screen Top Navigation Bar */}
+        <div className="flex items-center justify-between pb-1">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setChildScreen(null)}
+            className="h-8 text-xs gap-1.5 bg-white dark:bg-card border-slate-300 dark:border-border text-slate-800 dark:text-foreground hover:bg-slate-100 hover:text-slate-900 font-semibold shadow-xs cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
+            Back to {rep.title || "Report Overview"}
+          </Button>
+        </div>
+
+        {/* Child Screen Card */}
+        <Card className="overflow-hidden border-border shadow-sm">
+          <CardHeader className="pb-3 bg-white border-b">
+            <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3">
+              <div>
+                <CardTitle className="text-xl font-bold text-slate-900 mt-0.5">
+                  {childScreen.title}
+                </CardTitle>
+                {childScreen.subtitle && (
+                  <p className="text-xs text-slate-500 mt-1">{childScreen.subtitle}</p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 text-xs gap-1.5 bg-white border-slate-300 text-slate-700 hover:bg-slate-50"
+                  onClick={() =>
+                    printOrExportPdfReport(
+                      {
+                        meta: { title: childScreen.title },
+                        report: { title: childScreen.title },
+                        kpis: childScreen.kpis || [],
+                        columns: childScreen.columns || [],
+                        rows: filteredChildRows,
+                        totalsRow: childScreen.totalsRow,
+                      },
+                      { format: "PDF", toast }
+                    )
+                  }
+                >
+                  <FileDown className="w-3.5 h-3.5 text-primary" />
+                  Export PDF
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 text-xs gap-1.5 bg-white border-slate-300 text-slate-700 hover:bg-slate-50"
+                  onClick={() =>
+                    exportReportWorkbook(
+                      {
+                        meta: { title: childScreen.title },
+                        report: { title: childScreen.title },
+                        kpis: childScreen.kpis || [],
+                        columns: childScreen.columns || [],
+                        rows: filteredChildRows,
+                        totalsRow: childScreen.totalsRow,
+                      },
+                      { toast }
+                    )
+                  }
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                  Export Excel
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 text-xs gap-1.5 bg-white border-slate-300 text-slate-700 hover:bg-slate-50"
+                  onClick={() =>
+                    printOrExportPdfReport(
+                      {
+                        meta: { title: childScreen.title },
+                        report: { title: childScreen.title },
+                        kpis: childScreen.kpis || [],
+                        columns: childScreen.columns || [],
+                        rows: filteredChildRows,
+                        totalsRow: childScreen.totalsRow,
+                      },
+                      { format: "PRINT", toast }
+                    )
+                  }
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Print
+                </Button>
+              </div>
+            </div>
+          </CardHeader>
+
+          {/* Child KPIs */}
+          {Array.isArray(childScreen.kpis) && childScreen.kpis.length > 0 && (
+            <div className="p-4 bg-slate-50/60 border-b">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                {childScreen.kpis.map((kpi, i) => (
+                  <div key={kpi.key || i} className="bg-white rounded-lg border border-slate-200 p-3 shadow-xs">
+                    <p className="text-[11px] font-medium text-slate-500 uppercase tracking-wider">{kpi.label}</p>
+                    <p className="text-lg font-bold text-slate-900 mt-1">{kpi.value}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Child Table Filter & Quick Search */}
+          <div className="px-4 py-3 bg-white border-b flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Input
+                placeholder="Search itemized records..."
+                value={childSearch}
+                onChange={(e) => setChildSearch(e.target.value)}
+                className="h-8 w-64 text-xs"
+              />
+              {childSearch && (
+                <Button variant="ghost" size="sm" onClick={() => setChildSearch("")} className="h-8 px-2 text-xs">
+                  Clear
+                </Button>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Showing <strong className="text-slate-800">{filteredChildRows.length}</strong> of{" "}
+              {childScreen.rows?.length || 0} records
+            </p>
+          </div>
+
+          {/* Child Table Body */}
+          <CardContent className="p-0 overflow-x-auto">
+            <Table>
+              <TableHeader className="bg-slate-50/90 border-b">
+                <TableRow>
+                  {(childScreen.columns || []).map((col) => (
+                    <TableHead
+                      key={col.key}
+                      className={`text-xs font-semibold text-slate-700 py-2.5 ${
+                        col.align === "right" ? "text-right" : "text-left"
+                      }`}
+                    >
+                      {col.label}
+                    </TableHead>
+                  ))}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filteredChildRows.length === 0 ? (
+                  <TableRow>
+                    <TableCell
+                      colSpan={childScreen.columns?.length || 1}
+                      className="h-24 text-center text-xs text-muted-foreground"
+                    >
+                      No records match the search.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  <>
+                    {filteredChildRows.map((r, ri) => (
+                      <TableRow key={ri} className={ri % 2 === 1 ? "bg-primary/5" : ""}>
+                        {(childScreen.columns || []).map((col) => {
+                          const isWrapped =
+                            col.className?.includes("whitespace-normal") ||
+                            col.key === "reasons" ||
+                            col.key === "remarks" ||
+                            col.key === "reason" ||
+                            col.key === "notes" ||
+                            col.key === "discountDetail";
+                          return (
+                            <TableCell
+                              key={col.key}
+                              className={`text-xs py-2 ${
+                                col.className
+                                  ? col.className
+                                  : isWrapped
+                                  ? "max-w-[240px] whitespace-normal break-words leading-tight"
+                                  : typeof r[col.key] === "string" && r[col.key].includes("\n")
+                                  ? "whitespace-pre-line leading-snug"
+                                  : "whitespace-nowrap"
+                              } ${col.align === "right" ? "text-right font-medium" : "text-left"}`}
+                            >
+                              {r[col.key] ?? "—"}
+                            </TableCell>
+                          );
+                        })}
+                      </TableRow>
+                    ))}
+                    {childScreen.totalsRow && (
+                      <TableRow className="border-t-2 border-primary/20 bg-primary/10 font-bold">
+                        {(childScreen.columns || []).map((col) => (
+                          <TableCell
+                            key={col.key}
+                            className={`text-xs py-2.5 font-bold ${
+                              col.align === "right" ? "text-right" : "text-left"
+                            }`}
+                          >
+                            {childScreen.totalsRow[col.key] ?? ""}
+                          </TableCell>
+                        ))}
+                      </TableRow>
+                    )}
+                  </>
+                )}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -1011,9 +1244,29 @@ export const ReportEngineView = ({
             <div className={`grid grid-cols-1 ${charts.length > 1 ? "lg:grid-cols-2" : ""} gap-4`}>
               {charts.map((rawChart, idx) => {
                 const ch = normalizeChartSpec(rawChart);
-                const chartHeight = ch.height || (ch.compact ? 330 : 260);
-                const needsHorizontalScroll = Array.isArray(ch.data) && ch.data.length > 8;
-                const chartMinWidth = needsHorizontalScroll ? Math.max(760, ch.data.length * 68) : "100%";
+                const hasLongLabels = Array.isArray(ch.data) && ch.data.some((d) => String(d?.[ch.xKey] || "").length > 8);
+                const hasManyPoints = Array.isArray(ch.data) && ch.data.length > 4;
+                const shouldAngle = ch.compact || hasLongLabels || hasManyPoints;
+                const chartHeight = ch.height || (shouldAngle ? 370 : 270);
+                const needsHorizontalScroll = Array.isArray(ch.data) && ch.data.length > 7;
+                const chartMinWidth = needsHorizontalScroll ? Math.max(780, ch.data.length * 80) : "100%";
+
+                const formatChartTick = (val) => {
+                  if (typeof val !== "string") return val;
+                  const shortened = val
+                    .replace(/Faculty of Science/gi, "")
+                    .replace(/Pre-Engineering/gi, "Pre-Eng")
+                    .replace(/Pre-Medical/gi, "Pre-Med")
+                    .replace(/Computer Science/gi, "CS")
+                    .replace(/Humanities/gi, "Arts")
+                    .replace(/1st year/gi, "1st Yr")
+                    .replace(/2nd year/gi, "2nd Yr")
+                    .replace(/Section\s+/gi, "Sec ")
+                    .replace(/Model Class/gi, "Model")
+                    .trim();
+                  return shortened.length > 25 ? `${shortened.slice(0, 23)}…` : shortened;
+                };
+
                 return (
                   <ModernChartCard
                     key={`${ch.id || ch.title || "chart"}-${idx}`}
@@ -1046,18 +1299,19 @@ export const ReportEngineView = ({
                           ) : ch.type === "line" ? (
                             <LineChart
                               data={ch.data}
-                              margin={{ top: 10, right: 25, left: -10, bottom: ch.compact ? 65 : 20 }}
+                              margin={{ top: 12, right: 25, left: 10, bottom: shouldAngle ? 95 : 20 }}
                             >
                               <CartesianGrid strokeDasharray="3 3" />
                               <XAxis
                                 dataKey={ch.xKey}
                                 tick={{ fontSize: 10 }}
                                 interval={0}
-                                angle={ch.compact ? -30 : 0}
-                                textAnchor={ch.compact ? "end" : "middle"}
-                                height={ch.compact ? 55 : 30}
-                                dx={ch.compact ? -4 : 0}
-                                dy={ch.compact ? 4 : 0}
+                                angle={shouldAngle ? -40 : 0}
+                                textAnchor={shouldAngle ? "end" : "middle"}
+                                height={shouldAngle ? 90 : 30}
+                                dx={shouldAngle ? -5 : 0}
+                                dy={shouldAngle ? 6 : 0}
+                                tickFormatter={formatChartTick}
                               />
                               <YAxis tick={{ fontSize: 11 }} />
                               <Tooltip />
@@ -1067,8 +1321,8 @@ export const ReportEngineView = ({
                                   key={s.dataKey}
                                   type="monotone"
                                   dataKey={s.dataKey}
-                                  name={s.label}
-                                  stroke={s.color}
+                                  name={s.label || s.name || s.dataKey}
+                                  stroke={s.color || s.stroke || "#6366f1"}
                                   strokeWidth={2}
                                   dot={{ r: 3 }}
                                 />
@@ -1077,32 +1331,19 @@ export const ReportEngineView = ({
                           ) : (
                             <BarChart
                               data={ch.data}
-                              margin={{ top: 12, right: 25, left: 20, bottom: ch.compact ? 105 : 25 }}
+                              margin={{ top: 12, right: 25, left: 20, bottom: shouldAngle ? 95 : 25 }}
                             >
                               <CartesianGrid strokeDasharray="3 3" />
                               <XAxis
                                 dataKey={ch.xKey}
                                 tick={{ fontSize: 10 }}
                                 interval={0}
-                                angle={ch.compact ? -35 : 0}
-                                textAnchor={ch.compact ? "end" : "middle"}
-                                height={ch.compact ? 100 : 30}
-                                dx={ch.compact ? -4 : 0}
-                                dy={ch.compact ? 8 : 0}
-                                tickFormatter={(val) => {
-                                  if (typeof val !== "string") return val;
-                                  const shortened = val
-                                    .replace(/FSc\s+/gi, "")
-                                    .replace(/Faculty of Science/gi, "")
-                                    .replace(/Pre-Engineering/gi, "Pre-Eng")
-                                    .replace(/Pre-Medical/gi, "Pre-Med")
-                                    .replace(/Computer Science/gi, "CS")
-                                    .replace(/Humanities/gi, "Arts")
-                                    .replace(/1st year/gi, "1st Yr")
-                                    .replace(/2nd year/gi, "2nd Yr")
-                                    .replace(/Model Class/gi, "Model");
-                                  return shortened.length > 25 ? `${shortened.slice(0, 23)}…` : shortened;
-                                }}
+                                angle={shouldAngle ? -40 : 0}
+                                textAnchor={shouldAngle ? "end" : "middle"}
+                                height={shouldAngle ? 90 : 30}
+                                dx={shouldAngle ? -5 : 0}
+                                dy={shouldAngle ? 6 : 0}
+                                tickFormatter={formatChartTick}
                               />
                               <YAxis tick={{ fontSize: 11 }} />
                               <Tooltip />
@@ -1152,20 +1393,31 @@ export const ReportEngineView = ({
               <Table>
                 <TableHeader>
                   <TableRow className="bg-primary hover:bg-primary">
-                    {visibleColumns.map((col) => (
-                      <TableHead
-                        key={col.key}
-                        onClick={() => toggleSort(col.key)}
-                        className={`text-primary-foreground font-semibold text-xs cursor-pointer select-none whitespace-nowrap ${
-                          col.align === "right" ? "text-right" : "text-left"
-                        }`}
-                      >
-                        <span className="inline-flex items-center gap-1">
-                          {col.label}
-                          <ArrowUpDown className="w-3 h-3 opacity-80" />
-                        </span>
-                      </TableHead>
-                    ))}
+                    {visibleColumns.map((col) => {
+                      const isWrapped =
+                        col.className?.includes("whitespace-normal") ||
+                        col.key === "reasons" ||
+                        col.key === "remarks" ||
+                        col.key === "reason" ||
+                        col.key === "notes" ||
+                        col.key === "discountDetail";
+                      return (
+                        <TableHead
+                          key={col.key}
+                          onClick={() => toggleSort(col.key)}
+                          className={`text-primary-foreground font-semibold text-xs cursor-pointer select-none ${
+                            isWrapped ? "max-w-[240px] whitespace-normal" : "whitespace-nowrap"
+                          } ${
+                            col.align === "right" ? "text-right" : "text-left"
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1">
+                            {col.label}
+                            <ArrowUpDown className="w-3 h-3 opacity-80" />
+                          </span>
+                        </TableHead>
+                      );
+                    })}
                     {reportActions.some((a) => a.scope === "row") && (
                       <TableHead className="text-primary-foreground font-semibold text-xs text-right">Action</TableHead>
                     )}
@@ -1187,23 +1439,36 @@ export const ReportEngineView = ({
                         key={row.id || row._id || idx}
                         onClick={() => handleRowClick(row)}
                         className={`${idx % 2 === 1 ? "bg-primary/5" : ""} ${
-                          row.drilldownKey ? "cursor-pointer hover:bg-primary/10" : ""
+                          row.childScreen || row.drilldownKey ? "cursor-pointer hover:bg-primary/10 transition-colors" : ""
                         }`}
                       >
-                        {visibleColumns.map((col) => (
-                          <TableCell
-                            key={col.key}
-                            className={`text-xs py-2 ${
-                              typeof row[col.key] === "string" && row[col.key].includes("\n")
-                                ? "whitespace-pre-line leading-snug"
-                                : "whitespace-nowrap"
-                            } ${
-                              col.align === "right" ? "text-right font-medium" : "text-left"
-                            }`}
-                          >
-                            {row[col.key] ?? "—"}
-                          </TableCell>
-                        ))}
+                        {visibleColumns.map((col) => {
+                          const isWrapped =
+                            col.className?.includes("whitespace-normal") ||
+                            col.key === "reasons" ||
+                            col.key === "remarks" ||
+                            col.key === "reason" ||
+                            col.key === "notes" ||
+                            col.key === "discountDetail";
+                          return (
+                            <TableCell
+                              key={col.key}
+                              className={`text-xs py-2 ${
+                                col.className
+                                  ? col.className
+                                  : isWrapped
+                                  ? "max-w-[240px] whitespace-normal break-words leading-tight"
+                                  : typeof row[col.key] === "string" && row[col.key].includes("\n")
+                                  ? "whitespace-pre-line leading-snug"
+                                  : "whitespace-nowrap"
+                              } ${
+                                col.align === "right" ? "text-right font-medium" : "text-left"
+                              }`}
+                            >
+                              {row[col.key] ?? "—"}
+                            </TableCell>
+                          );
+                        })}
                         {reportActions.some((a) => a.scope === "row") && (
                           <TableCell
                             className="text-right py-1.5 whitespace-nowrap space-x-1"

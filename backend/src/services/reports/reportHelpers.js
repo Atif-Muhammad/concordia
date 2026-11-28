@@ -56,11 +56,18 @@ function formatNum(n) {
 }
 
 function formatPct(num, den, digits = 1) {
+  if (den === undefined) {
+    if (num == null || Number.isNaN(Number(num))) return '0.0%';
+    return `${Number(num).toFixed(digits)}%`;
+  }
   if (!den || Number(den) === 0) return '0.0%';
   return `${((Number(num || 0) / Number(den)) * 100).toFixed(digits)}%`;
 }
 
 function pctValue(num, den, digits = 1) {
+  if (den === undefined) {
+    return Number(Number(num || 0).toFixed(digits));
+  }
   if (!den || Number(den) === 0) return 0;
   return Number(((Number(num || 0) / Number(den)) * 100).toFixed(digits));
 }

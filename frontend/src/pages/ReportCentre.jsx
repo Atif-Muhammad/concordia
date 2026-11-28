@@ -8,7 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   FileBarChart2, History, Loader2, Search, ArrowLeft, ArrowRight,
-  UserPlus, Users, DollarSign, GraduationCap, CalendarCheck, BookOpen,
+  DollarSign, GraduationCap, CalendarCheck, BookOpen,
   BriefcaseBusiness, Wallet, TrendingUp, PhoneCall, AlertCircle, Bed,
   Boxes, Crown, Layers, ChevronRight, X, Sparkles, FolderOpen
 } from "lucide-react";
@@ -72,14 +72,6 @@ const getReportNumber = (rep, index) => {
 };
 
 const CATEGORY_CONFIGS = {
-  "Admissions": {
-    icon: UserPlus,
-    description: "Inquiry pipeline, application registers, conversion funnel, and missing documents.",
-  },
-  "Students": {
-    icon: Users,
-    description: "Student admission and withdrawl register, class & section strength, 360° student profiles, and status changes.",
-  },
   "Fee Management": {
     icon: DollarSign,
     description: "Daily collections, fee heads, installment plans, overdue defaulters, ageing & reconciliation.",
@@ -139,9 +131,6 @@ const CATEGORY_CONFIGS = {
 };
 
 const CATEGORY_ORDER = [
-  "Admissions",
-  "Students",
-  "Fee Management",
   "Examination",
   "Attendance",
   "Academics",
@@ -175,10 +164,18 @@ const ReportCentre = () => {
     staleTime: 60_000,
   });
 
-  // Sanitize catalog reports matching business requirements
+  // Sanitize catalog reports matching business requirements (Admissions, Students & Fee Management moved to dedicated tabs)
   const reports = useMemo(() => {
     return (catalogData?.reports || [])
-      .filter((r) => r.key !== "exam-marks-verification" && r.title?.toLowerCase() !== "marks entry & verification status")
+      .filter(
+        (r) =>
+          r.key !== "exam-marks-verification" &&
+          r.title?.toLowerCase() !== "marks entry & verification status" &&
+          r.module !== "Admissions" &&
+          r.module !== "Students" &&
+          r.module !== "Fee Management" &&
+          r.category !== "Fee Management"
+      )
       .map((r) => {
         if (r.inlineActions) {
           return {

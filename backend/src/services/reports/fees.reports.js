@@ -137,55 +137,86 @@ function getReceiptHeadBreakdown(r, challan) {
   const headsPaid = Number(r.allocatedToHeads || 0);
   const latePaid = Number(r.allocatedToLateFee || 0);
   const arrearsPaid = Number(r.allocatedToArrears || 0);
+  const totalTuition = tuitionPaid + arrearsPaid;
 
-  if (tuitionPaid > 0 || headsPaid > 0 || latePaid > 0 || arrearsPaid > 0) {
-    if (tuitionPaid > 0) items.push({ name: 'Tuition Fee', amount: tuitionPaid, isTuition: true });
-    const headsList = [
-      ...(Array.isArray(challan?.challanHeads) ? challan.challanHeads : []),
-      ...(Array.isArray(challan?.heads) ? challan.heads : []),
-    ];
+  const pushOrMergeHead = (hName, portion) => {
+    if (portion <= 0) return;
+    const isAbsentee = /absent/i.test(hName);
+    const normalizedName = isAbsentee ? 'Absentee Fine' : hName;
+    const existing = items.find(it => it.name.trim().toLowerCase() === normalizedName.trim().toLowerCase());
+    if (existing) {
+      existing.amount += portion;
+    } else {
+      items.push({ name: normalizedName, amount: portion, isTuition: false });
+    }
+  };
+
+  let headsSnapshot = [];
+  if (Array.isArray(challan?.challanHeads) && challan.challanHeads.length > 0) {
+    headsSnapshot = challan.challanHeads;
+  } else if (Array.isArray(challan?.heads) && challan.heads.length > 0) {
+    headsSnapshot = challan.heads;
+  } else if (challan?.installment?.heads && Array.isArray(challan.installment.heads) && challan.installment.heads.length > 0) {
+    headsSnapshot = challan.installment.heads;
+  } else if (Array.isArray(challan?.selectedHeads) && challan.selectedHeads.length > 0) {
+    headsSnapshot = challan.selectedHeads;
+  } else if (typeof challan?.selectedHeads === 'string') {
+    try {
+      const parsed = JSON.parse(challan.selectedHeads);
+      if (Array.isArray(parsed)) headsSnapshot = parsed;
+    } catch(e) {}
+  }
+
+  // Deduplicate and aggregate absentee fines: if on challan model as explicit property
+  const hasAbsenteeInSnapshot = headsSnapshot.some(h => /absent/i.test(h?.name || h?.headName || ''));
+  const explicitAbsenteeAmt = hasAbsenteeInSnapshot
+    ? 0
+    : Number(challan?.absenteeFineAmount ?? challan?.snapshotAbsentiesFine ?? challan?.installment?.absentiesFine ?? 0);
+  if (explicitAbsenteeAmt > 0) {
+    headsSnapshot = [...headsSnapshot, { name: 'Absentee Fine', amount: explicitAbsenteeAmt }];
+  }
+
+  if (totalTuition > 0 || headsPaid > 0 || latePaid > 0) {
+    if (totalTuition > 0) items.push({ name: 'Tuition Fee', amount: totalTuition, isTuition: true });
     if (headsPaid > 0) {
-      if (headsList.length > 0) {
-        const sumHeads = headsList.reduce((s, h) => s + Number(h.amount || 0), 0) || 1;
-        headsList.forEach(h => {
+      if (headsSnapshot.length > 0) {
+        const sumHeads = headsSnapshot.reduce((s, h) => s + Number(h.amount || 0), 0) || 1;
+        headsSnapshot.forEach(h => {
           const hName = h.name || h.headName || 'Fee Head';
           const portion = Math.round(headsPaid * (Number(h.amount || 0) / sumHeads));
-          if (portion > 0) items.push({ name: hName, amount: portion, isTuition: false });
+          pushOrMergeHead(hName, portion);
         });
       } else {
         items.push({ name: 'Other Fee Heads', amount: headsPaid, isTuition: false });
       }
     }
     if (latePaid > 0) items.push({ name: 'Late Fee Fine', amount: latePaid, isFine: true });
-    if (arrearsPaid > 0) items.push({ name: 'Arrears Settled', amount: arrearsPaid });
   } else {
     if (challanType === 'ExtraChallan') {
-      const headsList = Array.isArray(challan?.heads) ? challan.heads : [];
-      if (headsList.length > 0) {
-        const sumHeads = headsList.reduce((s, h) => s + Number(h.amount || 0), 0) || 1;
-        headsList.forEach(h => {
+      if (headsSnapshot.length > 0) {
+        const sumHeads = headsSnapshot.reduce((s, h) => s + Number(h.amount || 0), 0) || 1;
+        headsSnapshot.forEach(h => {
           const hName = h.name || h.headName || 'Extra Head';
           const portion = Math.round(amtPaid * (Number(h.amount || 0) / sumHeads));
-          if (portion > 0) items.push({ name: hName, amount: portion, isTuition: false });
+          pushOrMergeHead(hName, portion);
         });
       } else {
         items.push({ name: challan?.remarks || 'Extra Fee', amount: amtPaid, isTuition: false });
       }
     } else {
-      const basePay = Number(challan?.basePayable ?? challan?.amount ?? 0);
-      const headsList = Array.isArray(challan?.challanHeads) ? challan.challanHeads : [];
-      const sumHeads = headsList.reduce((s, h) => s + Number(h.amount || 0), 0);
-      const latePay = Number(challan?.lateFeeAmount ?? challan?.fineAmount ?? 0);
+      const basePay = Number(challan?.basePayable ?? challan?.snapshotBaseAmount ?? challan?.amount ?? 0);
+      const sumHeads = headsSnapshot.reduce((s, h) => s + Number(h.amount || 0), 0);
+      const latePay = Number(challan?.lateFeeAmount ?? challan?.fineAmount ?? challan?.snapshotLateFee ?? 0);
       const totalCh = basePay + sumHeads + latePay;
 
       if ((sumHeads > 0 || latePay > 0) && totalCh > 0) {
         const ratio = amtPaid / totalCh;
         const tAmt = Math.round(basePay * ratio);
         if (tAmt > 0) items.push({ name: 'Tuition Fee', amount: tAmt, isTuition: true });
-        headsList.forEach(h => {
+        headsSnapshot.forEach(h => {
           const hName = h.name || h.headName || 'Fee Head';
           const portion = Math.round(Number(h.amount || 0) * ratio);
-          if (portion > 0) items.push({ name: hName, amount: portion, isTuition: false });
+          pushOrMergeHead(hName, portion);
         });
         const lAmt = Math.round(latePay * ratio);
         if (lAmt > 0) items.push({ name: 'Late Fee Fine', amount: lAmt, isFine: true });
@@ -216,8 +247,8 @@ function getReceiptThreePartBreakdown(r, challan) {
     return { tuitionFee: 0, feeHeads: amtPaid, lateFee: 0 };
   }
 
-  const tuitionAlloc = Number(r?.allocatedToTuition || 0);
-  const headsAlloc = Number(r?.allocatedToHeads || 0) + Number(r?.allocatedToArrears || 0);
+  const tuitionAlloc = Number(r?.allocatedToTuition || 0) + Number(r?.allocatedToArrears || 0);
+  const headsAlloc = Number(r?.allocatedToHeads || 0);
   const lateAlloc = Number(r?.allocatedToLateFee || 0);
 
   if (tuitionAlloc > 0 || headsAlloc > 0 || lateAlloc > 0) {
@@ -311,12 +342,28 @@ async function buildFeeHeadOptions() {
   ];
   if (mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(FeeHead, 'find')) {
     const heads = await FeeHead.find({ status: { $ne: 'INACTIVE' } })
-      .select('_id name isTuition')
+      .select('_id name isTuition amount')
       .sort({ name: 1 })
       .lean();
+    let hasAbsentee = false;
     heads.forEach(h => {
       if (/tuition/i.test(h.name)) return;
-      options.push({ value: String(h._id), label: h.name });
+      if (/absent/i.test(h.name)) {
+        if (!hasAbsentee) {
+          options.push({
+            value: 'absentee',
+            label: 'Absentee Fine',
+            amount: h.amount ? formatRs(h.amount) : undefined,
+          });
+          hasAbsentee = true;
+        }
+        return;
+      }
+      options.push({
+        value: String(h._id),
+        label: h.name,
+        amount: h.amount ? formatRs(h.amount) : undefined,
+      });
     });
   }
   options.push({ value: 'late_fee', label: 'Late Fee Fine' });
@@ -329,6 +376,7 @@ async function loadFeeHeadFilterContext(feeHeadIdParam) {
 
   const includesTuition = rawVals.some(v => String(v).toLowerCase() === 'tuition');
   const includesLateFee = rawVals.some(v => /late[-_]?fee/i.test(String(v)));
+  const includesAbsentee = rawVals.some(v => /absent/i.test(String(v)));
   const headIds = toObjectIds(rawVals);
 
   let heads = [];
@@ -337,6 +385,12 @@ async function loadFeeHeadFilterContext(feeHeadIdParam) {
   }
 
   const names = new Set(heads.map(h => String(h.name || '').trim().toLowerCase()).filter(Boolean));
+  rawVals.forEach(v => {
+    if (!mongoose.Types.ObjectId.isValid(v)) {
+      names.add(String(v).trim().toLowerCase());
+    }
+  });
+
   if (includesTuition) {
     names.add('tuition');
     names.add('tuition fee');
@@ -345,13 +399,18 @@ async function loadFeeHeadFilterContext(feeHeadIdParam) {
     names.add('late fee fine');
     names.add('late fee');
   }
+  if (includesAbsentee) {
+    names.add('absentee fine');
+    names.add('absentee');
+  }
 
   const isTuitionFlag = includesTuition || heads.some(h => h.isTuition === true || /tuition/i.test(h.name || ''));
 
   const labels = [
     ...(includesTuition ? ['Tuition Fee'] : []),
     ...(includesLateFee ? ['Late Fee Fine'] : []),
-    ...heads.map(h => h.name).filter(Boolean),
+    ...(includesAbsentee ? ['Absentee Fine'] : []),
+    ...heads.map(h => (/absent/i.test(h.name) ? 'Absentee Fine' : h.name)).filter(Boolean),
   ];
 
   return {
@@ -359,6 +418,7 @@ async function loadFeeHeadFilterContext(feeHeadIdParam) {
     names,
     includesTuition: isTuitionFlag,
     includesLateFee,
+    includesAbsentee,
     labels,
   };
 }
@@ -368,19 +428,26 @@ function isHeadMatchingFilter(headName, headCtx) {
   const lower = String(headName || '').trim().toLowerCase();
   if ((lower === 'tuition' || lower === 'tuition fee') && headCtx.includesTuition) return true;
   if (/late[-_]?fee/i.test(lower) && headCtx.includesLateFee) return true;
+  if (/absent/i.test(lower) && headCtx.includesAbsentee) return true;
   if (headCtx.names.has(lower)) return true;
+  for (const n of headCtx.names) {
+    if (lower.includes(n) || n.includes(lower)) return true;
+  }
   return false;
 }
 
 function challanMatchesFeeHead(challan, headCtx, receipt = null) {
   if (!headCtx) return true;
   if (headCtx.includesTuition) {
-    if (receipt && Number(receipt.allocatedToTuition || 0) > 0) return true;
+    if (receipt && (Number(receipt.allocatedToTuition || 0) > 0 || Number(receipt.allocatedToArrears || 0) > 0)) return true;
     if (challan && Number(challan.basePayable ?? challan.amount ?? 0) > 0 && !Array.isArray(challan.heads)) return true;
   }
   if (headCtx.includesLateFee) {
     if (receipt && Number(receipt.allocatedToLateFee || 0) > 0) return true;
     if (challan && Number(challan.lateFeeAmount ?? challan.fineAmount ?? 0) > 0) return true;
+  }
+  if (headCtx.includesAbsentee) {
+    if (challan && Number(challan.absenteeFineAmount || 0) > 0) return true;
   }
   const headsList = [
     ...(Array.isArray(challan?.challanHeads) ? challan.challanHeads : []),
@@ -391,6 +458,7 @@ function challanMatchesFeeHead(challan, headCtx, receipt = null) {
     const hid = String(h?.headId?._id || h?.headId || '');
     const hName = String(h?.name || h?.headName || '').trim().toLowerCase();
     if ((hid && headCtx.ids.has(hid)) || (hName && headCtx.names.has(hName))) return true;
+    if (headCtx.includesAbsentee && /absent/i.test(hName)) return true;
   }
   if (receipt) {
     const breakdown = getReceiptHeadBreakdown(receipt, challan);
@@ -1397,10 +1465,12 @@ async function buildCollectionRegister(query = {}, ctx = null) {
     filteredPosted.push({ r, student, challan, amt: receiptAmount, matchingItems });
 
     for (const it of matchingItems) {
-      headSummaryMap[it.name] = (headSummaryMap[it.name] || 0) + it.amount;
-      headCountMap[it.name] = (headCountMap[it.name] || 0) + 1;
+      const isAbsentee = /absent/i.test(it.name);
+      const keyName = isAbsentee ? 'Absentee Fine' : it.name;
+      headSummaryMap[keyName] = (headSummaryMap[keyName] || 0) + it.amount;
+      headCountMap[keyName] = (headCountMap[keyName] || 0) + 1;
       if (it.isTuition) tuitionTotalCollected += it.amount;
-      else if (it.isFine) lateFeeTotalCollected += it.amount;
+      else if (it.isFine || it.name === 'Late Fee Fine') lateFeeTotalCollected += it.amount;
       else otherHeadsTotalCollected += it.amount;
     }
   }
@@ -1416,19 +1486,25 @@ async function buildCollectionRegister(query = {}, ctx = null) {
 
   // Discover all system heads (Tuition Fee + active FeeHeads in DB + Late Fee Fine + heads from receipts)
   const allSystemHeads = new Set(['Tuition Fee']);
+  let dbHeads = [];
   if (mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(FeeHead, 'find')) {
-    const dbHeads = await FeeHead.find({ status: { $ne: 'INACTIVE' } })
-      .select('name isTuition')
+    dbHeads = await FeeHead.find({ status: { $ne: 'INACTIVE' } })
+      .select('_id name isTuition amount')
       .sort({ name: 1 })
       .lean();
     dbHeads.forEach(h => {
       if (h.name && !/tuition/i.test(h.name)) {
-        allSystemHeads.add(h.name);
+        const normName = /absent/i.test(h.name) ? 'Absentee Fine' : h.name;
+        allSystemHeads.add(normName);
       }
     });
   }
   allSystemHeads.add('Late Fee Fine');
-  Object.keys(headSummaryMap).forEach(name => allSystemHeads.add(name));
+  Object.keys(headSummaryMap).forEach(name => {
+    if (name === 'Arrears Settled') return;
+    const normName = /absent/i.test(name) ? 'Absentee Fine' : name;
+    allSystemHeads.add(normName);
+  });
 
   const candidateHeads = Array.from(allSystemHeads).filter(name => isHeadMatchingFilter(name, headCtx));
 
@@ -1496,6 +1572,38 @@ async function buildCollectionRegister(query = {}, ctx = null) {
       }]
     : [];
 
+  const allCandidateHeads = Array.from(allSystemHeads);
+  allCandidateHeads.sort((a, b) => {
+    const amtA = headSummaryMap[a] || 0;
+    const amtB = headSummaryMap[b] || 0;
+    if (amtB !== amtA) return amtB - amtA;
+    if (a === 'Tuition Fee') return -1;
+    if (b === 'Tuition Fee') return 1;
+    return a.localeCompare(b);
+  });
+
+  const dynamicFeeHeadOptions = [
+    { value: 'all', label: 'All Fee Heads' },
+    { value: 'tuition', label: 'Tuition Fee' },
+  ];
+
+  allCandidateHeads.forEach(headName => {
+    if (headName === 'Tuition Fee' || headName === 'Late Fee Fine') return;
+    const dbMatch = (dbHeads || []).find(dh => dh.name.trim().toLowerCase() === headName.trim().toLowerCase());
+    const val = dbMatch ? String(dbMatch._id) : (/absent/i.test(headName) ? 'absentee' : headName);
+    const amt = dbMatch?.amount || 0;
+    dynamicFeeHeadOptions.push({
+      value: val,
+      label: headName,
+      amount: amt > 0 ? formatRs(amt) : undefined,
+    });
+  });
+
+  dynamicFeeHeadOptions.push({
+    value: 'late_fee',
+    label: 'Late Fee Fine',
+  });
+
   const selectedFilters = await getFilterLabels(query, [
     { label: 'Date Range', value: `${startStr} to ${endStr}` },
     ...(headCtx ? [{ label: 'Fee Head', value: headCtx.labels.join(', ') }] : []),
@@ -1530,7 +1638,7 @@ async function buildCollectionRegister(query = {}, ctx = null) {
       message: insightMsg,
     },
     rawExtra: {
-      filterOptions: { feeHeadId: feeHeadOptions },
+      filterOptions: { feeHeadId: dynamicFeeHeadOptions },
       totalCollected,
       tuitionTotalCollected,
       otherHeadsTotalCollected,

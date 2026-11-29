@@ -1178,7 +1178,7 @@ export const FeeReportsTab = ({
   }
 
   // 3. If "fee-collection" report is selected
-  if (selectedReport === "fee-collection") {
+  if (selectedReport === "fee-collection" || selectedReport === "fees-collection-register") {
     return (
       <div className="space-y-4 max-w-full">
         <Button

@@ -42,6 +42,7 @@ import {
   formatExamOptionLabel,
   buildExamOption,
   isMultiSelectFilter,
+  transformCollectionRegisterPayload,
 } from "../reports/ReportEngineView";
 import { filterSearchableOptions } from "@/components/ui/SearchableSelect";
 
@@ -470,5 +471,81 @@ describe("Combined Exam & Program Searchable Select", () => {
     expect(filterSearchableOptions(options, "ics 2nd").map((o) => o.value)).toEqual(["e2"]);
     expect(filterSearchableOptions(options, "fsc-med").map((o) => o.value)).toEqual(["e1"]);
     expect(filterSearchableOptions(options, "").map((o) => o.value)).toEqual(["e1", "e2"]);
+  });
+
+  it("transformCollectionRegisterPayload combines all absentee fine rows, absorbs arrears into tuition fee, and formats filter amounts", () => {
+    const rawPayload = {
+      tableTitle: "Head-wise Fee Collection Breakdown",
+      rows: [
+        { headName: "Tuition Fee", collected: "Rs 1,783,589", receipts: "150" },
+        { headName: "Arrears Settled", collected: "Rs 845,608", receipts: "45" },
+        { headName: "Allied & Functional Charges - 1st Year", collected: "Rs 223,834", receipts: "80" },
+        { headName: "Late Fee Fine", collected: "Rs 77,350", receipts: "30" },
+        { headName: "Saturday Absentee Fine", collected: "Rs 15,747", receipts: "12" },
+        { headName: "Absentee Fine (4 days absent in October)", collected: "Rs 10,800", receipts: "6" },
+        { headName: "Absentee Fine (3 days absent in October)", collected: "Rs 8,100", receipts: "4" },
+      ],
+      kpis: [
+        { key: "collected", value: "Rs 2,965,028" },
+        { key: "tuitionCollected", value: "Rs 1,783,589" },
+        { key: "headsCollected", value: "Rs 1,104,089" },
+        { key: "lateFeeCollected", value: "Rs 77,350" },
+      ],
+      rawExtra: {
+        filterOptions: {
+          feeHeadId: [
+            { value: "all", label: "All Fee Heads" },
+            { value: "tuition", label: "Tuition Fee" },
+            { value: "head_allied", label: "Allied & Functional Charges - 1st Year", amount: "Rs 5,000" },
+            { value: "head_sat_absent", label: "Saturday Absentee Fine", amount: "Rs 300" },
+            { value: "head_oct_absent", label: "Absentee Fine (4 days absent in October)", amount: "Rs 300" },
+          ],
+        },
+      },
+    };
+
+    const transformed = transformCollectionRegisterPayload(rawPayload, {});
+
+    // 1. Arrears settled is absorbed into Tuition Fee:
+    const tuitionRow = transformed.rows.find((r) => r.headName === "Tuition Fee");
+    const arrearsRow = transformed.rows.find((r) => r.headName === "Arrears Settled");
+    expect(arrearsRow).toBeUndefined();
+    expect(tuitionRow).toBeDefined();
+    // 1,783,589 + 845,608 = 2,629,197
+    expect(tuitionRow.collected).toBe("Rs 2,629,197");
+
+    // 2. All absentee fines are consolidated into a single Absentee Fine row:
+    const absenteeRows = transformed.rows.filter((r) => /absent/i.test(r.headName));
+    expect(absenteeRows.length).toBe(1);
+    expect(absenteeRows[0].headName).toBe("Absentee Fine");
+    // 15,747 + 10,800 + 8,100 = 34,647
+    expect(absenteeRows[0].collected).toBe("Rs 34,647");
+
+    // 3. Totals and KPIs match:
+    expect(transformed.totalsRow.collected).toBe("Rs 2,965,028");
+    const tuitionKpi = transformed.kpis.find((k) => k.key === "tuitionCollected");
+    expect(tuitionKpi.value).toBe("Rs 2,629,197");
+
+    // 4. Filter options:
+    const headOpts = transformed.rawExtra.filterOptions.feeHeadId;
+    const tuitionOpt = headOpts.find((o) => o.value === "tuition");
+    const absenteeOpt = headOpts.find((o) => o.label === "Absentee Fine");
+    const alliedOpt = headOpts.find((o) => o.label === "Allied & Functional Charges - 1st Year");
+
+    // Tuition Fee has NO amount beside it (excluding tuition fee)
+    expect(tuitionOpt).toBeDefined();
+    expect(tuitionOpt.amount).toBeUndefined();
+
+    // Absentee Fine is single option with predefined amount preserved
+    expect(absenteeOpt).toBeDefined();
+    expect(absenteeOpt.amount).toBe("Rs 300");
+
+    // Other heads have their predefined amount
+    expect(alliedOpt).toBeDefined();
+    expect(alliedOpt.amount).toBe("Rs 5,000");
+
+    // No duplicate or month-specific absentee fine in options
+    expect(headOpts.filter((o) => /absent/i.test(o.label)).length).toBe(1);
+    expect(headOpts.some((o) => /arrear/i.test(o.label))).toBe(false);
   });
 });

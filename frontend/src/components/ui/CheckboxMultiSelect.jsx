@@ -24,7 +24,11 @@ export const CheckboxMultiSelect = ({
   const filtered = useMemo(() => {
     if (!search.trim()) return options;
     const q = search.toLowerCase();
-    return options.filter((o) => (o.label || "").toLowerCase().includes(q));
+    return options.filter((o) => {
+      const l = (o.label || "").toLowerCase();
+      const a = (o.amount || "").toLowerCase();
+      return l.includes(q) || a.includes(q);
+    });
   }, [options, search]);
 
   const isAll = options.length > 0 && selected.length === options.length;
@@ -50,7 +54,10 @@ export const CheckboxMultiSelect = ({
     if (isAll) return allLabel || `All ${title} (${options.length})`;
     if (selected.length === 1) {
       const match = options.find((o) => o.value === selected[0]);
-      return match ? match.label : selected[0];
+      if (match) {
+        return match.amount ? `${match.label} (${match.amount})` : match.label;
+      }
+      return selected[0];
     }
     return `${selected.length} ${title} Selected`;
   }, [selected, options, placeholder, isAll, allLabel, title]);
@@ -73,7 +80,7 @@ export const CheckboxMultiSelect = ({
           <ChevronsUpDown className="ml-1 h-3.5 w-3.5 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="p-0 w-[240px]" align="start">
+      <PopoverContent className="p-0 w-[280px]" align="start">
         {options.length > 5 && (
           <div className="p-2 border-b">
             <input
@@ -122,6 +129,11 @@ export const CheckboxMultiSelect = ({
                     onClick={(e) => e.stopPropagation()}
                   />
                   <span className="truncate flex-1 font-medium">{opt.label}</span>
+                  {opt.amount && (
+                    <span className="text-[11px] text-muted-foreground font-normal shrink-0">
+                      ({opt.amount})
+                    </span>
+                  )}
                 </div>
               );
             })

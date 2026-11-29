@@ -15,7 +15,7 @@ export function filterSearchableOptions(options = [], search = "") {
     .filter(Boolean);
   if (tokens.length === 0) return options;
   return (Array.isArray(options) ? options : []).filter((opt) => {
-    const haystack = `${opt?.label ?? ""} ${opt?.keywords ?? ""}`.toLowerCase();
+    const haystack = `${opt?.label ?? ""} ${opt?.amount ?? ""} ${opt?.keywords ?? ""}`.toLowerCase();
     return tokens.every((tok) => haystack.includes(tok));
   });
 }
@@ -79,8 +79,21 @@ export const SearchableSelect = ({
             className
           )}
         >
-          <span className="truncate text-left">
-            {isLoading ? "Loading..." : (selectedOption ? selectedOption.label : placeholder)}
+          <span className="truncate text-left flex items-center gap-1.5">
+            {isLoading ? (
+              "Loading..."
+            ) : selectedOption ? (
+              <>
+                <span>{selectedOption.label}</span>
+                {selectedOption.amount ? (
+                  <span className="text-[11px] text-muted-foreground font-normal">
+                    ({selectedOption.amount})
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              placeholder
+            )}
           </span>
           {isLoading ? (
             <Loader2 className="ml-1 h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
@@ -162,7 +175,14 @@ export const SearchableSelect = ({
                       isSelected ? "opacity-100" : "opacity-0"
                     )}
                   />
-                  <span className="truncate flex-1">{opt.label}</span>
+                  <span className="truncate flex-1 flex items-center gap-1.5 justify-between">
+                    <span>{opt.label}</span>
+                    {opt.amount ? (
+                      <span className="text-[11px] text-muted-foreground font-normal shrink-0">
+                        ({opt.amount})
+                      </span>
+                    ) : null}
+                  </span>
                 </button>
               );
             })

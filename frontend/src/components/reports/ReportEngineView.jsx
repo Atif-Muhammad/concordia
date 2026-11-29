@@ -302,6 +302,214 @@ export function buildActionInitialForm(actionDef, row = null) {
   return initialForm;
 }
 
+export function transformCollectionRegisterPayload(rawPayload, appliedFilters = {}) {
+  if (!rawPayload || !Array.isArray(rawPayload.rows)) return rawPayload;
+
+  const parseAmt = (val) => {
+    if (typeof val === "number") return val;
+    if (!val) return 0;
+    const num = String(val).replace(/[^0-9.-]+/g, "");
+    return Number(num) || 0;
+  };
+
+  const formatRs = (n) => `Rs ${Math.round(Number(n) || 0).toLocaleString()}`;
+
+  let tuitionCollected = 0;
+  let arrearsCollected = 0;
+  let absenteeCollected = 0;
+  let absenteeCount = 0;
+  const otherRowsMap = new Map();
+
+  rawPayload.rows.forEach((row) => {
+    const name = String(row.headName || "").trim();
+    const amt = parseAmt(row._raw?.collected ?? row.collected);
+    const count = Number((row._raw?.receipts ?? parseAmt(row.receipts)) || 1);
+
+    if (/tuition/i.test(name)) {
+      tuitionCollected += amt;
+    } else if (/arrear/i.test(name)) {
+      arrearsCollected += amt;
+    } else if (/absent/i.test(name)) {
+      absenteeCollected += amt;
+      absenteeCount += count;
+    } else {
+      const existing = otherRowsMap.get(name) || { name, collected: 0, receipts: 0 };
+      existing.collected += amt;
+      existing.receipts += count;
+      otherRowsMap.set(name, existing);
+    }
+  });
+
+  const totalTuition = tuitionCollected + arrearsCollected;
+
+  const rowsList = [];
+  if (totalTuition > 0 || !rawPayload.rows.some((r) => !/tuition|arrear/i.test(r.headName))) {
+    rowsList.push({
+      headName: "Tuition Fee",
+      collected: totalTuition,
+      receipts: 0,
+    });
+  }
+
+  otherRowsMap.forEach((v) => {
+    rowsList.push({
+      headName: v.name,
+      collected: v.collected,
+      receipts: v.receipts,
+    });
+  });
+
+  if (absenteeCollected > 0) {
+    rowsList.push({
+      headName: "Absentee Fine",
+      collected: absenteeCollected,
+      receipts: absenteeCount,
+    });
+  }
+
+  const selectedHeads = parseFilterValues(appliedFilters?.feeHeadId);
+  let filteredRowsList = rowsList;
+  if (selectedHeads.length > 0) {
+    const isTuitionSelected = selectedHeads.some((v) => /tuition/i.test(v));
+    const isAbsenteeSelected = selectedHeads.some((v) => /absent/i.test(v));
+    filteredRowsList = rowsList.filter((r) => {
+      const lower = r.headName.toLowerCase();
+      if (/tuition/i.test(lower)) return isTuitionSelected;
+      if (/absent/i.test(lower)) return isAbsenteeSelected;
+      return selectedHeads.some((sh) => {
+        const shLower = String(sh).toLowerCase();
+        return lower === shLower || lower.includes(shLower) || shLower.includes(lower);
+      });
+    });
+  }
+
+  filteredRowsList.sort((a, b) => {
+    if (a.headName === "Tuition Fee") return -1;
+    if (b.headName === "Tuition Fee") return 1;
+    return b.collected - a.collected;
+  });
+
+  const totalCollected = filteredRowsList.reduce((s, r) => s + r.collected, 0);
+
+  const formattedRows = filteredRowsList.map((r, idx) => {
+    const pct = totalCollected > 0 ? ((r.collected / totalCollected) * 100).toFixed(1) : "0.0";
+    return {
+      id: `head-${idx}`,
+      headName: r.headName,
+      collected: formatRs(r.collected),
+      receipts: r.receipts ? r.receipts.toLocaleString() : undefined,
+      pct: `${pct}%`,
+      _raw: {
+        headName: r.headName,
+        collected: r.collected,
+        receipts: r.receipts,
+      },
+    };
+  });
+
+  const chartData = filteredRowsList.map((r) => ({
+    name: r.headName,
+    value: r.collected,
+  }));
+  const charts = chartData.length > 0 ? [{
+    type: "bar",
+    title: "Collection by Fee Head",
+    xKey: "name",
+    dataKey: "value",
+    data: chartData,
+    height: 260,
+  }] : [];
+
+  const totalsRow = {
+    headName: "TOTAL",
+    collected: formatRs(totalCollected),
+    pct: "100%",
+  };
+
+  const rawOpts = rawPayload.rawExtra?.filterOptions?.feeHeadId || [];
+  const processedOpts = [
+    { value: "all", label: "All Fee Heads" },
+    { value: "tuition", label: "Tuition Fee" },
+  ];
+
+  const seenLabels = new Set(["tuition fee", "all fee heads", "arrears settled"]);
+
+  rowsList.forEach((r) => {
+    const lower = r.headName.toLowerCase();
+    if (seenLabels.has(lower)) return;
+    seenLabels.add(lower);
+    const isAbsentee = /absent/i.test(r.headName);
+    const origOpt = rawOpts.find((o) => {
+      const ol = String(o.label || "").trim().toLowerCase();
+      return isAbsentee ? /absent/i.test(ol) : ol === lower;
+    });
+    const val = origOpt ? origOpt.value : (isAbsentee ? "absentee" : r.headName);
+    processedOpts.push({
+      value: String(val),
+      label: r.headName,
+      amount: origOpt?.amount,
+    });
+  });
+
+  rawOpts.forEach((opt) => {
+    const l = String(opt.label || "").toLowerCase();
+    if (seenLabels.has(l) || /arrear/i.test(l)) return;
+    if (/absent/i.test(l)) {
+      if (!seenLabels.has("absentee fine")) {
+        seenLabels.add("absentee fine");
+        processedOpts.push({
+          value: "absentee",
+          label: "Absentee Fine",
+          amount: opt.amount,
+        });
+      }
+      return;
+    }
+    seenLabels.add(l);
+    processedOpts.push({
+      value: String(opt.value),
+      label: opt.label,
+      amount: opt.amount,
+    });
+  });
+
+  const tuitionOnlyCollected = filteredRowsList.find((r) => /tuition/i.test(r.headName))?.collected || 0;
+  const lateFeeTotal = filteredRowsList.find((r) => /late/i.test(r.headName))?.collected || 0;
+  const headsTotal = totalCollected - tuitionOnlyCollected - lateFeeTotal;
+
+  const kpis = (rawPayload.kpis || []).map((k) => {
+    if (k.key === "tuitionCollected") {
+      return { ...k, value: formatRs(tuitionOnlyCollected), rawValue: tuitionOnlyCollected };
+    }
+    if (k.key === "headsCollected") {
+      return { ...k, value: formatRs(headsTotal), rawValue: headsTotal };
+    }
+    if (k.key === "lateFeeCollected") {
+      return { ...k, value: formatRs(lateFeeTotal), rawValue: lateFeeTotal };
+    }
+    if (k.key === "collected") {
+      return { ...k, value: formatRs(totalCollected), rawValue: totalCollected };
+    }
+    return k;
+  });
+
+  return {
+    ...rawPayload,
+    secondaryTables: [],
+    rows: formattedRows,
+    charts,
+    totalsRow,
+    kpis,
+    rawExtra: {
+      ...rawPayload.rawExtra,
+      filterOptions: {
+        ...(rawPayload.rawExtra?.filterOptions || {}),
+        feeHeadId: processedOpts,
+      },
+    },
+  };
+}
+
 /**
  * Unified Concordia ERP Report Engine view reproducing the sample report book layout:
  * - Primary Theme & White header with Concordia branding & report purpose
@@ -341,12 +549,20 @@ export const ReportEngineView = ({
     setChildSearch("");
   }, [reportKey]);
 
-  const { data: payload, isLoading, isFetching, error, refetch } = useQuery({
+  const { data: rawPayload, isLoading, isFetching, error, refetch } = useQuery({
     queryKey: ["report-engine", reportKey, appliedFilters],
     queryFn: () => runReportQuery(reportKey, appliedFilters),
     enabled: Boolean(reportKey),
     keepPreviousData: false,
   });
+
+  const payload = useMemo(() => {
+    if (!rawPayload) return rawPayload;
+    if (reportKey === "fees-collection-register") {
+      return transformCollectionRegisterPayload(rawPayload, appliedFilters);
+    }
+    return rawPayload;
+  }, [reportKey, rawPayload, appliedFilters]);
 
   const schemaTypes = useMemo(() => {
     const set = new Set();
@@ -593,9 +809,54 @@ export const ReportEngineView = ({
 
   const getDynamicOptions = (f) => {
     if (Array.isArray(f.options) && f.options.length > 0) return f.options;
+    const kind = resolveFilterKind(f);
+
+    // For fee heads filter, ALWAYS use the head's predefined amount from FeeHeadsTab.jsx (not calculated ones)
+    if (kind === "feeHead") {
+      const list = [];
+      const seenNames = new Set();
+
+      // 1. Tuition Fee (always first, explicitly NO amount!)
+      list.push({ value: "tuition", label: "Tuition Fee" });
+      seenNames.add("tuition fee");
+      seenNames.add("tuition");
+
+      // 2. Head options from FeeHeadsTab (feeHeads from getFeeHeads):
+      feeHeads.forEach((h) => {
+        if (!h || !h.name) return;
+        const rawName = String(h.name).trim();
+        const lower = rawName.toLowerCase();
+        if (/tuition/i.test(lower) || /arrear/i.test(lower)) return;
+
+        const isAbsentee = /absent/i.test(lower);
+        const normalizedLabel = isAbsentee ? "Absentee Fine" : rawName;
+        const normLower = normalizedLabel.toLowerCase();
+
+        if (seenNames.has(normLower)) return;
+        seenNames.add(normLower);
+
+        // Predefined amount from FeeHeadsTab.jsx:
+        const amt = Number(h.amount) || 0;
+        list.push({
+          value: isAbsentee ? "absentee" : getId(h),
+          label: normalizedLabel,
+          amount: amt > 0 ? `Rs ${amt.toLocaleString()}` : undefined,
+        });
+      });
+
+      // 3. Late Fee Fine if not in feeHeads
+      if (!seenNames.has("late fee fine") && !seenNames.has("late fee")) {
+        list.push({ value: "late_fee", label: "Late Fee Fine" });
+      }
+
+      return list;
+    }
+
     const extraOpts = payload?.rawExtra?.filterOptions?.[f.key];
-    if (Array.isArray(extraOpts)) return extraOpts;
-    switch (resolveFilterKind(f)) {
+    if (Array.isArray(extraOpts) && extraOpts.length > 0) {
+      return extraOpts;
+    }
+    switch (kind) {
       case "classSection": {
         const list = [];
         sections.forEach((sec) => {
@@ -671,9 +932,31 @@ export const ReportEngineView = ({
       }
       case "feeHead": {
         const hasTuition = feeHeads.some((h) => /tuition/i.test(h.name || ""));
-        const list = feeHeads.map((h) => ({ value: getId(h), label: h.name }));
+        let hasAbsentee = false;
+        const list = [];
+        feeHeads.forEach((h) => {
+          if (/absent/i.test(h.name)) {
+            if (!hasAbsentee) {
+              list.push({
+                value: "absentee",
+                label: "Absentee Fine",
+                amount: h.amount ? `Rs ${Number(h.amount).toLocaleString()}` : undefined,
+              });
+              hasAbsentee = true;
+            }
+            return;
+          }
+          list.push({
+            value: getId(h),
+            label: h.name,
+            amount: h.amount ? `Rs ${Number(h.amount).toLocaleString()}` : undefined,
+          });
+        });
         if (!hasTuition) {
           list.unshift({ value: "tuition", label: "Tuition Fee" });
+        }
+        if (!list.some((o) => /late[-_]?fee/i.test(o.label || o.value))) {
+          list.push({ value: "late_fee", label: "Late Fee Fine" });
         }
         return list;
       }
@@ -783,6 +1066,7 @@ export const ReportEngineView = ({
       const multiOpts = stripAllSentinelOptions(opts).map((o) => ({
         value: String(o.value),
         label: String(o.label ?? o.value),
+        amount: o.amount,
       }));
       return (
         <CheckboxMultiSelect
@@ -801,6 +1085,7 @@ export const ReportEngineView = ({
       const searchableOpts = stripAllSentinelOptions(opts).map((o) => ({
         value: String(o.value),
         label: String(o.label ?? o.value),
+        amount: o.amount,
         keywords: o.keywords || "",
       }));
       return (
@@ -829,7 +1114,14 @@ export const ReportEngineView = ({
           {!hasAllOption && <SelectItem value="all">All</SelectItem>}
           {opts.map((o) => (
             <SelectItem key={o.value} value={String(o.value)}>
-              {o.label}
+              <span className="flex items-center gap-1.5 justify-between w-full">
+                <span>{o.label}</span>
+                {o.amount ? (
+                  <span className="text-[11px] text-muted-foreground font-normal ml-1">
+                    ({o.amount})
+                  </span>
+                ) : null}
+              </span>
             </SelectItem>
           ))}
         </SelectContent>

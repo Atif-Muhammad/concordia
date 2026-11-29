@@ -2030,7 +2030,7 @@ export default function InquiryTab() {
 
       {/* Accept Inquiry Dialog */}
       <Dialog open={acceptInquiryDialog} onOpenChange={setAcceptInquiryDialog}>
-        <DialogContent className="w-[95vw] max-w-7xl max-h-[90vh] overflow-y-auto">
+        <DialogContent className="w-full sm:w-[92vw] md:w-[94vw] lg:w-[95vw] xl:w-[96vw] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Accept Inquiry - Create Student</DialogTitle>
           </DialogHeader>

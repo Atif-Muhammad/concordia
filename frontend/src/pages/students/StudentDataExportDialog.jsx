@@ -56,7 +56,8 @@ const STUDENT_EXPORT_FIELDS = [
   'presentAddress', 'admissionDate', 'admissionFormNumber', 'sessionId', 'session',
   'programId', 'classId', 'sectionId', 'status', 'passedOut', 'previousBoardName',
   'previousBoardRollNumber', 'obtainedMarks', 'totalMarks', 'tuitionFee',
-  'numberOfInstallments', 'lateFeeFine', 'installments'
+  'numberOfInstallments', 'lateFeeFine', 'installments',
+  'isScholarship100', 'scholarshipAuthority', 'scholarshipAuthorityOther', 'scholarshipStaffName'
 ].join(' ');
 
 export const StudentDataExportDialog = ({
@@ -94,27 +95,23 @@ export const StudentDataExportDialog = ({
   const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [isExportingPrint, setIsExportingPrint] = useState(false);
 
-  // Sync initial filters when opened
+  // Sync initial filters only when dialog opens
+  const prevOpenRef = React.useRef(false);
   useEffect(() => {
-    if (open) {
-      setFilterPrograms(initialFilters.filterProgram && initialFilters.filterProgram !== "all" ? [initialFilters.filterProgram] : []);
-      setFilterClasses(initialFilters.filterClass && initialFilters.filterClass !== "all" ? [initialFilters.filterClass] : []);
-      setFilterSections(initialFilters.filterSection && initialFilters.filterSection !== "all" ? [initialFilters.filterSection] : []);
-      setFilterGender(initialFilters.gender || "all");
-      const initSess = initialFilters.filterSessionId && initialFilters.filterSessionId !== "all"
+    if (open && !prevOpenRef.current) {
+      setFilterPrograms(initialFilters?.filterProgram && initialFilters.filterProgram !== "all" ? [initialFilters.filterProgram] : []);
+      setFilterClasses(initialFilters?.filterClass && initialFilters.filterClass !== "all" ? [initialFilters.filterClass] : []);
+      setFilterSections(initialFilters?.filterSection && initialFilters.filterSection !== "all" ? [initialFilters.filterSection] : []);
+      setFilterGender(initialFilters?.gender || "all");
+      const initSess = initialFilters?.filterSessionId && initialFilters.filterSessionId !== "all"
         ? initialFilters.filterSessionId
         : (activeSessionId || "all");
       setFilterSessionId(initSess);
-      setFilterStatus(initialFilters.status || status || "ACTIVE");
-      setSearchQuery(initialFilters.searchQuery || "");
+      setFilterStatus(initialFilters?.status || status || "ACTIVE");
+      setSearchQuery(initialFilters?.searchQuery || "");
     }
-  }, [open, initialFilters, status, activeSessionId]);
-
-  useEffect(() => {
-    if (open && (filterSessionId === "all" || !filterSessionId) && activeSessionId && (!initialFilters.filterSessionId || initialFilters.filterSessionId === "all")) {
-      setFilterSessionId(activeSessionId);
-    }
-  }, [open, activeSessionId, initialFilters.filterSessionId, filterSessionId]);
+    prevOpenRef.current = open;
+  }, [open, activeSessionId, status]);
 
   // Dependent dropdowns
   const availableClasses = useMemo(() => {
@@ -257,6 +254,7 @@ export const StudentDataExportDialog = ({
         const amount = Number(inst.amount ?? inst.basePayable ?? 0);
         const paid = Number(inst.paidAmount ?? 0);
         const pending = studentActive ? Number(inst.pendingAmount != null ? inst.pendingAmount : Math.max(0, amount - paid)) : 0;
+        const discount = Number(inst.discount || inst.discountAmount || 0);
         const instStatus = inst.status || (paid >= amount && amount > 0 ? "PAID" : paid > 0 ? "PARTIAL" : "PENDING");
         return {
           installmentNumber: inst.installmentNumber || instIdx + 1,
@@ -265,6 +263,7 @@ export const StudentDataExportDialog = ({
           amount,
           paidAmount: paid,
           pendingAmount: pending,
+          discount,
           status: instStatus,
         };
       });
@@ -279,6 +278,23 @@ export const StudentDataExportDialog = ({
           ? installments.reduce((sum, i) => sum + i.pendingAmount, 0)
           : Math.max(0, totalTuition - totalPaid))
         : 0;
+
+      const isScholarship = Boolean(student.isScholarship100);
+      const scholarshipAuthority =
+        student.scholarshipAuthority ||
+        student.scholarshipAuthorityOther ||
+        student.scholarshipStaffName ||
+        "";
+      const installmentDiscountSum = installments.reduce(
+        (sum, i) => sum + Number(i.discount || 0),
+        0
+      );
+      const studentDiscount = isScholarship
+        ? totalTuition
+        : installmentDiscountSum > 0
+        ? installmentDiscountSum
+        : Number(student.discount || 0);
+      const hasDiscount = !isScholarship && studentDiscount > 0;
 
       return {
         ...student,
@@ -297,38 +313,63 @@ export const StudentDataExportDialog = ({
         totalTuition,
         totalPaid,
         totalPending,
-        feePlanStatus:
-          totalPending <= 0 && totalTuition > 0
-            ? "Fully Paid"
-            : totalPaid > 0
-            ? "Partially Paid"
-            : totalTuition > 0
-            ? "Pending"
-            : "No Plan Set",
+        isScholarship,
+        scholarshipAuthority,
+        studentDiscount,
+        hasDiscount,
+        feePlanStatus: isScholarship
+          ? "100% Scholarship"
+          : hasDiscount
+          ? "Discounted"
+          : totalPending <= 0 && totalTuition > 0
+          ? "Fully Paid"
+          : totalPaid > 0
+          ? "Partially Paid"
+          : totalTuition > 0
+          ? "Pending"
+          : "No Plan Set",
       };
     });
 
-    // Client-side multi-select filtering (when >1 selected, API fetches all)
+    // Client-side filtering across all selected filters for instantaneous and accurate updates
     return mapped.filter((s) => {
-      if (filterPrograms.length > 1) {
+      if (filterPrograms.length > 0) {
         const progId = extractId(s.programId || s.program);
         if (!filterPrograms.includes(progId)) return false;
       }
-      if (filterClasses.length > 1) {
+      if (filterClasses.length > 0) {
         const clsId = extractId(s.classId || s.class);
         if (!filterClasses.includes(clsId)) return false;
       }
-      if (filterSections.length > 1) {
+      if (filterSections.length > 0) {
         const secId = extractId(s.sectionId || s.section);
         if (!filterSections.includes(secId)) return false;
       }
+      if (filterGender && filterGender !== "all") {
+        if (String(s.gender || "").toLowerCase() !== filterGender.toLowerCase()) return false;
+      }
+      if (filterStatus && filterStatus !== "all") {
+        if (String(s.status || "ACTIVE").toUpperCase() !== filterStatus.toUpperCase()) return false;
+      }
       if (filterSessionId && filterSessionId !== "all") {
         const sessId = extractId(s.sessionId || s.session);
-        if (sessId && sessId !== filterSessionId) return false;
+        const matchAcademic = Array.isArray(s.academicRecords) && s.academicRecords.some((r) => extractId(r.sessionId || r.session) === filterSessionId);
+        if (sessId !== filterSessionId && !matchAcademic) return false;
+      }
+      if (searchQuery && searchQuery.trim()) {
+        const q = searchQuery.trim().toLowerCase();
+        const match =
+          (s.fullName && s.fullName.toLowerCase().includes(q)) ||
+          (s.fatherName && s.fatherName.toLowerCase().includes(q)) ||
+          (s.rollNo && s.rollNo.toLowerCase().includes(q)) ||
+          (s.admissionFormNumber && String(s.admissionFormNumber).toLowerCase().includes(q)) ||
+          (s.studentCnic && s.studentCnic.toLowerCase().includes(q)) ||
+          (s.parentOrGuardianPhone && s.parentOrGuardianPhone.toLowerCase().includes(q));
+        if (!match) return false;
       }
       return true;
     });
-  }, [studentsResponse, programData, classesData, sectionsData, academicSessions, filterPrograms, filterClasses, filterSections, filterSessionId]);
+  }, [studentsResponse, programData, classesData, sectionsData, academicSessions, filterPrograms, filterClasses, filterSections, filterSessionId, filterGender, filterStatus, searchQuery]);
 
   // Overall statistics for preview and report
   const metrics = useMemo(() => {
@@ -340,6 +381,10 @@ export const StudentDataExportDialog = ({
     const totalPaid = studentsList.reduce((sum, s) => sum + s.totalPaid, 0);
     const totalPending = studentsList.reduce((sum, s) => sum + s.totalPending, 0);
     const totalInstallments = studentsList.reduce((sum, s) => sum + s.installmentCount, 0);
+    const totalDiscountAmount = studentsList.reduce((sum, s) => sum + Number(s.studentDiscount || 0), 0);
+    const scholarshipCount = studentsList.filter((s) => s.isScholarship).length;
+    const discountCount = studentsList.filter((s) => s.hasDiscount).length;
+    const discountScholarshipTotal = scholarshipCount + discountCount;
 
     return {
       total,
@@ -350,6 +395,10 @@ export const StudentDataExportDialog = ({
       totalPaid,
       totalPending,
       totalInstallments,
+      totalDiscountAmount,
+      scholarshipCount,
+      discountCount,
+      discountScholarshipTotal,
     };
   }, [studentsList]);
 
@@ -414,6 +463,11 @@ export const StudentDataExportDialog = ({
         "Marks Obtained": s.obtainedMarks != null ? s.obtainedMarks : "—",
         "Total Marks": s.totalMarks != null ? s.totalMarks : "—",
         "Total Package Fee (PKR)": s.totalTuition,
+        "Scholarship / Discount": s.isScholarship
+          ? `100% Scholarship${s.scholarshipAuthority ? ` (${s.scholarshipAuthority})` : ""}`
+          : s.hasDiscount
+          ? `Discount PKR ${formatAmountSafe(s.studentDiscount)}`
+          : "None",
         "Installments Count": s.installmentCount,
         "Total Paid (PKR)": s.totalPaid,
         "Total Pending (PKR)": s.totalPending,
@@ -449,6 +503,7 @@ export const StudentDataExportDialog = ({
         "Marks Obtained": "",
         "Total Marks": "",
         "Total Package Fee (PKR)": metrics.totalTuition,
+        "Scholarship / Discount": `PKR ${formatAmountSafe(metrics.totalDiscountAmount)} (${metrics.scholarshipCount} Schol • ${metrics.discountCount} Disc)`,
         "Installments Count": metrics.totalInstallments,
         "Total Paid (PKR)": metrics.totalPaid,
         "Total Pending (PKR)": metrics.totalPending,
@@ -484,6 +539,7 @@ export const StudentDataExportDialog = ({
         { wch: 14 }, // Obtained Marks
         { wch: 14 }, // Total Marks
         { wch: 22 }, // Total Package Fee
+        { wch: 22 }, // Scholarship / Discount
         { wch: 18 }, // Installments Count
         { wch: 18 }, // Total Paid
         { wch: 18 }, // Total Pending
@@ -510,9 +566,10 @@ export const StudentDataExportDialog = ({
               "Month / Term": inst.month,
               "Due Date": inst.dueDate,
               "Installment Amount (PKR)": inst.amount,
+              "Discount (PKR)": s.isScholarship ? inst.amount : (inst.discount || 0),
               "Paid Amount (PKR)": inst.paidAmount,
               "Pending Amount (PKR)": inst.pendingAmount,
-              "Status": inst.status,
+              "Status": s.isScholarship ? "100% SCHOLARSHIP" : inst.status,
             });
           }
         } else {
@@ -528,6 +585,7 @@ export const StudentDataExportDialog = ({
             "Month / Term": "No Plan Configured",
             "Due Date": "—",
             "Installment Amount (PKR)": s.totalTuition,
+            "Discount (PKR)": s.isScholarship ? s.totalTuition : (s.studentDiscount || 0),
             "Paid Amount (PKR)": s.totalPaid,
             "Pending Amount (PKR)": s.totalPending,
             "Status": s.feePlanStatus,
@@ -548,6 +606,7 @@ export const StudentDataExportDialog = ({
           "Month / Term": "",
           "Due Date": "",
           "Installment Amount (PKR)": metrics.totalTuition,
+          "Discount (PKR)": metrics.totalDiscountAmount,
           "Paid Amount (PKR)": metrics.totalPaid,
           "Pending Amount (PKR)": metrics.totalPending,
           "Status": "",
@@ -566,6 +625,7 @@ export const StudentDataExportDialog = ({
           { wch: 16 }, // Month
           { wch: 14 }, // Due Date
           { wch: 24 }, // Installment Amount
+          { wch: 20 }, // Discount
           { wch: 18 }, // Paid Amount
           { wch: 20 }, // Pending Amount
           { wch: 14 }, // Status
@@ -656,10 +716,10 @@ export const StudentDataExportDialog = ({
               ? s.installments
                   .map(
                     (inst) => `
-                <div style="display: inline-block; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 4px; padding: 2px 6px; margin: 2px 3px 2px 0; font-size: 9px; line-height: 1.2;">
+                <div style="display: inline-block; background: ${s.isScholarship ? "#faf5ff" : "#ffffff"}; border: 1px solid ${s.isScholarship ? "#d8b4fe" : "#cbd5e1"}; border-radius: 4px; padding: 2px 6px; margin: 2px 3px 2px 0; font-size: 9px; line-height: 1.2;">
                   <span style="font-weight: 700; color: #1e293b;">#${inst.installmentNumber} (${inst.month}):</span>
                   <span style="color: #334155;">PKR ${formatAmountSafe(inst.amount)}</span> |
-                  <span style="color: ${inst.status === "PAID" ? "#16a34a" : "#dc2626"}; font-weight: 600;">${inst.status}</span>
+                  <span style="color: ${s.isScholarship ? "#7e22ce" : inst.status === "PAID" ? "#16a34a" : "#dc2626"}; font-weight: 600;">${s.isScholarship ? "100% SCHOLARSHIP" : inst.status}</span>
                 </div>
               `
                   )
@@ -687,8 +747,7 @@ export const StudentDataExportDialog = ({
               <td style="padding: 6px 8px; font-size: 10px;">
                 <div style="display: flex; justify-content: space-between; margin-bottom: 4px; font-size: 9.5px;">
                   <span><strong>Total:</strong> PKR ${formatAmountSafe(s.totalTuition)}</span>
-                  <span><strong>Paid:</strong> <span style="color: #16a34a;">PKR ${formatAmountSafe(s.totalPaid)}</span></span>
-                  <span><strong>Pending:</strong> <span style="color: #dc2626;">PKR ${formatAmountSafe(s.totalPending)}</span></span>
+                  ${s.isScholarship ? `<span style="color: #7e22ce; font-weight: 700;">100% Scholarship${s.scholarshipAuthority ? ` (${s.scholarshipAuthority})` : ''}</span>` : s.hasDiscount ? `<span style="color: #2563eb; font-weight: 600;">Disc: PKR ${formatAmountSafe(s.studentDiscount)}</span><span><strong>Paid:</strong> <span style="color: #16a34a;">PKR ${formatAmountSafe(s.totalPaid)}</span></span><span><strong>Pending:</strong> <span style="color: #dc2626;">PKR ${formatAmountSafe(s.totalPending)}</span></span>` : `<span><strong>Paid:</strong> <span style="color: #16a34a;">PKR ${formatAmountSafe(s.totalPaid)}</span></span><span><strong>Pending:</strong> <span style="color: #dc2626;">PKR ${formatAmountSafe(s.totalPending)}</span></span>`}
                 </div>
                 <div>${installmentCells}</div>
               </td>
@@ -904,6 +963,7 @@ export const StudentDataExportDialog = ({
               <div class="table-summary-bar">
                 <div class="summary-item">Total Students: <strong>${metrics.total}</strong> (Male: <strong>${metrics.male}</strong>, Female: <strong>${metrics.female}</strong>)</div>
                 <div class="summary-item">Total Package Fee: <strong>PKR ${formatAmountSafe(metrics.totalTuition)}</strong></div>
+                <div class="summary-item">Discount / Scholarship: <strong>PKR ${formatAmountSafe(metrics.totalDiscountAmount)}</strong> (${metrics.scholarshipCount} Schol &bull; ${metrics.discountCount} Disc)</div>
                 <div class="summary-item">Total Fee Paid: <strong>PKR ${formatAmountSafe(metrics.totalPaid)}</strong></div>
                 <div class="summary-item">Total Fee Pending: <strong>PKR ${formatAmountSafe(metrics.totalPending)}</strong></div>
               </div>
@@ -1146,35 +1206,46 @@ export const StudentDataExportDialog = ({
         </div>
 
         {/* KPI Summary Header */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2 flex-shrink-0">
-          <Card className="bg-primary/5 border-primary/20 p-1.5 text-center shadow-none">
+        <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2 flex-shrink-0">
+          <Card className="bg-primary/5 border-primary/20 p-1.5 text-center shadow-none flex flex-col justify-center">
             <div className="text-[10px] uppercase font-bold text-muted-foreground tracking-wider">Students</div>
             <div className="text-sm font-extrabold text-primary flex items-center justify-center gap-1">
               <Users className="w-3.5 h-3.5" />
               {metrics.total}
             </div>
           </Card>
-          <Card className="bg-blue-50/50 border-blue-200 dark:bg-blue-950/20 dark:border-blue-900 p-1.5 text-center shadow-none">
+          <Card className="bg-blue-50/50 border-blue-200 dark:bg-blue-950/20 dark:border-blue-900 p-1.5 text-center shadow-none flex flex-col justify-center">
             <div className="text-[10px] uppercase font-bold text-muted-foreground tracking-wider">Male</div>
             <div className="text-sm font-extrabold text-blue-700 dark:text-blue-400">{metrics.male}</div>
           </Card>
-          <Card className="bg-pink-50/50 border-pink-200 dark:bg-pink-950/20 dark:border-pink-900 p-1.5 text-center shadow-none">
+          <Card className="bg-pink-50/50 border-pink-200 dark:bg-pink-950/20 dark:border-pink-900 p-1.5 text-center shadow-none flex flex-col justify-center">
             <div className="text-[10px] uppercase font-bold text-muted-foreground tracking-wider">Female</div>
             <div className="text-sm font-extrabold text-pink-700 dark:text-pink-400">{metrics.female}</div>
           </Card>
-          <Card className="bg-slate-50 border-slate-200 dark:bg-slate-900 dark:border-slate-800 p-1.5 text-center shadow-none">
+          <Card className="bg-slate-50 border-slate-200 dark:bg-slate-900 dark:border-slate-800 p-1.5 text-center shadow-none flex flex-col justify-center">
             <div className="text-[10px] uppercase font-bold text-muted-foreground tracking-wider">Total Fee</div>
             <div className="text-sm font-extrabold text-slate-800 dark:text-slate-200">
               PKR {formatAmountSafe(metrics.totalTuition)}
             </div>
           </Card>
-          <Card className="bg-emerald-50/60 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-900 p-1.5 text-center shadow-none">
+          <Card className="bg-purple-50/60 border-purple-200 dark:bg-purple-950/20 dark:border-purple-900 p-1.5 text-center shadow-none flex flex-col justify-center">
+            <div className="text-[10px] uppercase font-bold text-purple-700 dark:text-purple-400 tracking-wider truncate">
+              Discount / Schol.
+            </div>
+            <div className="text-sm font-extrabold text-purple-700 dark:text-purple-400">
+              PKR {formatAmountSafe(metrics.totalDiscountAmount)}
+            </div>
+            <div className="text-[9px] text-muted-foreground font-medium truncate">
+              {metrics.scholarshipCount} Schol • {metrics.discountCount} Disc
+            </div>
+          </Card>
+          <Card className="bg-emerald-50/60 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-900 p-1.5 text-center shadow-none flex flex-col justify-center">
             <div className="text-[10px] uppercase font-bold text-emerald-700 dark:text-emerald-400 tracking-wider">Total Paid</div>
             <div className="text-sm font-extrabold text-emerald-600 dark:text-emerald-400">
               PKR {formatAmountSafe(metrics.totalPaid)}
             </div>
           </Card>
-          <Card className="bg-rose-50/60 border-rose-200 dark:bg-rose-950/20 dark:border-rose-900 p-1.5 text-center shadow-none">
+          <Card className="bg-rose-50/60 border-rose-200 dark:bg-rose-950/20 dark:border-rose-900 p-1.5 text-center shadow-none flex flex-col justify-center">
             <div className="text-[10px] uppercase font-bold text-rose-700 dark:text-rose-400 tracking-wider">Total Pending</div>
             <div className="text-sm font-extrabold text-rose-600 dark:text-rose-400">
               PKR {formatAmountSafe(metrics.totalPending)}
@@ -1263,7 +1334,26 @@ export const StudentDataExportDialog = ({
                             <span className="text-[11px] text-muted-foreground">
                               ({student.installmentCount} {student.installmentCount === 1 ? "Installment" : "Installments"})
                             </span>
-                            {student.totalPending <= 0 && student.totalTuition > 0 ? (
+                            {student.isScholarship ? (
+                              <Badge variant="outline" className="bg-purple-50 text-purple-700 border-purple-300 text-[9px] h-4 font-semibold">
+                                100% Scholarship{student.scholarshipAuthority ? ` • ${student.scholarshipAuthority}` : ""}
+                              </Badge>
+                            ) : student.hasDiscount ? (
+                              <>
+                                <Badge variant="outline" className="bg-blue-50 text-blue-700 border-blue-300 text-[9px] h-4 font-semibold">
+                                  Disc: PKR {formatAmountSafe(student.studentDiscount)}
+                                </Badge>
+                                {student.totalPending <= 0 && student.totalTuition > 0 ? (
+                                  <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-300 text-[9px] h-4">
+                                    Paid
+                                  </Badge>
+                                ) : student.totalPaid > 0 ? (
+                                  <Badge variant="outline" className="bg-amber-50 text-amber-700 border-amber-300 text-[9px] h-4">
+                                    Partial
+                                  </Badge>
+                                ) : null}
+                              </>
+                            ) : student.totalPending <= 0 && student.totalTuition > 0 ? (
                               <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-300 text-[9px] h-4">
                                 Paid
                               </Badge>
@@ -1281,7 +1371,9 @@ export const StudentDataExportDialog = ({
                                 <span
                                   key={iIdx}
                                   className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border ${
-                                    inst.status === "PAID"
+                                    student.isScholarship
+                                      ? "bg-purple-50/80 border-purple-200 text-purple-800"
+                                      : inst.status === "PAID"
                                       ? "bg-emerald-50/80 border-emerald-200 text-emerald-800"
                                       : inst.status === "PARTIAL"
                                       ? "bg-amber-50/80 border-amber-200 text-amber-800"
@@ -1290,6 +1382,11 @@ export const StudentDataExportDialog = ({
                                 >
                                   <span className="font-semibold">#{inst.installmentNumber}:</span>
                                   <span>PKR {formatAmountSafe(inst.amount)}</span>
+                                  {student.isScholarship ? (
+                                    <span className="text-[9px] font-semibold text-purple-600">(100% Schol.)</span>
+                                  ) : inst.discount > 0 ? (
+                                    <span className="text-[9px] font-semibold text-blue-600">(-PKR {formatAmountSafe(inst.discount)})</span>
+                                  ) : null}
                                 </span>
                               ))}
                             </div>

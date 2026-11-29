@@ -157,6 +157,7 @@ async function getInstitutionMeta(reqUser, sessionLabel = '') {
 function buildReportEnvelope({
   def,
   meta,
+  tableTitle = null,
   selectedFilters = [],
   kpis = [],
   columns = [],
@@ -166,6 +167,7 @@ function buildReportEnvelope({
   charts = [],
   insight = { severity: 'info', message: '' },
   rawExtra = null,
+  studentProfile = null,
 }) {
   return {
     meta,
@@ -181,6 +183,8 @@ function buildReportEnvelope({
       inlineActions: def.inlineActions || [],
       signatures: def.signatures || null,
     },
+    tableTitle: tableTitle || null,
+    studentProfile: studentProfile || rawExtra?.studentProfile || null,
     kpis: kpis.slice(0, 4),
     columns,
     rows,

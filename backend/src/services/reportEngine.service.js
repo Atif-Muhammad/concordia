@@ -114,6 +114,7 @@ class ReportEngineService {
     return buildReportEnvelope({
       def,
       meta,
+      tableTitle: result.tableTitle || null,
       selectedFilters: result.selectedFilters || [],
       kpis: result.kpis || [],
       columns: result.columns || [],
@@ -123,6 +124,7 @@ class ReportEngineService {
       charts: result.charts || [],
       insight: result.insight || { severity: 'info', message: '' },
       rawExtra: result.rawExtra || null,
+      studentProfile: result.studentProfile || null,
     });
   }
 

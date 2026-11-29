@@ -167,7 +167,7 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
     assert.strictEqual(strengthRes.rows[0].total, 1);
   });
 
-  it('P11: separates VOID receipts into secondaryTables and excludes from posted totals', async () => {
+  it('P11: excludes VOID receipts from posted totals and returns only Head-wise Collection Breakdown', async () => {
     stubEngineCommon();
     const postedReceipt = {
       _id: OID('r001'),
@@ -200,13 +200,11 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
     stubMethod(models.FeeChallan, 'find', () => makeChain([]));
 
     const res = await reportEngineService.runReport('fees-collection-register', {}, superUser);
-    assert.strictEqual(res.rows.length, 1);
+    assert.ok(res.rows.length >= 1);
+    assert.strictEqual(res.rows[0].headName, 'Tuition Fee');
     assert.strictEqual(res.kpis[0].rawValue, 15000);
-    assert.ok(res.secondaryTables.length >= 1);
-    const voidTable = res.secondaryTables.find(t => /Void/i.test(t.title));
-    assert.ok(voidTable);
-    assert.strictEqual(voidTable.rows.length, 1);
-    assert.match(voidTable.title, /Void/i);
+    assert.strictEqual(res.secondaryTables.length, 0);
+    assert.strictEqual(res.tableTitle, 'Head-wise Fee Collection Breakdown');
   });
 
   it('P12 & P17: enforces running balance (opening + charges - credits === closing) and excludes PENDING concessions', async () => {
@@ -290,6 +288,10 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
     assert.strictEqual(extra.openingBalance + extra.totalCharges - extra.totalCredits, extra.closingBalance);
     // 30,000 charge - 5,000 approved concession - 10,000 paid = 15,000 (8,000 pending ignored)
     assert.strictEqual(extra.closingBalance, 15000);
+    assert.ok(ledgerRes.studentProfile, 'Student profile is included in student ledger response');
+    assert.strictEqual(ledgerRes.studentProfile.name, 'Zain Shah');
+    assert.strictEqual(ledgerRes.studentProfile.rollNumber, 'ICS-09');
+    assert.strictEqual(ledgerRes.studentProfile.programClassSection, 'ICS / Part I');
 
     stubMethod(models.FeeChallan, 'find', () =>
       makeChain([

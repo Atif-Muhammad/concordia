@@ -40,7 +40,7 @@ export const StudentFormDialog = ({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[95vw] sm:max-w-4xl max-h-[90vh] flex flex-col p-2.5 sm:p-4 overflow-hidden">
+      <DialogContent className="w-full sm:w-[92vw] md:w-[94vw] lg:w-[95vw] xl:w-[96vw] flex flex-col p-2.5 sm:p-4 overflow-hidden">
         <DialogHeader className="shrink-0 pb-2 border-b">
           <DialogTitle>{editingStudent || isLoading ? "Edit" : "Add"} Student</DialogTitle>
           <DialogDescription>

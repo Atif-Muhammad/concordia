@@ -1501,15 +1501,19 @@ class StudentService {
         .map(o => new mongoose.Types.ObjectId(o));
       if (officerIds.length > 0) {
         const matchedStudents = await Student.find({ assignedOfficerId: { $in: officerIds } })
-          .select('inquiryId')
+          .select('inquiryId parentOrGuardianPhone studentCnic')
           .lean();
         const studentInqIds = matchedStudents.map(s => s.inquiryId).filter(Boolean);
+        const studentPhones = matchedStudents.map(s => s.parentOrGuardianPhone).filter(Boolean);
+        const studentCnics = matchedStudents.map(s => s.studentCnic).filter(Boolean);
 
         inquiryQuery.$and = inquiryQuery.$and || [];
         inquiryQuery.$and.push({
           $or: [
             { assignedOfficerId: { $in: officerIds } },
             ...(studentInqIds.length > 0 ? [{ _id: { $in: studentInqIds } }] : []),
+            ...(studentPhones.length > 0 ? [{ contactNumber: { $in: studentPhones } }] : []),
+            ...(studentCnics.length > 0 ? [{ studentCnic: { $in: studentCnics } }] : []),
           ],
         });
       }
@@ -1678,7 +1682,7 @@ class StudentService {
         prospectusReceipt: inq.prospectusReceipt || '—',
         inquiryStatus: inq.status || 'NEW',
         assignedOfficerId: inq.assignedOfficerId?._id?.toString() || inq.assignedOfficerId?.toString() || student?.assignedOfficerId?._id?.toString() || student?.assignedOfficerId?.toString() || null,
-        assignedOfficerName: inq.assignedOfficerId?.name || inq.assignedOfficerName || student?.assignedOfficerName || '—',
+        assignedOfficerName: inq.assignedOfficerId?.name || inq.assignedOfficerName || student?.assignedOfficerId?.name || student?.assignedOfficerName || '—',
         isConverted,
         conversionStatus,
         daysToConversion,
@@ -1736,6 +1740,20 @@ class StudentService {
     }
     const availableInquiryTypes = Array.from(typeMap.values()).sort();
 
+    // Available officers from records
+    const officerMap = new Map();
+    for (const r of allRecords) {
+      if (r.assignedOfficerId && r.assignedOfficerName && r.assignedOfficerName !== '—') {
+        if (!officerMap.has(r.assignedOfficerId)) {
+          officerMap.set(r.assignedOfficerId, {
+            value: r.assignedOfficerId,
+            label: r.assignedOfficerName,
+          });
+        }
+      }
+    }
+    const availableOfficers = Array.from(officerMap.values());
+
     const totalInquiries = allRecords.length;
     const conversionRate = totalInquiries > 0 ? Number(((convertedCount / totalInquiries) * 100).toFixed(1)) : 0;
 
@@ -1748,6 +1766,7 @@ class StudentService {
       prospectusSoldCount,
       totalProspectusRevenue,
       availableInquiryTypes,
+      availableOfficers,
       displayCount: filteredRecords.length,
     };
 

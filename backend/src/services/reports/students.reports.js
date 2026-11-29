@@ -88,9 +88,9 @@ function resolveStatusFilter(rawStatus, defaultActive = true) {
     .map((v) => v.trim().toUpperCase())
     .filter(Boolean);
   if (values.length === 0) {
-    return { cond: defaultActive ? ACTIVE_STUDENT_FILTER : null, label: defaultActive ? 'ACTIVE (Default)' : 'ALL', isDefaultActive: defaultActive };
+    return { cond: defaultActive ? ACTIVE_STUDENT_FILTER : null, label: defaultActive ? 'ACTIVE (Default)' : 'All Statuses', isDefaultActive: defaultActive };
   }
-  if (values.includes('ALL')) return { cond: null, label: 'ALL', isDefaultActive: false };
+  if (values.includes('ALL')) return { cond: null, label: 'All Statuses', isDefaultActive: false };
   if (values.length === 1 && values[0] === 'ACTIVE') return { cond: ACTIVE_STUDENT_FILTER, label: 'ACTIVE', isDefaultActive: false };
   const statusOr = [];
   if (values.includes('ACTIVE')) statusOr.push(ACTIVE_STUDENT_FILTER);
@@ -242,7 +242,7 @@ async function runMasterRegister(query = {}, ctxOrUser = null) {
     andConds.push(genderCond);
   }
 
-  const { cond: statusCond, label: statusLabel, isDefaultActive } = resolveStatusFilter(query.status, true);
+  const { cond: statusCond, label: statusLabel, isDefaultActive } = resolveStatusFilter(query.status, false);
   if (statusCond) andConds.push(statusCond);
 
   const canReadPrivate = canViewPrivateData(permCtx, 'Students', 'records', 'read');
@@ -270,6 +270,7 @@ async function runMasterRegister(query = {}, ctxOrUser = null) {
       .populate('programId', 'name')
       .populate('classId', 'name')
       .populate('sectionId', 'name')
+      .populate('scholarshipStaffId', 'name staffId')
       .sort({ rollNumber: 1, fName: 1 })
       .lean(),
     resolveSelectedStudentFilters(query, {
@@ -322,6 +323,16 @@ async function runMasterRegister(query = {}, ctxOrUser = null) {
     const secName = s.sectionId?.name || 'Unassigned';
     const comboProgClassSec = [pName, cName, secName].filter((v) => v && v !== '—').join(' - ') || '—';
 
+    const authVal = s.scholarshipAuthority === 'Others' && s.scholarshipAuthorityOther
+      ? s.scholarshipAuthorityOther
+      : (s.scholarshipAuthority || '');
+    const staffVal = s.scholarshipStaffName || (s.scholarshipStaffId?.name ? `${s.scholarshipStaffId.name}${s.scholarshipStaffId.staffId ? ` (${s.scholarshipStaffId.staffId})` : ''}` : '');
+
+    const referralParts = [];
+    if (staffVal) referralParts.push(`Staff: ${staffVal}`);
+    if (authVal) referralParts.push(`Auth: ${authVal}`);
+    const referral = referralParts.length > 0 ? referralParts.join('\n') : '—';
+
     return {
       id: String(s._id),
       studentInfo: `${sName}\nRoll #: ${roll} • S/O: ${father}`,
@@ -334,6 +345,7 @@ async function runMasterRegister(query = {}, ctxOrUser = null) {
       sectionName: secName,
       decidedPackage: formatRs(s.tuitionFee || 0),
       tuitionFee: s.tuitionFee || 0,
+      referral,
       gender: g || '—',
       guardianPhone: canReadPrivate
         ? (s.parentOrGuardianPhone || '—')
@@ -344,7 +356,7 @@ async function runMasterRegister(query = {}, ctxOrUser = null) {
     };
   });
 
-  const firstKpiLabel = isDefaultActive || statusLabel === 'ACTIVE' ? 'Active students' : 'Matching students';
+  const firstKpiLabel = statusLabel === 'ALL' || statusLabel === 'All Statuses' ? 'All students' : isDefaultActive || statusLabel === 'ACTIVE' ? 'Active students' : 'Matching students';
   const activeCount = isDefaultActive || statusLabel === 'ACTIVE'
     ? rows.length
     : (statusCounts.ACTIVE || statusCounts.Active || 0);
@@ -375,6 +387,7 @@ async function runMasterRegister(query = {}, ctxOrUser = null) {
       { key: 'studentInfo', label: 'Student / Roll # / Father' },
       { key: 'programClassSection', label: 'Program / Class / Section' },
       { key: 'decidedPackage', label: 'Decided package', align: 'right' },
+      { key: 'referral', label: 'Referral' },
       { key: 'gender', label: 'Gender' },
       { key: 'guardianPhone', label: 'Guardian phone' },
       { key: 'status', label: 'Status' },
@@ -609,9 +622,22 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
     };
   }
 
+  const progName = student.programId?.name || '';
+  const clsName = student.classId?.name || '';
+  const secName = student.sectionId?.name || '';
+  const acadPath = progName && clsName && secName
+    ? `${progName}--${clsName}-${secName}`
+    : progName && clsName
+    ? `${progName}--${clsName}`
+    : [progName, clsName, secName].filter(Boolean).join('-');
+  const fatherName = student.fatherOrguardian || student.fatherName || '';
+  const studentName = fullName(student);
+  const nameWithFather = fatherName ? `${studentName}/${fatherName}` : studentName;
+  const rollPrefix = student.rollNumber ? `${student.rollNumber} -- ` : '';
+
   selectedFilters.unshift({
     label: 'Student',
-    value: `${fullName(student)} • Roll #: ${student.rollNumber || '—'} • Father: ${student.fatherOrguardian || '—'}`,
+    value: `${rollPrefix}${nameWithFather}${acadPath ? ` (${acadPath})` : ''}`,
   });
 
   const [attendanceRecs, feeChallans, extraChallans, examResults, linkedInquiry] = await Promise.all([
@@ -747,6 +773,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
         Number(c.absenteeFineAmount || 0);
       const extra = itemizedExtra > 0 ? itemizedExtra : Math.max(0, total + disc - base);
       const paid = Number(c.paidAmount || 0);
+      const remaining = Math.max(0, total - paid);
       const dueStr = c.dueDate ? formatDate(c.dueDate) : '';
       const mStr = c.month || '';
       const monthDueDate = mStr && dueStr ? `${mStr} (${dueStr})` : mStr || dueStr || '—';
@@ -760,11 +787,14 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
         discountAmountNum: disc,
         totalAmountNum: total,
         paidAmountNum: paid,
+        remainingNum: remaining,
         baseAmount: formatRs(base),
         extraAmount: formatRs(extra),
         discountAmount: formatRs(disc),
         totalAmount: formatRs(total),
         paidAmount: formatRs(paid),
+        remaining: formatRs(remaining),
+        remainingAmount: formatRs(remaining),
         status: c.status || 'PENDING',
       };
     })
@@ -778,6 +808,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
       const disc = Number(c.discount || 0);
       const total = Number(c.totalAmount ?? (base + extra - disc));
       const paid = Number(c.paidAmount || 0);
+      const remaining = Math.max(0, total - paid);
       const dueStr = c.dueDate ? formatDate(c.dueDate) : '';
       const mStr = c.month || '';
       const monthDueDate = mStr && dueStr ? `${mStr} (${dueStr})` : mStr || dueStr || '—';
@@ -791,11 +822,14 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
         discountAmountNum: disc,
         totalAmountNum: total,
         paidAmountNum: paid,
+        remainingNum: remaining,
         baseAmount: formatRs(base),
         extraAmount: formatRs(extra),
         discountAmount: formatRs(disc),
         totalAmount: formatRs(total),
         paidAmount: formatRs(paid),
+        remaining: formatRs(remaining),
+        remainingAmount: formatRs(remaining),
         status: c.status || 'PENDING',
       };
     })
@@ -809,6 +843,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
       const disc = Number(c.discount || 0);
       const total = Number(c.totalAmount ?? (base + extra - disc));
       const paid = Number(c.paidAmount || 0);
+      const remaining = Math.max(0, total - paid);
       const dueStr = c.dueDate ? formatDate(c.dueDate) : '';
       const mStr = c.month || '';
       const monthDueDate = mStr && dueStr ? `${mStr} (${dueStr})` : mStr || dueStr || '—';
@@ -822,11 +857,14 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
         discountAmountNum: disc,
         totalAmountNum: total,
         paidAmountNum: paid,
+        remainingNum: remaining,
         baseAmount: formatRs(base),
         extraAmount: formatRs(extra),
         discountAmount: formatRs(disc),
         totalAmount: formatRs(total),
         paidAmount: formatRs(paid),
+        remaining: formatRs(remaining),
+        remainingAmount: formatRs(remaining),
         status: c.status || 'PENDING',
       };
     })
@@ -838,6 +876,119 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
   const totalDiscount = combinedFeeRows.reduce((sum, r) => sum + r.discountAmountNum, 0);
   const totalFeeAmount = combinedFeeRows.reduce((sum, r) => sum + r.totalAmountNum, 0);
   const totalPaid = combinedFeeRows.reduce((sum, r) => sum + r.paidAmountNum, 0);
+  const totalRemaining = combinedFeeRows.reduce((sum, r) => sum + r.remainingNum, 0);
+
+  // Student Installment Report rows (student decided fee schedule)
+  let rawInstallments = Array.isArray(student.installments) && student.installments.length > 0 ? student.installments : [];
+  if (rawInstallments.length === 0 && Array.isArray(feeChallans) && feeChallans.length > 0) {
+    rawInstallments = feeChallans.map((c, idx) => ({
+      installmentNumber: c.installmentNumber || (idx + 1),
+      month: c.month || '—',
+      dueDate: c.dueDate,
+      amount: Number(c.basePayable ?? c.amount ?? 0),
+      paidAmount: Number(c.paidAmount || 0),
+      status: c.status || 'PENDING',
+      challanGenerated: true,
+      _matchedChallan: c,
+    }));
+  } else if (rawInstallments.length === 0 && Number(student.tuitionFee || 0) > 0) {
+    rawInstallments = [
+      {
+        installmentNumber: 1,
+        month: 'Admission Term',
+        dueDate: student.admissionDate || student.createdAt,
+        amount: Number(student.tuitionFee),
+        paidAmount: feePaid,
+        status: feePaid >= Number(student.tuitionFee) ? 'PAID' : feePaid > 0 ? 'PARTIAL' : 'PENDING',
+        challanGenerated: feeChallans.length > 0,
+      },
+    ];
+  }
+
+  const installmentRows = rawInstallments.map((inst, idx) => {
+    const instNoNum = inst.installmentNumber || (idx + 1);
+    const tuitionFeeNum = Number(inst.amount ?? inst.basePayable ?? inst.totalAmount ?? 0);
+
+    const matchedChallan =
+      inst._matchedChallan ||
+      (feeChallans || []).find((c) => {
+        if (inst._id && c.installmentId && String(c.installmentId) === String(inst._id)) return true;
+        if (inst.installmentNumber != null && c.installmentNumber != null && Number(c.installmentNumber) === Number(inst.installmentNumber)) return true;
+        if (inst.month && c.month && String(inst.month).trim().toLowerCase() === String(c.month).trim().toLowerCase()) return true;
+        return false;
+      });
+
+    const isGen = Boolean(matchedChallan || inst.challanGenerated === true || inst.challanGenerated === 'true');
+    const challanStatus = matchedChallan?.challanNo
+      ? `Generated (#${matchedChallan.challanNo})`
+      : isGen
+      ? 'Generated'
+      : 'Ungenerated';
+
+    const paidNum = Number(matchedChallan ? matchedChallan.paidAmount : inst.paidAmount) || 0;
+    const rawDiscount = Number(matchedChallan ? (matchedChallan.discountAmount ?? matchedChallan.discount) : (inst.discountAmount ?? inst.discount)) || 0;
+    const rawStatus = (matchedChallan ? matchedChallan.status : inst.status) || 'PENDING';
+    const statusStr = String(rawStatus).toUpperCase();
+
+    let discountNum = 0;
+    if (student.isScholarship100 || inst.isScholarship100 || matchedChallan?.isScholarship100) {
+      discountNum = tuitionFeeNum;
+    } else if (rawDiscount > 0) {
+      discountNum = Math.min(tuitionFeeNum, rawDiscount);
+    } else if (['PAID', 'SETTLED'].includes(statusStr) && paidNum === 0 && tuitionFeeNum > 0) {
+      discountNum = tuitionFeeNum;
+    }
+
+    const remainingNum = Math.max(0, tuitionFeeNum - discountNum - paidNum);
+
+    const st = ['PAID', 'SETTLED'].includes(statusStr)
+      ? statusStr
+      : remainingNum === 0 && tuitionFeeNum > 0
+      ? 'PAID'
+      : paidNum > 0
+      ? 'PARTIAL'
+      : statusStr;
+
+    return {
+      installmentNo: `Inst #${instNoNum}`,
+      month: inst.month || '—',
+      dueDate: inst.dueDate ? formatDate(inst.dueDate) : '—',
+      tuitionFee: formatRs(tuitionFeeNum),
+      decidedFee: formatRs(tuitionFeeNum),
+      tuitionFeeNum,
+      discountAmount: formatRs(discountNum),
+      discount: formatRs(discountNum),
+      discountNum,
+      paidAmount: formatRs(paidNum),
+      paidAmountNum: paidNum,
+      remaining: formatRs(remainingNum),
+      remainingAmount: formatRs(remainingNum),
+      remainingNum,
+      status: st,
+      challanStatus,
+    };
+  });
+
+  const totalInstallmentTuition = installmentRows.reduce((sum, r) => sum + r.tuitionFeeNum, 0);
+  const totalInstallmentDiscount = installmentRows.reduce((sum, r) => sum + r.discountNum, 0);
+  const totalInstallmentPaid = installmentRows.reduce((sum, r) => sum + r.paidAmountNum, 0);
+  const totalInstallmentRemaining = installmentRows.reduce((sum, r) => sum + r.remainingNum, 0);
+  const generatedCount = installmentRows.filter((r) => r.challanStatus.startsWith('Generated')).length;
+  const ungeneratedCount = installmentRows.length - generatedCount;
+
+  const installmentTotalsRow = {
+    installmentNo: 'Decided Fee Total',
+    month: `${installmentRows.length} installment(s)`,
+    dueDate: '—',
+    tuitionFee: formatRs(totalInstallmentTuition),
+    decidedFee: formatRs(totalInstallmentTuition),
+    discountAmount: formatRs(totalInstallmentDiscount),
+    discount: formatRs(totalInstallmentDiscount),
+    paidAmount: formatRs(totalInstallmentPaid),
+    remaining: formatRs(totalInstallmentRemaining),
+    status: totalInstallmentRemaining === 0 && (totalInstallmentTuition > 0 || totalInstallmentPaid > 0 || totalInstallmentDiscount > 0) ? 'CLEARED' : 'OUTSTANDING',
+    challanStatus: `${generatedCount} gen / ${ungeneratedCount} ungen`,
+  };
 
   // Documents breakdown
   const rawDocs = toPlainDocsMap(student.documents);
@@ -909,7 +1060,27 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
 
   const secondaryTables = [];
 
-  // 1. Fee History (Fee first, then Extra, then Boarding)
+  // 1. Installment Report (before Fee History)
+  if (installmentRows.length > 0) {
+    secondaryTables.push({
+      title: 'Installment Report',
+      columns: [
+        { key: 'installmentNo', label: 'Inst #' },
+        { key: 'month', label: 'Month' },
+        { key: 'dueDate', label: 'Due Date' },
+        { key: 'tuitionFee', label: 'Tuition Fee (Rs)', align: 'right' },
+        { key: 'discountAmount', label: 'Discount (Rs)', align: 'right' },
+        { key: 'paidAmount', label: 'Paid (Rs)', align: 'right' },
+        { key: 'remaining', label: 'Remaining (Rs)', align: 'right' },
+        { key: 'status', label: 'Status' },
+        { key: 'challanStatus', label: 'Challan Status' },
+      ],
+      rows: installmentRows,
+      totalsRow: installmentTotalsRow,
+    });
+  }
+
+  // 2. Fee History (Fee first, then Extra, then Boarding)
   if (combinedFeeRows.length > 0) {
     secondaryTables.push({
       title: 'Fee History',
@@ -922,6 +1093,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
         { key: 'discountAmount', label: 'Discount (Rs)', align: 'right' },
         { key: 'totalAmount', label: 'Total (Rs)', align: 'right' },
         { key: 'paidAmount', label: 'Paid (Rs)', align: 'right' },
+        { key: 'remaining', label: 'Remaining (Rs)', align: 'right' },
         { key: 'status', label: 'Status' },
       ],
       rows: combinedFeeRows,
@@ -934,6 +1106,8 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
         discountAmount: formatRs(totalDiscount),
         totalAmount: formatRs(totalFeeAmount),
         paidAmount: formatRs(totalPaid),
+        remaining: formatRs(totalRemaining),
+        remainingAmount: formatRs(totalRemaining),
         status: '—',
       },
     });
@@ -1372,13 +1546,16 @@ const CATALOG = [
         key: 'status',
         label: 'Status',
         type: 'select',
+        defaultValue: 'all',
         options: [
-          { value: 'ACTIVE', label: 'ACTIVE' },
-          { value: 'GRADUATED', label: 'GRADUATED' },
-          { value: 'EXPELLED', label: 'EXPELLED' },
-          { value: 'STRUCK_OFF', label: 'STRUCK_OFF' },
-          { value: 'PENDING', label: 'PENDING' },
-          { value: 'ALL', label: 'ALL' },
+          { value: 'all', label: 'All Statuses' },
+          { value: 'ACTIVE', label: 'Active' },
+          { value: 'GRADUATED', label: 'Graduated' },
+          { value: 'EXPELLED', label: 'Expelled' },
+          { value: 'STRUCK_OFF', label: 'Struck Off' },
+          { value: 'PENDING', label: 'Pending' },
+          { value: 'TRANSFERRED', label: 'Transferred' },
+          { value: 'CANCELLED', label: 'Cancelled' },
         ],
       },
       { key: 'search', label: 'Search', type: 'text', placeholder: 'Name, ID, guardian, phone...' },

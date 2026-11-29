@@ -6953,6 +6953,9 @@ export const getAdmissionConversionReport = async (filters = {}) => {
     if (filters.programId || filters.programInterest) {
       params.append("programId", Array.isArray(filters.programId || filters.programInterest) ? (filters.programId || filters.programInterest).join(",") : (filters.programId || filters.programInterest));
     }
+    if (filters.staffId || filters.officerId || filters.assignedOfficerId) {
+      params.append("staffId", Array.isArray(filters.staffId || filters.officerId || filters.assignedOfficerId) ? (filters.staffId || filters.officerId || filters.assignedOfficerId).join(",") : (filters.staffId || filters.officerId || filters.assignedOfficerId));
+    }
     if (filters.conversionStatus || filters.status) {
       params.append("conversionStatus", Array.isArray(filters.conversionStatus || filters.status) ? (filters.conversionStatus || filters.status).join(",") : (filters.conversionStatus || filters.status));
     }

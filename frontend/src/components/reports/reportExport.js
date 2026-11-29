@@ -40,8 +40,52 @@ export function buildReportPrintHtml(payload, options = {}) {
   const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "";
   const logoUrl = options?.logoUrl || meta.logoUrl || (origin ? `${origin}/logo.png` : "/logo.png");
 
+  // Student personal info (e.g. Fees — Individual Student Fee Ledger & Student Profile)
+  const studentProfile = payload?.studentProfile || payload?.rawExtra?.studentProfile || null;
+  const getFilterVal = (labelRegex) => {
+    const item = (payload?.report?.selectedFilters || []).find((f) => labelRegex.test(f.label));
+    return item?.value && item.value !== "—" ? item.value : "";
+  };
+
+  const studentName = studentProfile?.name || getFilterVal(/^student$/i) || "";
+  const fatherName = studentProfile?.fatherName || getFilterVal(/father/i) || "";
+  const rollNumber = studentProfile?.rollNumber || getFilterVal(/roll/i) || "";
+  const programClassSection = studentProfile?.programClassSection
+    || [studentProfile?.program, studentProfile?.class, studentProfile?.section].filter(Boolean).join(" / ")
+    || getFilterVal(/program|class|section/i)
+    || "";
+
+  const isStudentLedger = payload?.report?.key === "fees-student-ledger" || /student\s*fee\s*ledger/i.test(payload?.report?.title || "");
+  const hasStudentInfo = isStudentLedger || Boolean(studentProfile) || (Boolean(studentName) && (Boolean(rollNumber) || Boolean(fatherName)));
+
+  const studentInfoHtml = hasStudentInfo && (studentName || rollNumber || fatherName || programClassSection)
+    ? `
+    <div class="student-info-panel">
+      <div class="student-info-title">Student Personal Information</div>
+      <div class="student-info-grid">
+        <div class="student-info-item">
+          <span class="student-info-lbl">Student Name</span>
+          <span class="student-info-val">${esc(studentName || "—")}</span>
+        </div>
+        <div class="student-info-item">
+          <span class="student-info-lbl">Father's Name</span>
+          <span class="student-info-val">${esc(fatherName || "—")}</span>
+        </div>
+        <div class="student-info-item">
+          <span class="student-info-lbl">Roll Number</span>
+          <span class="student-info-val">${esc(rollNumber || "—")}</span>
+        </div>
+        <div class="student-info-item">
+          <span class="student-info-lbl">Program / Class / Section</span>
+          <span class="student-info-val">${esc(programClassSection || "—")}</span>
+        </div>
+      </div>
+    </div>`
+    : "";
+
   // Counts & numbers rendered as small clean text at top (no bulky cards, no 'AT-A-GLANCE SUMMARY:' label)
   const summaryMetricsHtml = (kpis || [])
+    .slice(0, 4)
     .map(
       (k) => `
       <span class="metric-item">
@@ -222,6 +266,50 @@ export function buildReportPrintHtml(payload, options = {}) {
       border-radius: 3px;
       font-size: 10px;
       color: #7c2d12;
+    }
+
+    /* Student Personal Information Section (Top of Student Ledger & Profile Print) */
+    .student-info-panel {
+      margin-bottom: 10px;
+      padding: 6px 12px 7px;
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-left: 3.5px solid #F7941E;
+      border-radius: 4px;
+      page-break-inside: avoid;
+    }
+    .student-info-title {
+      font-size: 8.5px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: #c2410c;
+      text-transform: uppercase;
+      margin-bottom: 5px;
+    }
+    .student-info-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px 14px;
+    }
+    .student-info-item {
+      display: flex;
+      flex-direction: column;
+      gap: 1.5px;
+    }
+    .student-info-lbl {
+      font-size: 8px;
+      font-weight: 600;
+      color: #64748b;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .student-info-val {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #0f172a;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     /* Small texts at top for counts and numbers (no bulky cards) */
@@ -441,6 +529,8 @@ export function buildReportPrintHtml(payload, options = {}) {
     </div>
   </div>
 
+  ${studentInfoHtml}
+
   ${
     summaryMetricsHtml
       ? `<div class="summary-line">
@@ -539,8 +629,6 @@ export async function exportReportWorkbook(payload, { extraSheets = [], toast } 
       [],
       ["AT-A-GLANCE KPI", "VALUE"],
       ...kpis.map((k) => [k.label, sanitizeValue(k.value)]),
-      [],
-      ["MANAGEMENT INSIGHT", payload?.insight?.message || ""],
     ];
     const summarySheet = XLSX.utils.aoa_to_sheet(summaryAoa);
     summarySheet["!cols"] = [{ wch: 28 }, { wch: 50 }];

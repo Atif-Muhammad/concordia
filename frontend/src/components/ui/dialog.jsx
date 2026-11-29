@@ -55,8 +55,8 @@ const DialogContent = React.forwardRef(({
 }, ref) => {
   // Remove modal-era classes that break the drawer
   const stripped = (className || "")
-    .replace(/max-w-\S+/g, "")
-    .replace(/max-h-\S+/g, "")
+    .replace(/(?:[a-zA-Z0-9_-]+:)?max-w-\S+/g, "")
+    .replace(/(?:[a-zA-Z0-9_-]+:)?max-h-\S+/g, "")
     .replace(/overflow-y-auto/g, "")
     .replace(/overflow-auto/g, "")
     .trim();

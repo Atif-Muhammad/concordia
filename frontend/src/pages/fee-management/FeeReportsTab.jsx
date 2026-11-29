@@ -1041,6 +1041,114 @@ export const FeeReportsTab = ({
     name: getClassChartLabel(row),
   }));
 
+  // Combined Fee Reports: 6 interactive custom reports + 10 ERP standard Fee Management templates
+  const allFeeReports = useMemo(() => {
+    const list = [];
+
+    // 1. Student Installment Month Reports
+    if (canViewInstallments) {
+      list.push({
+        key: "installments",
+        title: "Student Installment Month Reports",
+        description: "Select program, class, and section to view complete installment numbers, scheduled months, fee amounts, and due dates.",
+        icon: CalendarRange,
+        iconBg: "bg-[#2e694d]",
+      });
+    }
+
+    // 2. Student Pending Fee Reports
+    if (canViewPending) {
+      list.push({
+        key: "pending",
+        title: "Student Pending Fee Reports",
+        description: "Audit outstanding challans, unpaid balances, and late fee accumulations with program, class, and section filters and itemized student drilldown.",
+        icon: FileSpreadsheet,
+        iconBg: "bg-[#c85a17]",
+      });
+    }
+
+    // 3. Revenue & Collection Analytics
+    if (canViewAnalytics) {
+      list.push({
+        key: "analytics",
+        title: "Revenue & Collection Analytics",
+        description: "Institutional collection timelines, historical 24-month revenue graphs, and comparative class-level recovery versus outstanding balances.",
+        icon: TrendingUp,
+        iconBg: "bg-[#4f46e5]",
+      });
+    }
+
+    // 4. Fee Summary (Month-Wise)
+    if (canViewFeeReports) {
+      list.push({
+        key: "fee-summary",
+        title: "Fee Summary (Month-Wise)",
+        description: "Category-wise breakdown for the month showing Tuition Fee, unified Fee Heads, Arrears, Late Fee Fines, and Discounts collected via that month's challans.",
+        icon: Layers,
+        iconBg: "bg-[#1b4332]",
+      });
+    }
+
+    // 5. Fee Collection Register
+    if (canViewFeeReports) {
+      list.push({
+        key: "fees-collection-register",
+        title: "Fees — Fee Collection Register",
+        description: "Comprehensive fee collection register detailing receipts by tuition fee (base installment amount), fee heads, and late fee fines.",
+        icon: Coins,
+        iconBg: "bg-[#0369a1]",
+      });
+    }
+
+    // 6. Student Discount Report
+    if (canViewFeeReports) {
+      list.push({
+        key: "fee-discount",
+        title: "Student Discount Report",
+        description: "Program and class-wise breakdown of student fee discounts and concessions awarded for the month, with nominal gross versus net realized totals.",
+        icon: Tag,
+        iconBg: "bg-[#6b21a8]",
+      });
+    }
+
+    // 7–15: ERP Fee Management Category Templates
+    if (canViewFeeReports && Array.isArray(MODULE_REPORT_LISTS["Fee Management"])) {
+      const erpBgs = [
+        "bg-[#2563eb]",
+        "bg-[#059669]",
+        "bg-[#d97706]",
+        "bg-[#dc2626]",
+        "bg-[#7c3aed]",
+        "bg-[#ea580c]",
+        "bg-[#4f46e5]",
+        "bg-[#0891b2]",
+        "bg-[#0d9488]",
+      ];
+      MODULE_REPORT_LISTS["Fee Management"]
+        .filter((rep) => rep.key !== "combined-admission-first-fee" && rep.key !== "fees-collection-register")
+        .forEach((rep, idx) => {
+          list.push({
+            key: rep.key,
+            title: rep.title,
+            description: rep.description,
+            icon: rep.icon || FileSpreadsheet,
+            iconBg: erpBgs[idx % erpBgs.length],
+          });
+        });
+    }
+
+    return list;
+  }, [canViewInstallments, canViewPending, canViewAnalytics, canViewFeeReports]);
+
+  const filteredCards = useMemo(() => {
+    if (!cardSearch.trim()) return allFeeReports;
+    const q = cardSearch.toLowerCase().trim();
+    return allFeeReports.filter((r) =>
+      r.title.toLowerCase().includes(q) ||
+      (r.description && r.description.toLowerCase().includes(q))
+    );
+  }, [allFeeReports, cardSearch]);
+
   // 1. If "installments" report is selected, render ONLY that report replacing the cards
   if (selectedReport === "installments") {
     return (
@@ -1072,13 +1180,28 @@ export const FeeReportsTab = ({
   // 3. If "fee-collection" report is selected
   if (selectedReport === "fee-collection") {
     return (
-      <FeeCollectionReport
-        academicSessions={sessionList}
-        programs={programsList}
-        classes={classesList}
-        sections={sectionsList}
-        onBack={() => setSelectedReport(null)}
-      />
+      <div className="space-y-4 max-w-full">
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => {
+            setSelectedReport(null);
+            setDrillFilters({});
+          }}
+          className="gap-2 text-xs font-semibold text-muted-foreground hover:text-foreground -ml-1 h-8"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Back to Reports
+        </Button>
+        <ReportEngineView
+          reportKey="fees-collection-register"
+          initialFilters={drillFilters}
+          onDrillDown={(targetKey, nextFilters) => {
+            setDrillFilters(nextFilters || {});
+            setSelectedReport(targetKey);
+          }}
+        />
+      </div>
     );
   }
 
@@ -1703,114 +1826,6 @@ export const FeeReportsTab = ({
       </div>
     );
   }
-
-  // Combined Fee Reports: 6 interactive custom reports + 10 ERP standard Fee Management templates
-  const allFeeReports = useMemo(() => {
-    const list = [];
-
-    // 1. Student Installment Month Reports
-    if (canViewInstallments) {
-      list.push({
-        key: "installments",
-        title: "Student Installment Month Reports",
-        description: "Select program, class, and section to view complete installment numbers, scheduled months, fee amounts, and due dates.",
-        icon: CalendarRange,
-        iconBg: "bg-[#2e694d]",
-      });
-    }
-
-    // 2. Student Pending Fee Reports
-    if (canViewPending) {
-      list.push({
-        key: "pending",
-        title: "Student Pending Fee Reports",
-        description: "Audit outstanding challans, unpaid balances, and late fee accumulations with program, class, and section filters and itemized student drilldown.",
-        icon: FileSpreadsheet,
-        iconBg: "bg-[#c85a17]",
-      });
-    }
-
-    // 3. Revenue & Collection Analytics
-    if (canViewAnalytics) {
-      list.push({
-        key: "analytics",
-        title: "Revenue & Collection Analytics",
-        description: "Institutional collection timelines, historical 24-month revenue graphs, and comparative class-level recovery versus outstanding balances.",
-        icon: TrendingUp,
-        iconBg: "bg-[#4f46e5]",
-      });
-    }
-
-    // 4. Fee Summary (Month-Wise)
-    if (canViewFeeReports) {
-      list.push({
-        key: "fee-summary",
-        title: "Fee Summary (Month-Wise)",
-        description: "Category-wise breakdown for the month showing Tuition Fee, unified Fee Heads, Arrears, Late Fee Fines, and Discounts collected via that month's challans.",
-        icon: Layers,
-        iconBg: "bg-[#1b4332]",
-      });
-    }
-
-    // 5. Fee Collection Inflow Report
-    if (canViewFeeReports) {
-      list.push({
-        key: "fee-collection",
-        title: "Fee Collection Inflow Report",
-        description: "Month-wise payment audit showing which challans received what inflow in our system, payment dates, bank/cash modes, and cashier audit logs.",
-        icon: Coins,
-        iconBg: "bg-[#0369a1]",
-      });
-    }
-
-    // 6. Student Discount Report
-    if (canViewFeeReports) {
-      list.push({
-        key: "fee-discount",
-        title: "Student Discount Report",
-        description: "Program and class-wise breakdown of student fee discounts and concessions awarded for the month, with nominal gross versus net realized totals.",
-        icon: Tag,
-        iconBg: "bg-[#6b21a8]",
-      });
-    }
-
-    // 7–15: ERP Fee Management Category Templates
-    if (canViewFeeReports && Array.isArray(MODULE_REPORT_LISTS["Fee Management"])) {
-      const erpBgs = [
-        "bg-[#2563eb]",
-        "bg-[#059669]",
-        "bg-[#d97706]",
-        "bg-[#dc2626]",
-        "bg-[#7c3aed]",
-        "bg-[#ea580c]",
-        "bg-[#4f46e5]",
-        "bg-[#0891b2]",
-        "bg-[#0d9488]",
-      ];
-      MODULE_REPORT_LISTS["Fee Management"]
-        .filter((rep) => rep.key !== "combined-admission-first-fee")
-        .forEach((rep, idx) => {
-          list.push({
-            key: rep.key,
-            title: rep.title,
-            description: rep.description,
-            icon: rep.icon || FileSpreadsheet,
-            iconBg: erpBgs[idx % erpBgs.length],
-          });
-        });
-    }
-
-    return list;
-  }, [canViewInstallments, canViewPending, canViewAnalytics, canViewFeeReports]);
-
-  const filteredCards = useMemo(() => {
-    if (!cardSearch.trim()) return allFeeReports;
-    const q = cardSearch.toLowerCase().trim();
-    return allFeeReports.filter((r) =>
-      r.title.toLowerCase().includes(q) ||
-      (r.description && r.description.toLowerCase().includes(q))
-    );
-  }, [allFeeReports, cardSearch]);
 
   // 4. If any unified ERP report key is selected
   if (selectedReport) {

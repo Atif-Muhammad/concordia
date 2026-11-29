@@ -329,7 +329,7 @@ describe("Unified Report Engine — Export, Navigation & Component Contract", ()
     expect(src).toContain("CheckboxMultiSelect");
     expect(src).toContain("getGradeSchemes");
     expect(src).toContain("disabledActions");
-    expect(src).toContain("MANAGEMENT INSIGHT / EXCEPTIONS");
+    expect(src).not.toContain("MANAGEMENT INSIGHT / EXCEPTIONS");
     expect(src).toContain("runReportInlineAction");
     expect(src).not.toContain("Save View");
     expect(src).not.toContain("Saved Views");

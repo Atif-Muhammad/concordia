@@ -139,6 +139,28 @@ const toArray = (res, nestedKey) => {
 
 const getId = (item) => String(item?._id || item?.id || "");
 
+export function formatStudentOptionLabel(s) {
+  if (!s) return "";
+  const roll = s.rollNumber || s.rollNo || "";
+  const name =
+    [s.fName, s.lName].map((p) => String(p || "").trim()).filter(Boolean).join(" ") ||
+    s.name ||
+    s.studentName ||
+    "Student";
+  const father = s.fatherName || s.fatherOrguardian || s.parentOrGuardianName || "";
+  const prog = s.program?.name || s.programId?.name || s.programName || "";
+  const cls = s.class?.name || s.classId?.name || s.className || "";
+  const sec = s.section?.name || s.sectionId?.name || s.sectionName || "";
+  const acad =
+    prog && cls && sec
+      ? `${prog}--${cls}-${sec}`
+      : prog && cls
+      ? `${prog}--${cls}`
+      : [prog, cls, sec].filter(Boolean).join("-");
+  const nameFather = father ? `${name}/${father}` : name;
+  return `${roll ? `${roll} -- ` : ""}${nameFather}${acad ? ` (${acad})` : ""}`;
+}
+
 export const OPTIONS_SOURCE_MAP = {
   sessions: "session",
   session: "session",
@@ -287,7 +309,6 @@ export function buildActionInitialForm(actionDef, row = null) {
  * - AT-A-GLANCE SUMMARY (4 KPI cards)
  * - Optional Recharts visualizations + custom extra slot
  * - Sortable REPORT DETAILS table with totals, drill-down, & inline actions
- * - MANAGEMENT INSIGHT / EXCEPTIONS amber callout
  * - Export PDF | Export Excel | Print toolbar & Confidential footer
  */
 export const ReportEngineView = ({
@@ -487,6 +508,7 @@ export const ReportEngineView = ({
     ],
     queryFn: () =>
       searchStudents(studentQuery, {
+        status: "all",
         sessionId: schemaTypes.has("session") ? (effectiveSessionId || undefined) : undefined,
         programId: schemaTypes.has("program") ? (effectiveProgramId || undefined) : undefined,
         classId: schemaTypes.has("class") ? (effectiveClassId || undefined) : undefined,
@@ -623,10 +645,38 @@ export const ReportEngineView = ({
       case "teacher":
         return teachers.map((t) => ({ value: getId(t), label: t.name }));
       case "staff":
-      case "cashier":
         return staffList.map((s) => ({ value: getId(s), label: s.name }));
-      case "feeHead":
-        return feeHeads.map((h) => ({ value: getId(h), label: h.name }));
+      case "cashier": {
+        const filtered = staffList.filter((s) => {
+          const isNT = s.isNonTeaching === true || s.isNonTeaching === "true";
+          const isDual =
+            (s.isTeaching === true || s.isTeaching === "true") &&
+            (s.isNonTeaching === true || s.isNonTeaching === "true");
+          const roleStr = String(s.role || "").toUpperCase();
+          return isNT || isDual || roleStr.includes("DUAL") || roleStr.includes("NON_TEACHING") || roleStr.includes("NON-TEACHING");
+        });
+        const listToMap = filtered.length > 0 ? filtered : staffList;
+        return listToMap.map((s) => {
+          const isDual =
+            ((s.isTeaching === true || s.isTeaching === "true") &&
+              (s.isNonTeaching === true || s.isNonTeaching === "true")) ||
+            String(s.role || "").toUpperCase().includes("DUAL");
+          const roleLabel = isDual ? " (Dual Role)" : "";
+          const codeLabel = s.staffId ? ` [${s.staffId}]` : "";
+          return {
+            value: getId(s),
+            label: `${s.name || "Staff"}${codeLabel}${roleLabel}`,
+          };
+        });
+      }
+      case "feeHead": {
+        const hasTuition = feeHeads.some((h) => /tuition/i.test(h.name || ""));
+        const list = feeHeads.map((h) => ({ value: getId(h), label: h.name }));
+        if (!hasTuition) {
+          list.unshift({ value: "tuition", label: "Tuition Fee" });
+        }
+        return list;
+      }
       case "wallet":
         return wallets.map((w) => ({ value: getId(w), label: `${w.name} (${w.type})` }));
       case "gradeScheme":
@@ -686,6 +736,10 @@ export const ReportEngineView = ({
       );
     }
     if (kind === "student") {
+      const selectedInMatches = studentMatches.some((s) => getId(s) === val);
+      const selectedFilterObj = (payload?.selectedFilters || []).find((sf) => sf.label === "Student" || sf.key === f.key);
+      const fallbackLabel = selectedFilterObj?.value || (val ? `Student (${val})` : "");
+
       return (
         <div className="space-y-1">
           <Input
@@ -700,15 +754,22 @@ export const ReportEngineView = ({
             onValueChange={(v) => setFilterValue(f.key, v === "none" ? "" : v)}
           >
             <SelectTrigger className="h-8 text-xs">
-              <SelectValue placeholder="Select student from results" />
+              <SelectValue placeholder="Select student from results">
+                {val && !selectedInMatches && fallbackLabel ? fallbackLabel : undefined}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="none" disabled>
                 {studentMatches.length > 0 ? "Select student..." : "Type above to search"}
               </SelectItem>
+              {val && !selectedInMatches && fallbackLabel && (
+                <SelectItem key={val} value={val}>
+                  {fallbackLabel}
+                </SelectItem>
+              )}
               {studentMatches.map((s) => (
                 <SelectItem key={getId(s)} value={getId(s)}>
-                  {s.rollNumber ? `${s.rollNumber} — ` : ""}{[s.fName, s.lName].filter(Boolean).join(" ") || s.name}
+                  {formatStudentOptionLabel(s)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -806,6 +867,27 @@ export const ReportEngineView = ({
       })
     );
   }, [childScreen, childSearch]);
+
+  const studentInfo = useMemo(() => {
+    const profile = payload?.studentProfile || payload?.rawExtra?.studentProfile;
+    const repKey = payload?.report?.key;
+    const isLedger = repKey === "fees-student-ledger";
+    if (!profile && !isLedger) return null;
+    const getFilterVal = (labelRegex) => {
+      const item = (payload?.report?.selectedFilters || []).find((f) => labelRegex.test(f.label));
+      return item?.value && item.value !== "—" ? item.value : "";
+    };
+    const name = profile?.name || getFilterVal(/^student$/i) || "";
+    const fatherName = profile?.fatherName || getFilterVal(/father/i) || "";
+    const rollNumber = profile?.rollNumber || getFilterVal(/roll/i) || "";
+    const programClassSection = profile?.programClassSection
+      || [profile?.program, profile?.class, profile?.section].filter(Boolean).join(" / ")
+      || getFilterVal(/program|class|section/i)
+      || "";
+
+    if (!name && !rollNumber && !fatherName && !programClassSection) return null;
+    return { name, fatherName, rollNumber, programClassSection };
+  }, [payload]);
 
   if (error) {
     return (
@@ -925,6 +1007,37 @@ export const ReportEngineView = ({
               </div>
             </div>
           </CardHeader>
+
+          {/* Child Student Profile Info */}
+          {(childScreen.studentProfile || childScreen.rawExtra?.studentProfile) && (() => {
+            const cp = childScreen.studentProfile || childScreen.rawExtra?.studentProfile;
+            const progClassSec = cp.programClassSection || [cp.program, cp.class, cp.section].filter(Boolean).join(" / ") || "—";
+            return (
+              <div className="p-3.5 bg-slate-50/80 border-b">
+                <div className="text-[10px] font-bold tracking-wider uppercase text-primary mb-1.5">
+                  Student Information
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                  <div>
+                    <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Student Name</span>
+                    <span className="font-bold text-foreground text-sm">{cp.name || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Father's Name</span>
+                    <span className="font-bold text-foreground text-sm">{cp.fatherName || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Roll Number</span>
+                    <span className="font-bold text-foreground text-sm">{cp.rollNumber || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Program / Class / Section</span>
+                    <span className="font-bold text-foreground text-sm">{progClassSec}</span>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Child KPIs */}
           {Array.isArray(childScreen.kpis) && childScreen.kpis.length > 0 && (
@@ -1212,6 +1325,35 @@ export const ReportEngineView = ({
         </Card>
       ) : (
         <>
+          {/* Student Personal Info Panel (Fees — Individual Student Fee Ledger & Profile) */}
+          {studentInfo && (
+            <Card className="border-l-4 border-l-primary shadow-xs bg-slate-50/50">
+              <CardContent className="p-3.5 py-3">
+                <div className="text-[10px] font-bold tracking-wider uppercase text-primary mb-1.5">
+                  Student Information
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                  <div>
+                    <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Student Name</span>
+                    <span className="font-bold text-foreground text-sm">{studentInfo.name || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Father's Name</span>
+                    <span className="font-bold text-foreground text-sm">{studentInfo.fatherName || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Roll Number</span>
+                    <span className="font-bold text-foreground text-sm">{studentInfo.rollNumber || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Program / Class / Section</span>
+                    <span className="font-bold text-foreground text-sm">{studentInfo.programClassSection || "—"}</span>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
           {/* AT-A-GLANCE SUMMARY (4 KPI Cards) */}
           {kpis.length > 0 && (
             <div>
@@ -1247,7 +1389,7 @@ export const ReportEngineView = ({
                 const hasLongLabels = Array.isArray(ch.data) && ch.data.some((d) => String(d?.[ch.xKey] || "").length > 8);
                 const hasManyPoints = Array.isArray(ch.data) && ch.data.length > 4;
                 const shouldAngle = ch.compact || hasLongLabels || hasManyPoints;
-                const chartHeight = ch.height || (shouldAngle ? 370 : 270);
+                const chartHeight = ch.height || (shouldAngle ? 270 : 230);
                 const needsHorizontalScroll = Array.isArray(ch.data) && ch.data.length > 7;
                 const chartMinWidth = needsHorizontalScroll ? Math.max(780, ch.data.length * 80) : "100%";
 
@@ -1299,18 +1441,18 @@ export const ReportEngineView = ({
                           ) : ch.type === "line" ? (
                             <LineChart
                               data={ch.data}
-                              margin={{ top: 12, right: 25, left: 10, bottom: shouldAngle ? 95 : 20 }}
+                              margin={{ top: 12, right: 25, left: 10, bottom: shouldAngle ? 10 : 4 }}
                             >
                               <CartesianGrid strokeDasharray="3 3" />
                               <XAxis
                                 dataKey={ch.xKey}
                                 tick={{ fontSize: 10 }}
                                 interval={0}
-                                angle={shouldAngle ? -40 : 0}
+                                angle={shouldAngle ? -30 : 0}
                                 textAnchor={shouldAngle ? "end" : "middle"}
-                                height={shouldAngle ? 90 : 30}
-                                dx={shouldAngle ? -5 : 0}
-                                dy={shouldAngle ? 6 : 0}
+                                height={shouldAngle ? 48 : 24}
+                                dx={shouldAngle ? -3 : 0}
+                                dy={shouldAngle ? 4 : 0}
                                 tickFormatter={formatChartTick}
                               />
                               <YAxis tick={{ fontSize: 11 }} />
@@ -1331,18 +1473,18 @@ export const ReportEngineView = ({
                           ) : (
                             <BarChart
                               data={ch.data}
-                              margin={{ top: 12, right: 25, left: 20, bottom: shouldAngle ? 95 : 25 }}
+                              margin={{ top: 12, right: 25, left: 20, bottom: shouldAngle ? 10 : 4 }}
                             >
                               <CartesianGrid strokeDasharray="3 3" />
                               <XAxis
                                 dataKey={ch.xKey}
                                 tick={{ fontSize: 10 }}
                                 interval={0}
-                                angle={shouldAngle ? -40 : 0}
+                                angle={shouldAngle ? -30 : 0}
                                 textAnchor={shouldAngle ? "end" : "middle"}
-                                height={shouldAngle ? 90 : 30}
-                                dx={shouldAngle ? -5 : 0}
-                                dy={shouldAngle ? 6 : 0}
+                                height={shouldAngle ? 48 : 24}
+                                dx={shouldAngle ? -3 : 0}
+                                dy={shouldAngle ? 4 : 0}
                                 tickFormatter={formatChartTick}
                               />
                               <YAxis tick={{ fontSize: 11 }} />
@@ -1355,6 +1497,7 @@ export const ReportEngineView = ({
                                   name={s.label}
                                   fill={s.color}
                                   radius={[4, 4, 0, 0]}
+                                  maxBarSize={54}
                                 />
                               ))}
                             </BarChart>
@@ -1376,7 +1519,7 @@ export const ReportEngineView = ({
             <CardHeader className="py-3 px-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-bold tracking-wider uppercase text-primary">
-                  REPORT DETAILS
+                  {payload?.tableTitle || "REPORT DETAILS"}
                 </span>
                 <Badge variant="secondary" className="text-[11px]">
                   {filteredAndSortedRows.length} rows
@@ -1603,23 +1746,6 @@ export const ReportEngineView = ({
               </CardContent>
             </Card>
           ))}
-
-          {/* MANAGEMENT INSIGHT / EXCEPTIONS */}
-          {insight?.message && (
-            <div className="rounded-lg border border-primary/20 border-l-4 border-l-primary bg-primary/5 p-3.5 text-xs text-slate-800 flex items-start gap-2.5">
-              {insight.severity === "warning" ? (
-                <AlertTriangle className="w-4 h-4 text-primary shrink-0 mt-0.5" />
-              ) : (
-                <Info className="w-4 h-4 text-primary shrink-0 mt-0.5" />
-              )}
-              <div>
-                <div className="font-bold uppercase tracking-wider text-[10px] text-primary mb-0.5">
-                  MANAGEMENT INSIGHT / EXCEPTIONS
-                </div>
-                <p className="leading-relaxed">{insight.message}</p>
-              </div>
-            </div>
-          )}
         </>
       )}
 

@@ -45,7 +45,7 @@ import {
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { openManagedPrintWindow } from "@/lib/managedPrint";
-import { getAdmissionConversionReport } from "../../../config/apis";
+import { getAdmissionConversionReport, getAllStaff } from "../../../config/apis";
 
 const extractId = (val) => {
   if (!val) return "";
@@ -128,6 +128,7 @@ export const AdmissionConversionReportDialog = ({
   const [filterProspectus, setFilterProspectus] = useState([]);
   const [filterPrograms, setFilterPrograms] = useState([]);
   const [filterStatus, setFilterStatus] = useState([]);
+  const [filterStaff, setFilterStaff] = useState([]);
   const [searchQuery, setSearchQuery] = useState("");
 
   // Selective row printing / export
@@ -153,6 +154,14 @@ export const AdmissionConversionReportDialog = ({
     }
   }, [open, activeSessionId, filterSessions.length]);
 
+  // Query Non-Teaching and Dual Role Staff
+  const { data: rawStaff = [] } = useQuery({
+    queryKey: ["staffListNonTeachingAndDual"],
+    queryFn: () => getAllStaff({ status: "ACTIVE" }),
+    staleTime: 5 * 60 * 1000,
+    enabled: open,
+  });
+
   // Query Backend for Admission Conversion Report
   const {
     data: reportData = { records: [], summary: {} },
@@ -170,6 +179,7 @@ export const AdmissionConversionReportDialog = ({
       [...filterProspectus].sort().join(","),
       [...filterPrograms].sort().join(","),
       [...filterStatus].sort().join(","),
+      [...filterStaff].sort().join(","),
       searchQuery,
     ],
     queryFn: () =>
@@ -187,6 +197,7 @@ export const AdmissionConversionReportDialog = ({
             : "",
         programId: filterPrograms.length > 0 ? filterPrograms.join(",") : "",
         conversionStatus: filterStatus.length > 0 ? filterStatus.join(",") : "",
+        staffId: filterStaff.length > 0 ? filterStaff.join(",") : "",
         search: searchQuery.trim(),
       }),
     enabled: open,
@@ -253,6 +264,57 @@ export const AdmissionConversionReportDialog = ({
     }));
   }, [programData]);
 
+  // Staff options (Non-Teaching and Dual-Role staff)
+  const staffOptions = useMemo(() => {
+    const list = Array.isArray(rawStaff)
+      ? rawStaff
+      : Array.isArray(rawStaff?.staff)
+      ? rawStaff.staff
+      : Array.isArray(rawStaff?.data)
+      ? rawStaff.data
+      : [];
+
+    const map = new Map();
+
+    list
+      .filter((s) => {
+        const isNT = s.isNonTeaching === true || s.isNonTeaching === "true";
+        const isDual =
+          (s.isTeaching === true || s.isTeaching === "true") &&
+          (s.isNonTeaching === true || s.isNonTeaching === "true");
+        const roleStr = String(s.role || "").toUpperCase();
+        return isNT || isDual || roleStr.includes("DUAL") || roleStr.includes("NON_TEACHING") || roleStr.includes("NON-TEACHING");
+      })
+      .forEach((s) => {
+        const id = extractId(s);
+        if (!id) return;
+        const isDual =
+          ((s.isTeaching === true || s.isTeaching === "true") &&
+           (s.isNonTeaching === true || s.isNonTeaching === "true")) ||
+          String(s.role || "").toUpperCase().includes("DUAL");
+        const roleLabel = isDual ? " (Dual Role)" : "";
+        const codeLabel = s.staffId ? ` [${s.staffId}]` : "";
+        map.set(id, {
+          value: id,
+          label: `${s.name || "Staff"}${codeLabel}${roleLabel}`,
+        });
+      });
+
+    // Supplement with any officers present in summary records
+    if (Array.isArray(summary?.availableOfficers)) {
+      summary.availableOfficers.forEach((o) => {
+        if (o.value && !map.has(o.value)) {
+          map.set(o.value, {
+            value: o.value,
+            label: o.label || "Staff",
+          });
+        }
+      });
+    }
+
+    return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label));
+  }, [rawStaff, summary?.availableOfficers]);
+
   // Reset Filters
   const handleResetFilters = () => {
     if (activeSessionId) {
@@ -267,6 +329,7 @@ export const AdmissionConversionReportDialog = ({
     setFilterProspectus([]);
     setFilterPrograms([]);
     setFilterStatus([]);
+    setFilterStaff([]);
     setSearchQuery("");
     setSelectedInquiryIds(new Set());
   };
@@ -329,6 +392,7 @@ export const AdmissionConversionReportDialog = ({
         "Gender": r.gender,
         "Inquiry Type": r.inquiryType,
         "Program Interest": r.programInterest,
+        "Assigned Staff": r.assignedOfficerName || "—",
         "Session": r.sessionName,
         "Prospectus Sold": r.prospectusSold ? "YES" : "NO",
         "Prospectus Fee (PKR)": r.prospectusFee || 0,
@@ -359,6 +423,7 @@ export const AdmissionConversionReportDialog = ({
         "Gender": "",
         "Inquiry Type": "",
         "Program Interest": "",
+        "Assigned Staff": "",
         "Session": "",
         "Prospectus Sold": "",
         "Prospectus Fee (PKR)": totalProspectus,
@@ -385,6 +450,7 @@ export const AdmissionConversionReportDialog = ({
         { wch: 10 }, // Gender
         { wch: 15 }, // Inquiry Type
         { wch: 22 }, // Program Interest
+        { wch: 20 }, // Assigned Staff
         { wch: 15 }, // Session
         { wch: 15 }, // Prospectus Sold
         { wch: 18 }, // Prospectus Fee
@@ -449,6 +515,12 @@ export const AdmissionConversionReportDialog = ({
         filterProspectus.length === 0
           ? "All (Sold & Unsold)"
           : filterProspectus.map((p) => (p === "sold" ? "Sold Only" : "Not Sold")).join(", ");
+      const staffLabel =
+        filterStaff.length === 0
+          ? "All Staff"
+          : filterStaff
+              .map((id) => staffOptions.find((s) => s.value === id)?.label || id)
+              .join(", ");
 
       const dateRangeLabel =
         fromDate && toDate
@@ -692,6 +764,7 @@ export const AdmissionConversionReportDialog = ({
                 <div class="filter-item"><strong>Inquiry Types:</strong> <span>${typeLabel}</span></div>
                 <div class="filter-item"><strong>Gender:</strong> <span>${genderLabel}</span></div>
                 <div class="filter-item"><strong>Prospectus:</strong> <span>${prospectusLabel}</span></div>
+                <div class="filter-item"><strong>Staff:</strong> <span>${staffLabel}</span></div>
               </div>
 
               <div class="kpi-summary-strip">
@@ -735,6 +808,7 @@ export const AdmissionConversionReportDialog = ({
                     <th>Candidate Details</th>
                     <th>Inquiry Type</th>
                     <th>Program Interest</th>
+                    <th>Assigned Staff</th>
                     <th style="text-align: center;">Prospectus</th>
                     <th style="text-align: center;">Conversion Status</th>
                     <th>Admitted Student Record</th>
@@ -755,6 +829,13 @@ export const AdmissionConversionReportDialog = ({
                       </td>
                       <td><span style="font-weight: 600;">${r.inquiryType}</span></td>
                       <td>${r.programInterest}</td>
+                      <td>
+                        ${
+                          r.assignedOfficerName && r.assignedOfficerName !== "—"
+                            ? `<strong>${r.assignedOfficerName}</strong>`
+                            : `<span style="color: #94a3b8; font-style: italic;">Unassigned</span>`
+                        }
+                      </td>
                       <td style="text-align: center;">
                         ${
                           r.prospectusSold
@@ -794,7 +875,7 @@ export const AdmissionConversionReportDialog = ({
                 </tbody>
                 <tfoot>
                   <tr>
-                    <td colspan="4" style="text-align: right; font-weight: 700;">
+                    <td colspan="5" style="text-align: right; font-weight: 700;">
                       SUMMARY TOTALS (${effectiveRecords.length} INQUIRIES):
                     </td>
                     <td colspan="2" style="text-align: center;">
@@ -968,9 +1049,9 @@ export const AdmissionConversionReportDialog = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 md:grid-cols-6 gap-2 items-end">
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-6 gap-2 items-end">
             {/* Program Interest Filter */}
-            <div className="space-y-0.5 sm:col-span-1 md:col-span-2">
+            <div className="space-y-0.5 sm:col-span-1 md:col-span-1">
               <Label className="text-[11px] font-semibold text-foreground">Program Interest</Label>
               <MultiSelectFilter
                 options={programOptions}
@@ -984,14 +1065,28 @@ export const AdmissionConversionReportDialog = ({
             </div>
 
             {/* Conversion Status Filter */}
-            <div className="space-y-0.5 sm:col-span-1 md:col-span-2">
+            <div className="space-y-0.5 sm:col-span-1 md:col-span-1">
               <Label className="text-[11px] font-semibold text-foreground">Conversion Status</Label>
               <MultiSelectFilter
                 options={CONVERSION_STATUS_OPTIONS}
                 selected={filterStatus}
                 onChange={setFilterStatus}
                 placeholder="Status"
-                allLabel="All Conversion Statuses"
+                allLabel="All Statuses"
+                defaultSelectedAll={true}
+                triggerClassName="h-7.5 text-xs bg-background"
+              />
+            </div>
+
+            {/* Assigned Staff Filter (Non-Teaching & Dual Role) */}
+            <div className="space-y-0.5 sm:col-span-1 md:col-span-2">
+              <Label className="text-[11px] font-semibold text-foreground">Assigned Staff</Label>
+              <MultiSelectFilter
+                options={staffOptions}
+                selected={filterStaff}
+                onChange={setFilterStaff}
+                placeholder="Staff"
+                allLabel="All Staff"
                 defaultSelectedAll={true}
                 triggerClassName="h-7.5 text-xs bg-background"
               />
@@ -1119,6 +1214,7 @@ export const AdmissionConversionReportDialog = ({
                 <TableHead className="px-2 font-bold text-[11px]">Candidate & Contact</TableHead>
                 <TableHead className="w-20 px-1.5 font-bold text-[11px] text-center">Inquiry Type</TableHead>
                 <TableHead className="px-2 font-bold text-[11px]">Program Interest</TableHead>
+                <TableHead className="px-2 font-bold text-[11px]">Assigned Staff</TableHead>
                 <TableHead className="w-20 px-1 font-bold text-[11px] text-center">Prospectus</TableHead>
                 <TableHead className="w-24 px-1 font-bold text-[11px] text-center">Status</TableHead>
                 <TableHead className="px-2 font-bold text-[11px]">Admitted Student Details</TableHead>
@@ -1128,7 +1224,7 @@ export const AdmissionConversionReportDialog = ({
             <TableBody>
               {isLoading && records.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={10} className="h-36 text-center">
+                  <TableCell colSpan={11} className="h-36 text-center">
                     <div className="flex flex-col items-center justify-center gap-1.5 text-muted-foreground">
                       <Loader2 className="w-5 h-5 animate-spin text-primary" />
                       <p className="text-xs font-medium">Loading admission conversion audit records...</p>
@@ -1137,7 +1233,7 @@ export const AdmissionConversionReportDialog = ({
                 </TableRow>
               ) : records.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={10} className="h-36 text-center">
+                  <TableCell colSpan={11} className="h-36 text-center">
                     <div className="flex flex-col items-center justify-center gap-1.5 text-muted-foreground">
                       <AlertCircle className="w-6 h-6 opacity-40 text-muted-foreground" />
                       <p className="text-xs font-semibold text-foreground">No Conversion Records Found</p>
@@ -1199,6 +1295,21 @@ export const AdmissionConversionReportDialog = ({
                           <span className="font-medium text-foreground">{r.programInterest}</span>
                           <span className="text-[10px] text-muted-foreground">{r.sessionName}</span>
                         </div>
+                      </TableCell>
+
+                      <TableCell className="px-2 py-1 text-[11px]">
+                        {r.assignedOfficerName && r.assignedOfficerName !== "—" ? (
+                          <div className="flex flex-col leading-tight">
+                            <span className="font-semibold text-foreground text-xs">
+                              {r.assignedOfficerName}
+                            </span>
+                            <span className="text-[10px] text-muted-foreground">
+                              Admissions / Staff
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-muted-foreground italic text-[10.5px]">Unassigned</span>
+                        )}
                       </TableCell>
 
                       <TableCell className="w-20 px-1 text-center py-1">

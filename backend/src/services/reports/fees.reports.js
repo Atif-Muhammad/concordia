@@ -178,7 +178,7 @@ function getReceiptHeadBreakdown(r, challan) {
       const latePay = Number(challan?.lateFeeAmount ?? challan?.fineAmount ?? 0);
       const totalCh = basePay + sumHeads + latePay;
 
-      if (sumHeads > 0 && totalCh > 0) {
+      if ((sumHeads > 0 || latePay > 0) && totalCh > 0) {
         const ratio = amtPaid / totalCh;
         const tAmt = Math.round(basePay * ratio);
         if (tAmt > 0) items.push({ name: 'Tuition Fee', amount: tAmt, isTuition: true });
@@ -189,6 +189,10 @@ function getReceiptHeadBreakdown(r, challan) {
         });
         const lAmt = Math.round(latePay * ratio);
         if (lAmt > 0) items.push({ name: 'Late Fee Fine', amount: lAmt, isFine: true });
+        const allocatedSum = items.reduce((s, it) => s + it.amount, 0);
+        if (allocatedSum !== amtPaid && items.length > 0) {
+          items[0].amount += (amtPaid - allocatedSum);
+        }
       } else {
         items.push({ name: 'Tuition Fee', amount: amtPaid, isTuition: true });
       }
@@ -199,6 +203,68 @@ function getReceiptHeadBreakdown(r, challan) {
     items.push({ name: 'Tuition Fee', amount: amtPaid, isTuition: true });
   }
   return items;
+}
+
+function getReceiptThreePartBreakdown(r, challan) {
+  const amtPaid = Number(r?.amountPaid || 0);
+  if (amtPaid <= 0) {
+    return { tuitionFee: 0, feeHeads: 0, lateFee: 0 };
+  }
+  const challanType = r?.challanType || (challan ? (challan.hostelFee != null ? 'HostelChallan' : (challan.heads != null && !challan.challanHeads ? 'ExtraChallan' : 'FeeChallan')) : 'FeeChallan');
+
+  if (challanType === 'HostelChallan' || challanType === 'ExtraChallan') {
+    return { tuitionFee: 0, feeHeads: amtPaid, lateFee: 0 };
+  }
+
+  const tuitionAlloc = Number(r?.allocatedToTuition || 0);
+  const headsAlloc = Number(r?.allocatedToHeads || 0) + Number(r?.allocatedToArrears || 0);
+  const lateAlloc = Number(r?.allocatedToLateFee || 0);
+
+  if (tuitionAlloc > 0 || headsAlloc > 0 || lateAlloc > 0) {
+    let t = tuitionAlloc;
+    let h = headsAlloc;
+    let l = lateAlloc;
+    const diff = amtPaid - (t + h + l);
+    if (diff !== 0) {
+      if (t > 0) t += diff;
+      else if (h > 0) h += diff;
+      else l += diff;
+    }
+    return {
+      tuitionFee: Math.max(0, t),
+      feeHeads: Math.max(0, h),
+      lateFee: Math.max(0, l),
+    };
+  }
+
+  // Derive from challan structure
+  const basePay = Math.max(0, Number(challan?.basePayable ?? challan?.amount ?? 0));
+  const headsList = [
+    ...(Array.isArray(challan?.challanHeads) ? challan.challanHeads : []),
+    ...(Array.isArray(challan?.heads) ? challan.heads : []),
+  ];
+  const sumHeads = Math.max(0, headsList.reduce((s, head) => s + Number(head.amount || 0), 0));
+  const latePay = Math.max(0, Number(challan?.lateFeeAmount ?? challan?.fineAmount ?? 0));
+  const totalCh = basePay + sumHeads + latePay;
+
+  if (totalCh > 0 && (sumHeads > 0 || latePay > 0)) {
+    const ratio = amtPaid / totalCh;
+    let t = Math.round(basePay * ratio);
+    let l = Math.round(latePay * ratio);
+    let h = amtPaid - t - l;
+    if (h < 0) {
+      t = Math.max(0, t + h);
+      h = 0;
+    }
+    return {
+      tuitionFee: t,
+      feeHeads: h,
+      lateFee: l,
+    };
+  }
+
+  // Pure tuition installment
+  return { tuitionFee: amtPaid, feeHeads: 0, lateFee: 0 };
 }
 
 function resolveProgramName(student) {
@@ -238,20 +304,84 @@ async function resolveCashierUserIds(cashierParam) {
   return Array.from(ids).map(id => new mongoose.Types.ObjectId(id));
 }
 
+async function buildFeeHeadOptions() {
+  const options = [
+    { value: 'all', label: 'All Fee Heads' },
+    { value: 'tuition', label: 'Tuition Fee' },
+  ];
+  if (mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(FeeHead, 'find')) {
+    const heads = await FeeHead.find({ status: { $ne: 'INACTIVE' } })
+      .select('_id name isTuition')
+      .sort({ name: 1 })
+      .lean();
+    heads.forEach(h => {
+      if (/tuition/i.test(h.name)) return;
+      options.push({ value: String(h._id), label: h.name });
+    });
+  }
+  options.push({ value: 'late_fee', label: 'Late Fee Fine' });
+  return options;
+}
+
 async function loadFeeHeadFilterContext(feeHeadIdParam) {
-  const headIds = toObjectIds(feeHeadIdParam);
-  if (headIds.length === 0) return null;
-  const heads = await FeeHead.find({ _id: { $in: headIds } }).select('_id name isTuition').lean();
+  const rawVals = parseMulti(feeHeadIdParam);
+  if (rawVals.length === 0 || rawVals.some(v => String(v).toLowerCase() === 'all')) return null;
+
+  const includesTuition = rawVals.some(v => String(v).toLowerCase() === 'tuition');
+  const includesLateFee = rawVals.some(v => /late[-_]?fee/i.test(String(v)));
+  const headIds = toObjectIds(rawVals);
+
+  let heads = [];
+  if (headIds.length > 0 && (mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(FeeHead, 'find'))) {
+    heads = await FeeHead.find({ _id: { $in: headIds } }).select('_id name isTuition').lean();
+  }
+
+  const names = new Set(heads.map(h => String(h.name || '').trim().toLowerCase()).filter(Boolean));
+  if (includesTuition) {
+    names.add('tuition');
+    names.add('tuition fee');
+  }
+  if (includesLateFee) {
+    names.add('late fee fine');
+    names.add('late fee');
+  }
+
+  const isTuitionFlag = includesTuition || heads.some(h => h.isTuition === true || /tuition/i.test(h.name || ''));
+
+  const labels = [
+    ...(includesTuition ? ['Tuition Fee'] : []),
+    ...(includesLateFee ? ['Late Fee Fine'] : []),
+    ...heads.map(h => h.name).filter(Boolean),
+  ];
+
   return {
     ids: new Set(headIds.map(String)),
-    names: new Set(heads.map(h => String(h.name || '').trim().toLowerCase()).filter(Boolean)),
-    includesTuition: heads.some(h => h.isTuition === true || /tuition/i.test(h.name || '')),
-    labels: heads.map(h => h.name).filter(Boolean),
+    names,
+    includesTuition: isTuitionFlag,
+    includesLateFee,
+    labels,
   };
+}
+
+function isHeadMatchingFilter(headName, headCtx) {
+  if (!headCtx) return true;
+  const lower = String(headName || '').trim().toLowerCase();
+  if ((lower === 'tuition' || lower === 'tuition fee') && headCtx.includesTuition) return true;
+  if (/late[-_]?fee/i.test(lower) && headCtx.includesLateFee) return true;
+  if (headCtx.names.has(lower)) return true;
+  return false;
 }
 
 function challanMatchesFeeHead(challan, headCtx, receipt = null) {
   if (!headCtx) return true;
+  if (headCtx.includesTuition) {
+    if (receipt && Number(receipt.allocatedToTuition || 0) > 0) return true;
+    if (challan && Number(challan.basePayable ?? challan.amount ?? 0) > 0 && !Array.isArray(challan.heads)) return true;
+  }
+  if (headCtx.includesLateFee) {
+    if (receipt && Number(receipt.allocatedToLateFee || 0) > 0) return true;
+    if (challan && Number(challan.lateFeeAmount ?? challan.fineAmount ?? 0) > 0) return true;
+  }
   const headsList = [
     ...(Array.isArray(challan?.challanHeads) ? challan.challanHeads : []),
     ...(Array.isArray(challan?.selectedHeads) ? challan.selectedHeads : []),
@@ -262,9 +392,9 @@ function challanMatchesFeeHead(challan, headCtx, receipt = null) {
     const hName = String(h?.name || h?.headName || '').trim().toLowerCase();
     if ((hid && headCtx.ids.has(hid)) || (hName && headCtx.names.has(hName))) return true;
   }
-  if (headCtx.includesTuition) {
-    if (receipt && Number(receipt.allocatedToTuition || 0) > 0) return true;
-    if (challan && (Number(challan.basePayable ?? challan.amount ?? 0) > 0) && !Array.isArray(challan.heads)) return true;
+  if (receipt) {
+    const breakdown = getReceiptHeadBreakdown(receipt, challan);
+    if (breakdown.some(it => isHeadMatchingFilter(it.name, headCtx))) return true;
   }
   return false;
 }
@@ -715,6 +845,27 @@ async function getFilterLabels(query = {}, extra = []) {
       filters.push({ label: 'Class', value: classes.map(c => c.name).join(', ') || 'Selected' });
     }
   }
+  if (query.sectionId && query.sectionId !== 'all') {
+    const ids = toObjectIds(query.sectionId);
+    if (ids.length) {
+      const sects = await Section.find({ _id: { $in: ids } }).select('name').lean();
+      filters.push({ label: 'Section', value: sects.map(s => s.name).join(', ') || 'Selected' });
+    }
+  }
+  if (query.cashierId && query.cashierId !== 'all') {
+    const ids = toObjectIds(query.cashierId);
+    if (ids.length) {
+      const staffMembers = await Staff.find({ _id: { $in: ids } }).select('name staffId').lean();
+      if (staffMembers.length > 0) {
+        filters.push({ label: 'Cashier', value: staffMembers.map(s => s.name).join(', ') });
+      } else {
+        const users = await User.find({ _id: { $in: ids } }).select('name').lean();
+        if (users.length > 0) {
+          filters.push({ label: 'Cashier', value: users.map(u => u.name).join(', ') });
+        }
+      }
+    }
+  }
   const sessId = getExplicitSessionObjectId(query);
   if (sessId) {
     const sess = await AcademicSession.findById(sessId).select('name').lean();
@@ -724,9 +875,31 @@ async function getFilterLabels(query = {}, extra = []) {
 }
 
 async function buildCashierOptions() {
-  if (mongoose.connection.readyState !== 1 && !Object.prototype.hasOwnProperty.call(User, 'find')) {
+  if (mongoose.connection.readyState !== 1 && !Object.prototype.hasOwnProperty.call(Staff, 'find')) {
     return [];
   }
+  const staffMembers = await Staff.find({
+    status: 'ACTIVE',
+    $or: [
+      { isNonTeaching: true },
+      { role: { $regex: /non[-_]?teaching|dual/i } },
+      { isTeaching: true, isNonTeaching: true },
+    ],
+  }).select('_id name staffId role isTeaching isNonTeaching').sort({ name: 1 }).lean();
+
+  if (staffMembers.length > 0) {
+    return staffMembers.map(s => {
+      const isDual = ((s.isTeaching === true || s.isTeaching === 'true') && (s.isNonTeaching === true || s.isNonTeaching === 'true')) ||
+        String(s.role || '').toUpperCase().includes('DUAL');
+      const roleLabel = isDual ? ' (Dual Role)' : '';
+      const codeLabel = s.staffId ? ` [${s.staffId}]` : '';
+      return {
+        value: String(s._id),
+        label: `${s.name || 'Staff'}${codeLabel}${roleLabel}`,
+      };
+    });
+  }
+
   const users = await User.find({ status: 'ACTIVE' }).select('_id name role').sort({ name: 1 }).lean();
   return users.map(u => ({ value: String(u._id), label: u.name }));
 }
@@ -849,27 +1022,17 @@ const CATALOG = [
     rbacModule: 'Fee Management',
     rbacSubModule: 'reports',
     title: 'Fees — Fee Collection Register',
-    purpose: 'List all posted fee receipts and collection totals with itemized fee head amounts.',
+    purpose: 'Comprehensive fee collection register detailing receipts by tuition fee (base installment amount), fee heads, and late fee fines.',
     signatures: ['Admin & Accounts Manager', 'Accounts Officer', 'Principal / Director'],
     filterSchema: [
       { key: 'sessionId', label: 'Academic session', type: 'session' },
       { key: 'dateFrom', label: 'Date from', type: 'date' },
       { key: 'dateTo', label: 'Date to', type: 'date' },
       { key: 'programId', label: 'Program', type: 'program' },
+      { key: 'classId', label: 'Class', type: 'class' },
+      { key: 'sectionId', label: 'Section', type: 'section' },
       { key: 'feeHeadId', label: 'Fee head', type: 'feeHead' },
-      {
-        key: 'paymentMode',
-        label: 'Payment method',
-        type: 'select',
-        options: [
-          { value: 'Cash', label: 'Cash' },
-          { value: 'Bank Transfer', label: 'Bank Transfer' },
-          { value: 'Online', label: 'Online' },
-          { value: 'Cheque', label: 'Cheque' },
-        ],
-      },
-      { key: 'cashierId', label: 'Cashier', type: 'cashier' },
-      { key: 'search', label: 'Search', type: 'text', placeholder: 'Receipt #, challan #, student...' },
+      { key: 'search', label: 'Search', type: 'text', placeholder: 'Fee head name...' },
     ],
   },
   {
@@ -1095,15 +1258,12 @@ async function buildCollectionRegister(query = {}, ctx = null) {
   const explicitSessId = getExplicitSessionObjectId(query);
   const { start, end, startStr, endStr } = resolveDayBounds(query.dateFrom, query.dateTo, 90);
   const programIds = new Set(toObjectIds(query.programId).map(String));
-  const paymentModes = parseMulti(query.paymentMode)
-    .filter(m => !/^all$/i.test(m))
-    .map(m => m.toLowerCase());
-  const [cashierIds, headCtx, cashierOptions] = await Promise.all([
-    resolveCashierUserIds(query.cashierId),
+  const classIds = new Set(toObjectIds(query.classId).map(String));
+  const sectionIds = new Set(toObjectIds(query.sectionId).map(String));
+  const [headCtx, feeHeadOptions] = await Promise.all([
     loadFeeHeadFilterContext(query.feeHeadId),
-    buildCashierOptions(),
+    buildFeeHeadOptions(),
   ]);
-  const cashierSet = cashierIds ? new Set(cashierIds.map(String)) : null;
 
   const dateCond = {
     $or: [
@@ -1120,9 +1280,11 @@ async function buildCollectionRegister(query = {}, ctx = null) {
     })
       .populate({
         path: 'studentId',
-        select: 'fName lName rollNumber programId fatherOrguardian fatherName guardianName sessionId',
+        select: 'fName lName rollNumber programId classId sectionId fatherOrguardian fatherName guardianName sessionId',
         populate: [
           { path: 'programId', select: 'name' },
+          { path: 'classId', select: 'name' },
+          { path: 'sectionId', select: 'name' },
           { path: 'sessionId', select: 'name' },
         ],
       })
@@ -1140,8 +1302,12 @@ async function buildCollectionRegister(query = {}, ctx = null) {
     })
       .populate({
         path: 'studentId',
-        select: 'fName lName rollNumber programId fatherOrguardian fatherName guardianName sessionId',
-        populate: { path: 'programId', select: 'name' },
+        select: 'fName lName rollNumber programId classId sectionId fatherOrguardian fatherName guardianName sessionId',
+        populate: [
+          { path: 'programId', select: 'name' },
+          { path: 'classId', select: 'name' },
+          { path: 'sectionId', select: 'name' },
+        ],
       })
       .populate('challanId')
       .sort({ voidedAt: -1, createdAt: -1 })
@@ -1152,8 +1318,12 @@ async function buildCollectionRegister(query = {}, ctx = null) {
     })
       .populate({
         path: 'studentId',
-        select: 'fName lName rollNumber programId fatherOrguardian fatherName guardianName sessionId',
-        populate: { path: 'programId', select: 'name' },
+        select: 'fName lName rollNumber programId classId sectionId fatherOrguardian fatherName guardianName sessionId',
+        populate: [
+          { path: 'programId', select: 'name' },
+          { path: 'classId', select: 'name' },
+          { path: 'sectionId', select: 'name' },
+        ],
       })
       .sort({ updatedAt: -1 })
       .lean(),
@@ -1177,12 +1347,22 @@ async function buildCollectionRegister(query = {}, ctx = null) {
       const pid = String(student?.programId?._id || student?.programId || '');
       if (!programIds.has(pid)) return false;
     }
+    if (classIds.size > 0) {
+      const cid = String(student?.classId?._id || student?.classId || '');
+      if (!classIds.has(cid)) return false;
+    }
+    if (sectionIds.size > 0) {
+      const secId = String(student?.sectionId?._id || student?.sectionId || '');
+      if (!sectionIds.has(secId)) return false;
+    }
     if (searchRegex) {
       const hay = [
         fullName(student),
         student?.rollNumber,
         student?.fatherOrguardian || student?.fatherName || student?.guardianName,
         student?.programId?.name,
+        student?.classId?.name,
+        student?.sectionId?.name,
         ...extraTexts,
       ].filter(Boolean).join(' ');
       if (!searchRegex.test(hay)) return false;
@@ -1191,39 +1371,36 @@ async function buildCollectionRegister(query = {}, ctx = null) {
   };
 
   const filteredPosted = [];
-  const methodTotals = { Cash: 0, 'Bank Transfer': 0, Online: 0, Cheque: 0 };
   const headSummaryMap = {};
   const headCountMap = {};
   let tuitionTotalCollected = 0;
   let otherHeadsTotalCollected = 0;
+  let lateFeeTotalCollected = 0;
 
   for (const r of postedRaw) {
     const student = r.studentId;
     const challan = r.challanId;
     if (!matchesSession(challan, student)) continue;
-    const recById = String(r.recordedBy?._id || r.recordedBy || '');
-    if (cashierSet && !cashierSet.has(recById)) continue;
-    const modeRaw = String(r.paymentMode || 'Cash').trim();
-    if (paymentModes.length > 0 && !paymentModes.some(pm => modeRaw.toLowerCase().includes(pm) || pm.includes(modeRaw.toLowerCase()))) {
-      continue;
-    }
     if (!challanMatchesFeeHead(challan, headCtx, r)) continue;
-    if (!matchesCommonFilters(student, [r.receiptNo, challan?.challanNo, r.remarks, modeRaw])) continue;
+    if (!matchesCommonFilters(student, [r.receiptNo, challan?.challanNo, r.remarks])) continue;
 
-    const amt = Number(r.amountPaid || 0);
     const breakdownItems = getReceiptHeadBreakdown(r, challan);
 
-    filteredPosted.push({ r, student, challan, amt, modeRaw, breakdownItems });
+    // If headCtx is specified, only include items matching the filter
+    const matchingItems = headCtx
+      ? breakdownItems.filter(it => isHeadMatchingFilter(it.name, headCtx))
+      : breakdownItems;
 
-    if (/online/i.test(modeRaw)) methodTotals.Online += amt;
-    else if (/cheque|check/i.test(modeRaw)) methodTotals.Cheque += amt;
-    else if (/bank|transfer/i.test(modeRaw)) methodTotals['Bank Transfer'] += amt;
-    else methodTotals.Cash += amt;
+    if (matchingItems.length === 0) continue;
 
-    for (const it of breakdownItems) {
+    const receiptAmount = matchingItems.reduce((s, it) => s + Number(it.amount || 0), 0);
+    filteredPosted.push({ r, student, challan, amt: receiptAmount, matchingItems });
+
+    for (const it of matchingItems) {
       headSummaryMap[it.name] = (headSummaryMap[it.name] || 0) + it.amount;
       headCountMap[it.name] = (headCountMap[it.name] || 0) + 1;
       if (it.isTuition) tuitionTotalCollected += it.amount;
+      else if (it.isFine) lateFeeTotalCollected += it.amount;
       else otherHeadsTotalCollected += it.amount;
     }
   }
@@ -1237,147 +1414,112 @@ async function buildCollectionRegister(query = {}, ctx = null) {
     matchesCommonFilters(vc.studentId, [vc.challanNo, vc.remarks])
   );
 
-  const totalCollected = filteredPosted.reduce((s, x) => s + x.amt, 0);
+  // Discover all system heads (Tuition Fee + active FeeHeads in DB + Late Fee Fine + heads from receipts)
+  const allSystemHeads = new Set(['Tuition Fee']);
+  if (mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(FeeHead, 'find')) {
+    const dbHeads = await FeeHead.find({ status: { $ne: 'INACTIVE' } })
+      .select('name isTuition')
+      .sort({ name: 1 })
+      .lean();
+    dbHeads.forEach(h => {
+      if (h.name && !/tuition/i.test(h.name)) {
+        allSystemHeads.add(h.name);
+      }
+    });
+  }
+  allSystemHeads.add('Late Fee Fine');
+  Object.keys(headSummaryMap).forEach(name => allSystemHeads.add(name));
+
+  const candidateHeads = Array.from(allSystemHeads).filter(name => isHeadMatchingFilter(name, headCtx));
+
+  candidateHeads.sort((a, b) => {
+    const amtA = headSummaryMap[a] || 0;
+    const amtB = headSummaryMap[b] || 0;
+    if (amtB !== amtA) return amtB - amtA;
+    if (a === 'Tuition Fee') return -1;
+    if (b === 'Tuition Fee') return 1;
+    return a.localeCompare(b);
+  });
+
+  const totalCollected = candidateHeads.reduce((s, h) => s + (headSummaryMap[h] || 0), 0);
   const receiptCount = filteredPosted.length;
   const avgReceipt = receiptCount > 0 ? Math.round(totalCollected / receiptCount) : 0;
   const voidedExcludedCount = voidedReceipts.length;
 
-  const columns = [
-    { key: 'receiptNo', label: 'Receipt no.', align: 'left' },
-    { key: 'paidDate', label: 'Date', align: 'left' },
-    { key: 'studentInfo', label: 'Student / Roll # / Father', align: 'left' },
-    { key: 'programName', label: 'Program', align: 'left' },
-    { key: 'feeHead', label: 'Fee head & Amounts', align: 'left' },
-    { key: 'amountPaid', label: 'Amount', align: 'right' },
-    { key: 'paymentMode', label: 'Method', align: 'left' },
-  ];
-
-  const rows = filteredPosted.map(({ r, student, challan, amt, modeRaw, breakdownItems }) => {
-    const sid = student?._id ? String(student._id) : null;
-    const feeHeadText = breakdownItems.length > 0
-      ? breakdownItems.map(it => `${it.name}: Rs ${Number(it.amount).toLocaleString()}`).join(' • ')
-      : extractChallanFeeHeadLabel(challan, r.challanType, r);
-
+  const headBreakdownRows = candidateHeads.map((headName, idx) => {
+    const sumAmt = headSummaryMap[headName] || 0;
+    const count = headCountMap[headName] || 0;
+    const pct = totalCollected > 0 ? ((sumAmt / totalCollected) * 100).toFixed(1) : '0.0';
     return {
-      id: String(r._id),
-      receiptNo: r.receiptNo,
-      paidDate: formatDate(r.paidDate || r.createdAt),
-      studentInfo: formatStudentInfo(student),
-      studentName: buildStudentDisplayName(student),
-      programName: resolveProgramName(student),
-      feeHead: feeHeadText,
-      amountPaid: formatRs(amt),
-      paymentMode: modeRaw,
-      drilldownKey: sid ? 'fees-student-ledger' : undefined,
-      drilldownFilters: sid ? { studentId: sid } : undefined,
-      _raw: { amountPaid: amt, paidDate: r.paidDate || r.createdAt, cashierName: r.recordedBy?.name || 'Counter' },
+      id: `head-${idx}`,
+      headName,
+      collected: formatRs(sumAmt),
+      receipts: formatNum(count),
+      pct: `${pct}%`,
+      _raw: {
+        headName,
+        collected: sumAmt,
+        receipts: count,
+      },
     };
   });
 
+  const columns = [
+    { key: 'headName', label: 'Fee Head / Category', align: 'left' },
+    { key: 'collected', label: 'Amount Collected (Rs)', align: 'right' },
+    { key: 'pct', label: '% of Collection', align: 'right' },
+  ];
+
+  const rows = headBreakdownRows;
+
   const totalsRow = {
-    receiptNo: 'TOTAL',
-    paidDate: '',
-    studentInfo: `${formatNum(receiptCount)} posted receipts`,
-    studentName: `${formatNum(receiptCount)} posted receipts`,
-    programName: '',
-    feeHead: `Tuition: ${formatRs(tuitionTotalCollected)} • Heads: ${formatRs(otherHeadsTotalCollected)}`,
-    amountPaid: formatRs(totalCollected),
-    paymentMode: '',
+    headName: 'TOTAL',
+    collected: formatRs(totalCollected),
+    pct: '100%',
   };
 
-  const voidAuditRows = [
-    ...voidedReceipts.map(vr => ({
-      type: 'Voided Receipt',
-      referenceNo: vr.receiptNo,
-      date: formatDate(vr.voidedAt || vr.paidDate || vr.createdAt),
-      studentName: formatStudentInfo(vr.studentId),
-      amount: formatRs(vr.amountPaid || 0),
-      reason: vr.voidReason || vr.remarks || 'Receipt voided',
-    })),
-    ...voidedChallans.map(vc => ({
-      type: 'Voided Challan',
-      referenceNo: vc.challanNo,
-      date: formatDate(vc.updatedAt || vc.createdAt),
-      studentName: formatStudentInfo(vc.studentId),
-      amount: formatRs(vc.netPayable ?? vc.totalAmount ?? vc.amount ?? 0),
-      reason: vc.remarks || 'Challan voided',
-    })),
-  ];
+  const secondaryTables = [];
 
-  const headBreakdownRows = Object.entries(headSummaryMap)
-    .sort(([, a], [, b]) => b - a)
-    .map(([headName, sumAmt]) => {
-      const pct = totalCollected > 0 ? ((sumAmt / totalCollected) * 100).toFixed(1) : '0.0';
-      return {
-        headName,
-        collected: formatRs(sumAmt),
-        receipts: formatNum(headCountMap[headName] || 0),
-        pct: `${pct}%`,
-      };
-    });
+  const chartData = candidateHeads.map(headName => ({
+    name: headName,
+    value: headSummaryMap[headName] || 0,
+  }));
 
-  const secondaryTables = [
-    {
-      title: 'Head-wise Fee Collection Breakdown',
-      columns: [
-        { key: 'headName', label: 'Fee head / Category', align: 'left' },
-        { key: 'collected', label: 'Amount collected', align: 'right' },
-        { key: 'receipts', label: 'Receipts count', align: 'right' },
-        { key: 'pct', label: '% of Collection', align: 'right' },
-      ],
-      rows: headBreakdownRows,
-      totalsRow: {
-        headName: 'TOTAL',
-        collected: formatRs(totalCollected),
-        receipts: formatNum(receiptCount),
-        pct: '100%',
-      },
-    },
-    {
-      title: 'Voided Receipts & Challans Audit — excluded from totals',
-      columns: [
-        { key: 'type', label: 'Type', align: 'left' },
-        { key: 'referenceNo', label: 'Receipt / Challan no.', align: 'left' },
-        { key: 'date', label: 'Date', align: 'left' },
-        { key: 'studentName', label: 'Student', align: 'left' },
-        { key: 'amount', label: 'Amount', align: 'right' },
-        { key: 'reason', label: 'Reason / Remarks', align: 'left' },
-      ],
-      rows: voidAuditRows,
-    },
-  ];
-
-  const chartData = Object.entries(methodTotals)
-    .filter(([, v]) => v > 0)
-    .map(([name, value]) => ({ name, value: Math.round(value) }));
-
-  const charts = chartData.length
-    ? [{ type: 'bar', title: 'Collection by Payment Method', xKey: 'name', dataKey: 'value', data: chartData }]
+  const charts = chartData.length > 0
+    ? [{
+        type: 'bar',
+        title: 'Collection by Fee Head',
+        xKey: 'name',
+        dataKey: 'value',
+        data: chartData,
+        height: 260,
+      }]
     : [];
 
   const selectedFilters = await getFilterLabels(query, [
     { label: 'Date Range', value: `${startStr} to ${endStr}` },
-    ...(paymentModes.length ? [{ label: 'Method', value: parseMulti(query.paymentMode).join(', ') }] : []),
     ...(headCtx ? [{ label: 'Fee Head', value: headCtx.labels.join(', ') }] : []),
     ...(query.search ? [{ label: 'Search', value: String(query.search).trim() }] : []),
   ]);
 
-  const topMethod = chartData.sort((a, b) => b.value - a.value)[0];
+  const topHead = chartData.sort((a, b) => b.value - a.value)[0];
   const insightMsg = receiptCount === 0
     ? `No posted fee receipts recorded between ${startStr} and ${endStr}.`
-    : `Collected ${formatRs(totalCollected)} (Tuition: ${formatRs(tuitionTotalCollected)} • Heads: ${formatRs(otherHeadsTotalCollected)}) across ${formatNum(receiptCount)} receipts (avg ${formatRs(avgReceipt)}).${topMethod ? ` Top method: ${topMethod.name} (${formatRs(topMethod.value)}).` : ''} Excluded ${voidedReceipts.length} voided receipt(s) and ${voidedChallans.length} voided challan(s) from totals.`;
+    : `Collected ${formatRs(totalCollected)} across ${formatNum(receiptCount)} receipt(s) (Tuition: ${formatRs(tuitionTotalCollected)} • Heads: ${formatRs(otherHeadsTotalCollected)} • Late Fees: ${formatRs(lateFeeTotalCollected)}).${topHead ? ` Top head: ${topHead.name} (${formatRs(topHead.value)}).` : ''}`;
 
   return {
     signatures: ['Admin & Accounts Manager', 'Accounts Officer', 'Principal / Director'],
     selectedFilters,
     kpis: [
-      { key: 'collected', label: 'Total collected', value: formatRs(totalCollected), rawValue: totalCollected },
-      { key: 'tuitionCollected', label: 'Tuition collected', value: formatRs(tuitionTotalCollected), rawValue: tuitionTotalCollected },
-      { key: 'headsCollected', label: 'Fee heads collected', value: formatRs(otherHeadsTotalCollected), rawValue: otherHeadsTotalCollected },
+      { key: 'collected', label: 'Total collection', value: formatRs(totalCollected), rawValue: totalCollected },
+      { key: 'tuitionCollected', label: 'Tuition fee', value: formatRs(tuitionTotalCollected), rawValue: tuitionTotalCollected },
+      { key: 'headsCollected', label: 'Fee heads', value: formatRs(otherHeadsTotalCollected), rawValue: otherHeadsTotalCollected },
+      { key: 'lateFeeCollected', label: 'Late fee fines', value: formatRs(lateFeeTotalCollected), rawValue: lateFeeTotalCollected },
       { key: 'receipts', label: 'Receipts count', value: formatNum(receiptCount), rawValue: receiptCount },
       { key: 'averageReceipt', label: 'Average receipt', value: formatRs(avgReceipt), rawValue: avgReceipt },
       { key: 'voidedExcluded', label: 'Voided receipts excluded', value: formatNum(voidedExcludedCount), rawValue: voidedExcludedCount },
     ],
+    tableTitle: 'Head-wise Fee Collection Breakdown',
     columns,
     rows,
     totalsRow,
@@ -1388,10 +1530,11 @@ async function buildCollectionRegister(query = {}, ctx = null) {
       message: insightMsg,
     },
     rawExtra: {
-      filterOptions: { cashierId: cashierOptions },
+      filterOptions: { feeHeadId: feeHeadOptions },
       totalCollected,
       tuitionTotalCollected,
       otherHeadsTotalCollected,
+      lateFeeTotalCollected,
       receiptCount,
       avgReceipt,
       voidedExcludedCount,
@@ -1820,6 +1963,13 @@ async function buildStudentLedger(query = {}, ctx = null) {
   };
 
   // Section: Installment Plan Schedule Table
+  let totalPlanAgreed = 0;
+  let totalPlanDiscount = 0;
+  let totalPlanPaid = 0;
+  let totalPlanBalance = 0;
+  let genChallansCount = 0;
+  let ungenChallansCount = 0;
+
   const installmentRows = (student.installments || []).map((inst, idx) => {
     // Find matching candidate challans from regularChallans (all non-void regular challans)
     const candidates = regularChallans.filter(c =>
@@ -1845,10 +1995,18 @@ async function buildStudentLedger(query = {}, ctx = null) {
     const totalEffective = isSettled ? (directPaid + effectiveSettledArrears) : directPaid;
     const netDue = ch ? Number(ch.netPayable ?? ch.totalAmount ?? agreedAmt) : agreedAmt;
 
+    let instDiscount = 0;
+    if (student.isScholarship100 || inst.isScholarship100 || ch?.isScholarship100) {
+      instDiscount = agreedAmt;
+    } else {
+      const rawDisc = Number(ch ? (ch.discountAmount ?? ch.discount) : (inst.discountAmount ?? inst.discount)) || 0;
+      instDiscount = Math.min(agreedAmt, rawDisc);
+    }
+
     // Debt of superseded/settled challans is rolled forward into subsequent challans; ungenerated show agreed tuition
-    const bal = (isSuperseded || isSettled)
+    const bal = (isSuperseded || isSettled || student.isScholarship100 || instDiscount >= agreedAmt)
       ? 0
-      : (ch ? Math.max(0, netDue - directPaid) : Math.max(0, agreedAmt - directPaid));
+      : (ch ? Math.max(0, netDue - directPaid) : Math.max(0, agreedAmt - instDiscount - directPaid));
 
     let st = 'PENDING';
     let paidDisplay = formatRs(directPaid);
@@ -1869,6 +2027,8 @@ async function buildStudentLedger(query = {}, ctx = null) {
         paidDisplay = effectiveSettledArrears > 0
           ? `${formatRs(totalEffective)}\nDirect: ${formatRs(directPaid)} | Settled: ${formatRs(effectiveSettledArrears)}`
           : formatRs(directPaid);
+      } else if (student.isScholarship100 || instDiscount >= agreedAmt) {
+        st = 'PAID';
       } else {
         st = ch.status || (directPaid >= netDue ? 'PAID' : (directPaid > 0 ? 'PARTIAL' : 'PENDING'));
         if (Number(ch.excessCreditGenerated || 0) > 0 || (directPaid > netDue && netDue > 0)) {
@@ -1876,20 +2036,44 @@ async function buildStudentLedger(query = {}, ctx = null) {
         }
       }
     } else {
-      st = directPaid >= agreedAmt ? 'PAID' : (directPaid > 0 ? 'PARTIAL' : (inst.status || 'PENDING'));
+      if (student.isScholarship100 || instDiscount >= agreedAmt) {
+        st = 'PAID';
+      } else {
+        st = directPaid >= agreedAmt ? 'PAID' : (directPaid > 0 ? 'PARTIAL' : (inst.status || 'PENDING'));
+      }
     }
+
+    totalPlanAgreed += agreedAmt;
+    totalPlanDiscount += instDiscount;
+    totalPlanPaid += directPaid;
+    totalPlanBalance += bal;
+    if (ch) genChallansCount += 1;
+    else ungenChallansCount += 1;
 
     return {
       installmentNo: `Inst #${inst.installmentNumber || (idx + 1)}`,
       dueDate: formatDate(inst.dueDate),
       month: inst.month || '—',
       agreedAmount: formatRs(agreedAmt),
+      discount: formatRs(instDiscount),
       challanStatus: ch ? `Generated (#${ch.challanNo})` : 'Not Generated',
       paidAmount: paidDisplay,
       balance: formatRs(bal),
       status: st,
     };
   });
+
+  const installmentTotalsRow = {
+    installmentNo: 'Decided Fee Total',
+    dueDate: '—',
+    month: `${installmentRows.length} installment(s)`,
+    agreedAmount: formatRs(totalPlanAgreed),
+    discount: formatRs(totalPlanDiscount),
+    challanStatus: `${genChallansCount} gen / ${ungenChallansCount} ungen`,
+    paidAmount: formatRs(totalPlanPaid),
+    balance: formatRs(totalPlanBalance),
+    status: totalPlanBalance === 0 ? 'CLEARED' : 'OUTSTANDING',
+  };
 
   // Section: Session Fee Breakdown & Standing Analytics
   // 1. Separate non-absentee fee heads from absentee fines in assessed charges across all regular challans
@@ -1930,43 +2114,105 @@ async function buildStudentLedger(query = {}, ctx = null) {
   const rem3 = Math.max(0, rem2 - absenteePaid);
   const tuitionPaid = Math.min(tuitionBilled, rem3);
 
+  const assessedTuition = tuitionBilled > 0
+    ? tuitionBilled
+    : (student.isScholarship100 ? Number(student.tuitionFee || 0) : 0);
+  const challanDiscounts = regularChallans.reduce((s, c) => s + Number(c.discountAmount ?? c.discount ?? 0), 0);
+  const tuitionDiscount = student.isScholarship100
+    ? assessedTuition
+    : Math.min(assessedTuition, Math.max(challanDiscounts, discBilled));
+  const tuitionPending = student.isScholarship100
+    ? 0
+    : Math.max(0, assessedTuition - tuitionDiscount - tuitionPaid);
+
+  let tuitionStatus = 'Pending';
+  if (student.isScholarship100) {
+    tuitionStatus = '100% Scholarship';
+  } else if (tuitionPaid + tuitionDiscount >= assessedTuition && assessedTuition > 0) {
+    tuitionStatus = 'Fully Settled';
+  } else if (tuitionPaid > 0) {
+    tuitionStatus = 'Partially Paid';
+  } else if (assessedTuition === 0) {
+    tuitionStatus = 'None';
+  } else {
+    tuitionStatus = 'Pending';
+  }
+
+  const headsPending = Math.max(0, regularHeadsBilled - headsPaid);
+  const headsStatus = headsPaid >= regularHeadsBilled
+    ? (regularHeadsBilled === 0 ? 'None' : 'Cleared')
+    : (headsPaid > 0 ? 'Partially Paid' : 'Pending');
+
+  const latePending = Math.max(0, lateBilled - latePaid);
+  const lateStatus = latePaid >= lateBilled
+    ? (lateBilled === 0 ? 'None' : 'Cleared')
+    : 'Unpaid';
+
+  const absenteePending = Math.max(0, absenteeBilled - absenteePaid);
+  const absenteeStatus = absenteePaid >= absenteeBilled
+    ? (absenteeBilled === 0 ? 'None' : 'Cleared')
+    : 'Unpaid';
+
+  const effectiveConcession = student.isScholarship100 ? tuitionDiscount : discBilled;
+
   const analyticsRows = [
     {
       category: 'Tuition Fee (Agreed Package)',
-      totalAmount: formatRs(tuitionBilled),
+      totalAmount: formatRs(assessedTuition),
+      discount: formatRs(tuitionDiscount),
       paidAmount: formatRs(tuitionPaid),
-      pendingAmount: formatRs(Math.max(0, tuitionBilled - tuitionPaid)),
-      status: tuitionPaid >= tuitionBilled ? 'Fully Settled' : (tuitionPaid > 0 ? 'Partially Paid' : (tuitionBilled === 0 ? 'None' : 'Pending')),
+      pendingAmount: formatRs(tuitionPending),
+      status: tuitionStatus,
     },
     {
       category: 'Fee Heads (Admission, Allied, Lab, etc.)',
       totalAmount: formatRs(regularHeadsBilled),
+      discount: formatRs(0),
       paidAmount: formatRs(headsPaid),
-      pendingAmount: formatRs(Math.max(0, regularHeadsBilled - headsPaid)),
-      status: headsPaid >= regularHeadsBilled ? 'Cleared' : (headsPaid > 0 ? 'Partially Paid' : (regularHeadsBilled === 0 ? 'None' : 'Pending')),
+      pendingAmount: formatRs(headsPending),
+      status: headsStatus,
     },
     {
       category: 'Late Fee Fines',
       totalAmount: formatRs(lateBilled),
+      discount: formatRs(0),
       paidAmount: formatRs(latePaid),
-      pendingAmount: formatRs(Math.max(0, lateBilled - latePaid)),
-      status: latePaid >= lateBilled ? 'Cleared' : (lateBilled === 0 ? 'None' : 'Unpaid'),
+      pendingAmount: formatRs(latePending),
+      status: lateStatus,
     },
     {
       category: 'Absentee Fines',
       totalAmount: formatRs(absenteeBilled),
+      discount: formatRs(0),
       paidAmount: formatRs(absenteePaid),
-      pendingAmount: formatRs(Math.max(0, absenteeBilled - absenteePaid)),
-      status: absenteePaid >= absenteeBilled ? 'Cleared' : (absenteeBilled === 0 ? 'None' : 'Unpaid'),
+      pendingAmount: formatRs(absenteePending),
+      status: absenteeStatus,
     },
     {
       category: 'Approved Concessions & Waivers',
-      totalAmount: formatRs(discBilled),
-      paidAmount: formatRs(discBilled),
-      pendingAmount: '—',
-      status: 'Deducted from Ledger',
+      totalAmount: formatRs(effectiveConcession),
+      discount: formatRs(effectiveConcession),
+      paidAmount: formatRs(effectiveConcession),
+      pendingAmount: formatRs(0),
+      status: student.isScholarship100 ? '100% Scholarship (Deducted)' : 'Deducted from Ledger',
     },
   ];
+
+  const totalAssessedSum = assessedTuition + regularHeadsBilled + lateBilled + absenteeBilled;
+  const totalDiscountSum = tuitionDiscount;
+  const totalPaidSum = tuitionPaid + headsPaid + latePaid + absenteePaid;
+  const totalPendingSum = student.isScholarship100
+    ? Math.max(0, headsPending + latePending + absenteePending)
+    : Math.max(0, totalAssessedSum - totalDiscountSum - totalPaidSum);
+
+  const analyticsTotalsRow = {
+    category: 'TOTAL',
+    totalAmount: formatRs(totalAssessedSum),
+    discount: formatRs(totalDiscountSum),
+    paidAmount: formatRs(totalPaidSum),
+    pendingAmount: formatRs(totalPendingSum),
+    status: totalPendingSum === 0 ? 'CLEARED' : (totalPaidSum > 0 || totalDiscountSum > 0 ? 'PARTIAL' : 'OUTSTANDING'),
+  };
 
   // Section: Extra Fee Challans & Payments
   const extraChallanRows = extraChallans.map(ec => {
@@ -2022,12 +2268,14 @@ async function buildStudentLedger(query = {}, ctx = null) {
         { key: 'dueDate', label: 'Due date', align: 'left' },
         { key: 'month', label: 'Month', align: 'left' },
         { key: 'agreedAmount', label: 'Agreed tuition (Rs)', align: 'right' },
+        { key: 'discount', label: 'Discount (Rs)', align: 'right' },
         { key: 'challanStatus', label: 'Challan status', align: 'left' },
         { key: 'paidAmount', label: 'Paid (Rs)', align: 'right' },
         { key: 'balance', label: 'Balance (Rs)', align: 'right' },
         { key: 'status', label: 'Status', align: 'left' },
       ],
       rows: installmentRows,
+      totalsRow: installmentTotalsRow,
     },
     {
       title: 'Session Fee Standing & Breakdown Analytics',
@@ -2035,11 +2283,13 @@ async function buildStudentLedger(query = {}, ctx = null) {
       columns: [
         { key: 'category', label: 'Fee category', align: 'left' },
         { key: 'totalAmount', label: 'Total assessed (Rs)', align: 'right' },
+        { key: 'discount', label: 'Discount (Rs)', align: 'right' },
         { key: 'paidAmount', label: 'Paid / Collected (Rs)', align: 'right' },
         { key: 'pendingAmount', label: 'Pending (Rs)', align: 'right' },
         { key: 'status', label: 'Standing / Status', align: 'left' },
       ],
       rows: analyticsRows,
+      totalsRow: analyticsTotalsRow,
     },
   ];
 
@@ -2136,18 +2386,25 @@ async function buildStudentLedger(query = {}, ctx = null) {
     });
   }
 
+  const progName = resolveProgramName(student);
+  const className = resolveClassName(student);
+  const secName = student.sectionId?.name || '';
+  const progClassSec = [progName, className, secName].filter((v) => v && v !== '—').join(' / ');
+
   const selectedFilters = await getFilterLabels(query, [
     { label: 'Student', value: buildStudentDisplayName(student) },
     { label: 'Father / Guardian', value: student.fatherOrguardian || student.fatherName || student.guardianName || '—' },
-    { label: 'Program / Class', value: `${resolveProgramName(student)} / ${resolveClassName(student)}` },
+    { label: 'Program / Class / Section', value: progClassSec || '—' },
   ]);
 
   const studentProfile = {
     name: fullName(student),
     rollNumber: student.rollNumber || '—',
     fatherName: student.fatherOrguardian || student.fatherName || student.guardianName || '—',
-    program: resolveProgramName(student),
-    class: resolveClassName(student),
+    program: progName,
+    class: className,
+    section: secName,
+    programClassSection: progClassSec || '—',
     session: student.sessionId?.name || '—',
     agreedTuitionFee: Number(student.tuitionFee || 0),
     numberOfInstallments: Number(student.numberOfInstallments || student.installments?.length || 1),
@@ -2172,6 +2429,7 @@ async function buildStudentLedger(query = {}, ctx = null) {
       { key: 'paid', label: 'Paid / Credited', value: formatRs(totalPaid), rawValue: totalPaid },
       { key: 'outstanding', label: 'Outstanding balance', value: formatRs(closingBalance), rawValue: closingBalance },
     ],
+    tableTitle: 'Head-wise Fee Collection Breakdown',
     columns,
     rows,
     totalsRow,
@@ -2790,6 +3048,7 @@ async function buildReceivablesAgeing(query = {}, ctx = null) {
       { key: 'days16To50', label: '16–50 days (Follow-up)', value: formatRs(days16To50Amt), rawValue: days16To50Amt },
       { key: 'days50Plus', label: '50+ days (Escalate)', value: formatRs(days50PlusAmt), rawValue: days50PlusAmt },
     ],
+    tableTitle: 'Head-wise Fee Collection Breakdown',
     columns,
     rows,
     totalsRow,
@@ -3099,7 +3358,17 @@ async function buildScholarships(query = {}, ctx = null) {
       .populate('classId', 'name')
       .lean(),
     Program.find().select('_id name code').lean(),
-    FeeStructure.find({ ...(explicitSessId ? { sessionId: explicitSessId } : {}) })
+    FeeStructure.find({
+      ...(explicitSessId
+        ? {
+            $or: [
+              { sessionId: explicitSessId },
+              { sessionId: null },
+              { sessionId: { $exists: false } },
+            ],
+          }
+        : {}),
+    })
       .populate('feeHeads.headId')
       .lean(),
   ]);
@@ -3167,12 +3436,16 @@ async function buildScholarships(query = {}, ctx = null) {
   for (const prog of programs) {
     const pid = String(prog._id);
     if (!progStandardFeeMap.has(pid) || progStandardFeeMap.get(pid) <= 0) {
-      const nonScholarship = students.filter(s => String(s.programId?._id || s.programId) === pid && !s.isScholarship100 && Number(s.tuitionFee || 0) > 0);
-      let fee = nonScholarship.length ? Math.max(...nonScholarship.map(s => Number(s.tuitionFee || 0))) : 0;
-      if (fee <= 0) {
-        const anyWithInstallments = students.filter(s => String(s.programId?._id || s.programId) === pid && !s.isScholarship100 && Array.isArray(s.installments) && s.installments.length);
-        fee = anyWithInstallments.length ? Math.max(...anyWithInstallments.map(s => s.installments.reduce((sum, i) => sum + Number(i.amount || 0), 0))) : 0;
-      }
+      const candidateFees = students
+        .filter(s => String(s.programId?._id || s.programId) === pid)
+        .map(s => {
+          const plan = Array.isArray(s.installments) && s.installments.length
+            ? s.installments.reduce((sum, i) => sum + Number(i.amount ?? i.basePayable ?? i.totalAmount ?? i.discountAmount ?? i.discount ?? 0), 0)
+            : 0;
+          return Math.max(Number(s.tuitionFee || 0), plan);
+        })
+        .filter(f => f > 0);
+      const fee = candidateFees.length ? Math.max(...candidateFees) : 0;
       progStandardFeeMap.set(pid, fee);
     }
   }
@@ -3194,14 +3467,29 @@ async function buildScholarships(query = {}, ctx = null) {
     const benchmark = classProgStandardFeeMap.get(`${pid}_${cid}`) || progStandardFeeMap.get(pid) || 0;
     const isFull = Boolean(s.isScholarship100);
 
-    const agreedRaw = isFull
-      ? 0
-      : (s.tuitionFee != null ? Number(s.tuitionFee) : (Array.isArray(s.installments) && s.installments.length ? s.installments.reduce((sum, i) => sum + Number(i.amount || 0), 0) : benchmark));
+    const installmentPlanTotal = Array.isArray(s.installments) && s.installments.length > 0
+      ? s.installments.reduce((sum, i) => sum + Number(i.amount ?? i.basePayable ?? i.totalAmount ?? i.discountAmount ?? i.discount ?? 0), 0)
+      : 0;
+    const studentBasePackage = Math.max(Number(s.tuitionFee || 0), installmentPlanTotal);
 
-    const standardFee = Math.max(benchmark, agreedRaw);
-    const decidedFee = agreedRaw;
-    const grantAmount = Math.max(0, standardFee - decidedFee);
-    const grantPct = standardFee > 0 ? Math.round((grantAmount / standardFee) * 100) : (isFull ? 100 : 0);
+    let standardFee = 0;
+    let decidedFee = 0;
+    let grantAmount = 0;
+    let grantPct = 0;
+
+    if (isFull) {
+      standardFee = Math.max(benchmark, studentBasePackage);
+      decidedFee = 0;
+      grantAmount = standardFee;
+      grantPct = 100;
+    } else {
+      decidedFee = studentBasePackage > 0
+        ? (s.tuitionFee != null && Number(s.tuitionFee) > 0 ? Number(s.tuitionFee) : studentBasePackage)
+        : benchmark;
+      standardFee = Math.max(benchmark, decidedFee, studentBasePackage);
+      grantAmount = Math.max(0, standardFee - decidedFee);
+      grantPct = standardFee > 0 ? Math.round((grantAmount / standardFee) * 100) : 0;
+    }
 
     // Track program & class metrics for the trend chart
     const progClassKey = `${pid}_${cid}`;

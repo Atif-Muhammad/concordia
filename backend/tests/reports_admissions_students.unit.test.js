@@ -315,7 +315,7 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
     assert.strictEqual(fakeInqDoc.followUps.length, 1);
   });
 
-  it('Page 7: students-master-register filters active by default and masks phone when unauthorized', async () => {
+  it('Page 7: students-master-register defaults to all statuses, includes referral column, and masks phone when unauthorized', async () => {
     const p1 = new mongoose.Types.ObjectId();
     let capturedQuery = null;
 
@@ -333,14 +333,24 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
           programId: { _id: p1, name: 'ICS' },
           classId: { name: '1st Year' },
           sectionId: { name: 'A' },
+          scholarshipStaffName: 'Prof. Tariq (ST-101)',
+          scholarshipAuthority: 'WWF',
           status: 'ACTIVE',
         },
       ]);
     });
 
     const restricted = await studentsReports.HANDLERS['students-master-register']({ programId: String(p1) }, restrictedUser);
-    assert(JSON.stringify(capturedQuery).includes('passedOut'));
+    // Defaults to all statuses: captured query does not force passedOut constraint
+    assert.strictEqual(JSON.stringify(capturedQuery).includes('passedOut'), false);
     assert.strictEqual(restricted.rows[0].guardianPhone, '••••4567');
+    assert.strictEqual(restricted.columns.some((c) => c.key === 'referral'), true);
+    assert(restricted.rows[0].referral.includes('Staff: Prof. Tariq'));
+    assert(restricted.rows[0].referral.includes('Auth: WWF'));
+
+    // When status='ACTIVE' is requested explicitly, active filter is applied
+    await studentsReports.HANDLERS['students-master-register']({ programId: String(p1), status: 'ACTIVE' }, restrictedUser);
+    assert(JSON.stringify(capturedQuery).includes('passedOut'));
 
     const adminRes = await studentsReports.HANDLERS['students-master-register']({ programId: String(p1) }, superUser);
     assert.strictEqual(adminRes.rows[0].guardianPhone, '03001234567');
@@ -497,5 +507,275 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
     const struckOnly = await studentsReports.HANDLERS['students-status-movement']({ movementType: 'STRUCK_OFF' }, superUser);
     assert.strictEqual(struckOnly.rows.length, 1);
     assert.strictEqual(struckOnly.rows[0].rollNumber, 'R-2');
+  });
+
+  it('Page 9: students-profile-360 includes Installment Report before Fee History with accurate remaining and challan statuses', async () => {
+    const stuId = new mongoose.Types.ObjectId();
+    const inst1Id = new mongoose.Types.ObjectId();
+    const inst2Id = new mongoose.Types.ObjectId();
+    const inst3Id = new mongoose.Types.ObjectId();
+
+    const studentDoc = {
+      _id: stuId,
+      rollNumber: 'FSC-360',
+      fName: 'Hamza',
+      lName: 'Khan',
+      fatherOrguardian: 'Tariq Khan',
+      programId: { name: 'FSc Pre-Medical' },
+      classId: { name: '1st Year' },
+      sectionId: { name: 'Section A' },
+      tuitionFee: 90000,
+      status: 'ACTIVE',
+      installments: [
+        {
+          _id: inst1Id,
+          installmentNumber: 1,
+          month: 'Sep 2026',
+          dueDate: new Date('2026-09-10'),
+          amount: 30000,
+          basePayable: 30000,
+          paidAmount: 30000,
+          status: 'PAID',
+          challanGenerated: true,
+        },
+        {
+          _id: inst2Id,
+          installmentNumber: 2,
+          month: 'Oct 2026',
+          dueDate: new Date('2026-10-10'),
+          amount: 30000,
+          basePayable: 30000,
+          paidAmount: 10000,
+          status: 'PARTIAL',
+          challanGenerated: true,
+        },
+        {
+          _id: inst3Id,
+          installmentNumber: 3,
+          month: 'Nov 2026',
+          dueDate: new Date('2026-11-10'),
+          amount: 30000,
+          basePayable: 30000,
+          paidAmount: 0,
+          status: 'PENDING',
+          challanGenerated: false,
+        },
+      ],
+    };
+
+    stubCommonRefs({});
+    stubMethod(models.Student, 'findById', () => makeChain(studentDoc));
+    stubMethod(models.Attendance, 'find', () => makeChain([]));
+    stubMethod(models.FeeChallan, 'find', () =>
+      makeChain([
+        {
+          _id: new mongoose.Types.ObjectId(),
+          installmentId: inst1Id,
+          installmentNumber: 1,
+          challanNo: 'CH-101',
+          month: 'Sep 2026',
+          basePayable: 30000,
+          headsAmount: 0,
+          discountAmount: 0,
+          totalAmount: 30000,
+          paidAmount: 30000,
+          status: 'PAID',
+          dueDate: new Date('2026-09-10'),
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          installmentId: inst2Id,
+          installmentNumber: 2,
+          challanNo: 'CH-102',
+          month: 'Oct 2026',
+          basePayable: 30000,
+          headsAmount: 2000,
+          discountAmount: 1000,
+          totalAmount: 31000,
+          paidAmount: 10000,
+          status: 'PARTIAL',
+          dueDate: new Date('2026-10-10'),
+        },
+      ])
+    );
+    stubMethod(models.ExtraChallan, 'find', () => makeChain([]));
+    stubMethod(models.ExamResult, 'find', () => makeChain([]));
+
+    const res = await studentsReports.HANDLERS['students-profile-360']({ studentId: String(stuId) }, superUser);
+
+    // 1. Verify secondaryTables ordering: Installment Report must be before Fee History
+    assert(Array.isArray(res.secondaryTables) && res.secondaryTables.length >= 2);
+    const instTableIdx = res.secondaryTables.findIndex((t) => t.title === 'Installment Report');
+    const feeHistoryIdx = res.secondaryTables.findIndex((t) => t.title === 'Fee History');
+    assert(instTableIdx !== -1, 'Installment Report table must exist in secondaryTables');
+    assert(feeHistoryIdx !== -1, 'Fee History table must exist in secondaryTables');
+    assert(instTableIdx < feeHistoryIdx, 'Installment Report section must appear before Fee History section');
+
+    // 2. Verify Installment Report columns and contents
+    const instTable = res.secondaryTables[instTableIdx];
+    assert.deepStrictEqual(
+      instTable.columns.map((c) => c.key),
+      ['installmentNo', 'month', 'dueDate', 'tuitionFee', 'discountAmount', 'paidAmount', 'remaining', 'status', 'challanStatus']
+    );
+    assert.strictEqual(instTable.rows.length, 3);
+
+    // Row 1: Fully Paid & Generated
+    assert.strictEqual(instTable.rows[0].installmentNo, 'Inst #1');
+    assert.strictEqual(instTable.rows[0].tuitionFee, 'Rs 30,000');
+    assert.strictEqual(instTable.rows[0].discountAmount, 'Rs 0');
+    assert.strictEqual(instTable.rows[0].paidAmount, 'Rs 30,000');
+    assert.strictEqual(instTable.rows[0].remaining, 'Rs 0');
+    assert.strictEqual(instTable.rows[0].status, 'PAID');
+    assert.strictEqual(instTable.rows[0].challanStatus, 'Generated (#CH-101)');
+
+    // Row 2: Partial with Rs 1,000 discount & Generated
+    assert.strictEqual(instTable.rows[1].installmentNo, 'Inst #2');
+    assert.strictEqual(instTable.rows[1].tuitionFee, 'Rs 30,000');
+    assert.strictEqual(instTable.rows[1].discountAmount, 'Rs 1,000');
+    assert.strictEqual(instTable.rows[1].paidAmount, 'Rs 10,000');
+    assert.strictEqual(instTable.rows[1].remaining, 'Rs 19,000');
+    assert.strictEqual(instTable.rows[1].status, 'PARTIAL');
+    assert.strictEqual(instTable.rows[1].challanStatus, 'Generated (#CH-102)');
+
+    // Row 3: Pending & Ungenerated
+    assert.strictEqual(instTable.rows[2].installmentNo, 'Inst #3');
+    assert.strictEqual(instTable.rows[2].tuitionFee, 'Rs 30,000');
+    assert.strictEqual(instTable.rows[2].discountAmount, 'Rs 0');
+    assert.strictEqual(instTable.rows[2].paidAmount, 'Rs 0');
+    assert.strictEqual(instTable.rows[2].remaining, 'Rs 30,000');
+    assert.strictEqual(instTable.rows[2].status, 'PENDING');
+    assert.strictEqual(instTable.rows[2].challanStatus, 'Ungenerated');
+
+    // Totals row for Installments
+    assert.strictEqual(instTable.totalsRow.tuitionFee, 'Rs 90,000');
+    assert.strictEqual(instTable.totalsRow.discountAmount, 'Rs 1,000');
+    assert.strictEqual(instTable.totalsRow.paidAmount, 'Rs 40,000');
+    assert.strictEqual(instTable.totalsRow.remaining, 'Rs 49,000');
+    assert.strictEqual(instTable.totalsRow.challanStatus, '2 gen / 1 ungen');
+
+    // 3. Verify Fee History columns: Remaining is before Status
+    const feeHistoryTable = res.secondaryTables[feeHistoryIdx];
+    assert.deepStrictEqual(
+      feeHistoryTable.columns.map((c) => c.key),
+      ['type', 'challanNo', 'monthDueDate', 'baseAmount', 'extraAmount', 'discountAmount', 'totalAmount', 'paidAmount', 'remaining', 'status']
+    );
+
+    // Fee History Row 1: Total 30k, Paid 30k, Remaining 0
+    assert.strictEqual(feeHistoryTable.rows[0].totalAmount, 'Rs 30,000');
+    assert.strictEqual(feeHistoryTable.rows[0].paidAmount, 'Rs 30,000');
+    assert.strictEqual(feeHistoryTable.rows[0].remaining, 'Rs 0');
+
+    // Fee History Row 2: Total 31k, Paid 10k, Remaining 21k
+    assert.strictEqual(feeHistoryTable.rows[1].totalAmount, 'Rs 31,000');
+    assert.strictEqual(feeHistoryTable.rows[1].paidAmount, 'Rs 10,000');
+    assert.strictEqual(feeHistoryTable.rows[1].remaining, 'Rs 21,000');
+
+    // Fee History Totals Row: Total 61k, Paid 40k, Remaining 21k
+    assert.strictEqual(feeHistoryTable.totalsRow.totalAmount, 'Rs 61,000');
+    assert.strictEqual(feeHistoryTable.totalsRow.paidAmount, 'Rs 40,000');
+    assert.strictEqual(feeHistoryTable.totalsRow.remaining, 'Rs 21,000');
+
+    // 4. Verify selectedFilters Student label format: rollnumber -- studentname/fathername (program--class-section)
+    const studentFilter = res.selectedFilters.find((f) => f.label === 'Student');
+    assert(studentFilter, 'Student selected filter must exist');
+    assert.strictEqual(
+      studentFilter.value,
+      'FSC-360 -- Hamza Khan/Tariq Khan (FSc Pre-Medical--1st Year-Section A)'
+    );
+  });
+
+  it('Page 9: students-profile-360 handles 100% scholarship student with full discount and Rs 0 remaining in Installment Report', async () => {
+    const stuId = new mongoose.Types.ObjectId();
+    const inst1Id = new mongoose.Types.ObjectId();
+    const inst2Id = new mongoose.Types.ObjectId();
+
+    const studentDoc = {
+      _id: stuId,
+      rollNumber: 'PSH-HSSC-26-001',
+      fName: 'Atif',
+      lName: 'Muhammad',
+      fatherOrguardian: 'Father Name',
+      programId: { name: 'FSC Pre Engineering' },
+      classId: { name: '1st year' },
+      sectionId: { name: 'Boys' },
+      tuitionFee: 120000,
+      status: 'ACTIVE',
+      isScholarship100: true,
+      installments: [
+        {
+          _id: inst1Id,
+          installmentNumber: 1,
+          month: 'November',
+          dueDate: new Date('2026-11-29'),
+          amount: 20000,
+          basePayable: 20000,
+          paidAmount: 0,
+          status: 'PAID',
+          challanGenerated: true,
+        },
+        {
+          _id: inst2Id,
+          installmentNumber: 2,
+          month: 'December',
+          dueDate: new Date('2026-12-29'),
+          amount: 20000,
+          basePayable: 20000,
+          paidAmount: 0,
+          status: 'PAID',
+          challanGenerated: false,
+        },
+      ],
+    };
+
+    stubCommonRefs({});
+    stubMethod(models.Student, 'findById', () => makeChain(studentDoc));
+    stubMethod(models.Attendance, 'find', () => makeChain([]));
+    stubMethod(models.FeeChallan, 'find', () =>
+      makeChain([
+        {
+          _id: new mongoose.Types.ObjectId(),
+          installmentId: inst1Id,
+          installmentNumber: 1,
+          challanNo: '64117378',
+          month: 'November',
+          basePayable: 20000,
+          headsAmount: 0,
+          discountAmount: 20000,
+          totalAmount: 0,
+          paidAmount: 0,
+          status: 'PAID',
+          dueDate: new Date('2026-11-29'),
+        },
+      ])
+    );
+    stubMethod(models.ExtraChallan, 'find', () => makeChain([]));
+    stubMethod(models.ExamResult, 'find', () => makeChain([]));
+
+    const res = await studentsReports.HANDLERS['students-profile-360']({ studentId: String(stuId) }, superUser);
+
+    const instTable = res.secondaryTables.find((t) => t.title === 'Installment Report');
+    assert(instTable, 'Installment Report table must exist');
+
+    // Both rows must show 20k tuition, 20k discount, 0 paid, 0 remaining
+    assert.strictEqual(instTable.rows[0].tuitionFee, 'Rs 20,000');
+    assert.strictEqual(instTable.rows[0].discountAmount, 'Rs 20,000');
+    assert.strictEqual(instTable.rows[0].paidAmount, 'Rs 0');
+    assert.strictEqual(instTable.rows[0].remaining, 'Rs 0');
+    assert.strictEqual(instTable.rows[0].status, 'PAID');
+    assert.strictEqual(instTable.rows[0].challanStatus, 'Generated (#64117378)');
+
+    assert.strictEqual(instTable.rows[1].tuitionFee, 'Rs 20,000');
+    assert.strictEqual(instTable.rows[1].discountAmount, 'Rs 20,000');
+    assert.strictEqual(instTable.rows[1].paidAmount, 'Rs 0');
+    assert.strictEqual(instTable.rows[1].remaining, 'Rs 0');
+    assert.strictEqual(instTable.rows[1].status, 'PAID');
+    assert.strictEqual(instTable.rows[1].challanStatus, 'Ungenerated');
+
+    // Totals row: 40k tuition, 40k discount, 0 paid, 0 remaining, status CLEARED
+    assert.strictEqual(instTable.totalsRow.tuitionFee, 'Rs 40,000');
+    assert.strictEqual(instTable.totalsRow.discountAmount, 'Rs 40,000');
+    assert.strictEqual(instTable.totalsRow.paidAmount, 'Rs 0');
+    assert.strictEqual(instTable.totalsRow.remaining, 'Rs 0');
+    assert.strictEqual(instTable.totalsRow.status, 'CLEARED');
   });
 });

@@ -32,6 +32,7 @@ import {
   Edit,
   Trash2,
   Printer,
+  RotateCcw,
   Eye,
   Lock,
   Check,
@@ -64,6 +65,7 @@ import {
 } from "./feeFinancialUtils";
 import { openManagedPrintWindow } from "@/lib/managedPrint";
 import { PaymentDialog } from "./PaymentDialog";
+import { ReversePaymentsPane } from "./ReversePaymentsPane";
 import { ChallanDetailsDialog } from "./ChallanDetailsDialog";
 import usePermissions from "@/hooks/usePermissions";
 import { isStudentActive } from "@/lib/studentStatus";
@@ -85,6 +87,9 @@ export const ExtraChallansTab = ({
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const { canCreate, canUpdate, canDelete, canPayFee } = usePermissions("Fee Management", "extra-challans");
+  const { hasAction: hasChallanAction } = usePermissions("Fee Management", "challans");
+  const canReversePayment = hasChallanAction("reversePayment");
+  const [reverseChallan, setReverseChallan] = useState(null);
 
   const { data: fetchedSections = [] } = useQuery({
     queryKey: ['sections'],
@@ -793,6 +798,24 @@ export const ExtraChallansTab = ({
                               </Button>
                             </TooltipTrigger>
                             <TooltipContent>Record Payment</TooltipContent>
+                          </Tooltip>
+                        )}
+                        {canReversePayment && Number(challan.paidAmount || 0) > 0 && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-8 px-2 text-rose-600 border-rose-200 hover:bg-rose-50"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setReverseChallan({ ...challan, isExtra: true, challanType: 'FEE_HEADS_ONLY' });
+                                }}
+                              >
+                                <RotateCcw className="w-4 h-4" />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent>Payments / Reverse</TooltipContent>
                           </Tooltip>
                         )}
                         {canUpdate && ((challan.status !== "PAID" && challan.status !== "SETTLED" && challan.status !== "SUPERSEDED" && !(Number(challan.paidAmount || 0) >= Number(challan.totalAmount || 0) && Number(challan.totalAmount || 0) > 0)) ? (
@@ -1824,6 +1847,17 @@ export const ExtraChallansTab = ({
         onPaymentSuccess={() => {
           queryClient.invalidateQueries({ queryKey: ['extraChallans'] });
           queryClient.invalidateQueries({ queryKey: ['feeChallans'] });
+        }}
+      />
+
+      {/* Payments of an extra challan, with reversal */}
+      <ReversePaymentsPane
+        open={Boolean(reverseChallan)}
+        onOpenChange={(o) => { if (!o) setReverseChallan(null); }}
+        challan={reverseChallan}
+        onReversed={() => {
+          queryClient.invalidateQueries({ queryKey: ['extraChallans'] });
+          queryClient.invalidateQueries({ queryKey: ['wallets'] });
         }}
       />
 

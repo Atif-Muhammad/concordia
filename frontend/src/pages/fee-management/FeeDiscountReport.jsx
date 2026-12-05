@@ -683,7 +683,7 @@ export const FeeDiscountReport = ({
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html,
       title: `Student Discount Report - ${selectedMonth}`,
       toast,

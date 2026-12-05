@@ -251,22 +251,42 @@ describe('Canonical Active-Student Filtering Across Backend Modules', () => {
       stubMethod(models.Student, 'find', () => makeChain(['active1']));
       stubMethod(models.FeeChallan, 'find', () =>
         makeChain([
-          { studentId: 'active1', status: 'PENDING', totalAmount: 1000, paidAmount: 0, discount: 0 },
-          { studentId: 'expelled1', status: 'PENDING', totalAmount: 9000, paidAmount: 0, discount: 0 },
-          { studentId: 'expelled1', status: 'PAID', totalAmount: 2000, paidAmount: 2000, discount: 0 },
+          { _id: 'f1', studentId: 'active1', status: 'PENDING' },
+          { _id: 'f2', studentId: 'expelled1', status: 'PENDING' },
+          { _id: 'f3', studentId: 'expelled1', status: 'PAID' },
         ])
       );
       stubMethod(models.ExtraChallan, 'find', () => makeChain([]));
       stubMethod(models.HostelChallan, 'find', () =>
         makeChain([
-          { studentId: 'expelled1', status: 'PENDING', totalAmount: 4000, paidAmount: 0, discount: 0 },
-          { studentId: null, status: 'PENDING', totalAmount: 3000, paidAmount: 0, discount: 0 },
+          { _id: 'h1', studentId: 'expelled1', status: 'PENDING' },
+          { _id: 'h2', studentId: null, status: 'PENDING' },
         ])
       );
+      // Item-level amounts (the same items the fee reports read)
+      stubMethod(models.FeeChallanLine, 'find', () =>
+        makeChain([
+          { _id: 'l1', challanId: 'f1', kind: 'TUITION', billed: 1000, discount: 0, paid: 0 },
+          { _id: 'l2', challanId: 'f2', kind: 'TUITION', billed: 9000, discount: 0, paid: 0 },
+          { _id: 'l3', challanId: 'f3', kind: 'TUITION', billed: 2000, discount: 0, paid: 2000 },
+        ])
+      );
+      stubMethod(models.HostelChallanLine, 'find', () =>
+        makeChain([
+          { _id: 'l4', challanId: 'h1', kind: 'HOSTEL_FEE', billed: 4000, discount: 0, paid: 0 },
+          { _id: 'l5', challanId: 'h2', kind: 'HOSTEL_FEE', billed: 3000, discount: 0, paid: 0 },
+        ])
+      );
+      stubMethod(models.FeeHead, 'find', () => makeChain([]));
+      stubMethod(models.StudentCreditLedger, 'aggregate', async () => [{ _id: null, total: 500 }]);
+      stubMethod(dashboardService, '_collectionInRange', async () => ({ collected: 0, pending: 0, advanceHeld: 0, range: '' }));
 
       const feeStats = await dashboardService.getFeesStats();
       assert.strictEqual(feeStats.totalFeeCollected, 2000);
       assert.strictEqual(feeStats.pendingAmount, 4000); // 1000 active fee + 3000 external hostel
+      assert.strictEqual(feeStats.breakdown.installment.inactiveOutstanding, 9000);
+      assert.strictEqual(feeStats.breakdown.hostel.inactiveOutstanding, 4000);
+      assert.strictEqual(feeStats.advanceCreditHeld, 500);
     });
   });
 

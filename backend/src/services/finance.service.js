@@ -762,6 +762,7 @@ class FinanceService {
 
     // 1. Fee Collections Breakdown (Active, non-reversed payments and settlements)
     const feeReceipts = await FeePaymentReceipt.find({
+      status: { $ne: 'VOID' }, // reversed payments keep their receipts as VOID
       $or: [
         { paidDate: { $gte: startOfDay, $lte: endOfDay } },
         { paidDate: { $in: [null, ''] }, createdAt: { $gte: startOfDay, $lte: endOfDay } },

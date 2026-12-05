@@ -689,7 +689,7 @@ export default function MissingAttendanceReportTab({ onBack }) {
         beaconhouseLogoUrl,
       });
 
-      await openManagedPrintWindow({
+      await openManagedPrintWindow({ report: true,
         html: htmlContent,
         title: `Missing_Attendance_Report_${selectedDate}`,
         toast,

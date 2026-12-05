@@ -194,7 +194,7 @@ class FeeController {
 
   async updateSettings(req, res, next) {
     try {
-      const settings = await feeService.updateSettings(req.body);
+      const settings = await feeService.updateSettings(req.body, req.user);
       res.json(settings);
     } catch (err) {
       next(err);
@@ -214,6 +214,15 @@ class FeeController {
   async getFeeReportSummary(req, res, next) {
     try {
       const summary = await feeService.getFeeReportSummary(req.query);
+      res.json(summary);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async getMonthWiseFeeSummary(req, res, next) {
+    try {
+      const summary = await feeService.getMonthWiseFeeSummary(req.query);
       res.json(summary);
     } catch (err) {
       next(err);

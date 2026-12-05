@@ -670,7 +670,7 @@ export default function MostAbsentReportTab({ onBack }) {
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html: fullHtml,
       title: `Most_Absent_Students_Report_${sessionLabel.replace(/\s+/g, "_")}`,
     });

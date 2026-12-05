@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Card,
@@ -58,7 +58,9 @@ import {
   Receipt,
   Building,
   CheckCircle2,
+  RotateCcw,
 } from "lucide-react";
+import { ReversePaymentsPane } from "@/pages/fee-management/ReversePaymentsPane";
 import {
   getHostelRegistrations,
   getHostelRegistrationById,
@@ -66,7 +68,7 @@ import {
   createHostelChallanDedicated,
   updateHostelChallanDedicated,
   deleteHostelChallanDedicated,
-  recordHostelPayment,
+  payHostelChallanV2,
   getFeeHeads,
   getInstituteSettings,
   getWallets,
@@ -98,6 +100,9 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
   const { canCreate, canUpdate, canDelete, canPayFee } = usePermissions("Boarding", "fees");
 
   const [allChallansSearch, setAllChallansSearch] = useState("");
+  // One request key per opened payment form: a double submit or retry can never pay twice
+  const payHostelRequestKeyRef = useRef(null);
+  const [paymentsPaneChallan, setPaymentsPaneChallan] = useState(null);
   const [allChallansStatus, setAllChallansStatus] = useState("all");
   const [includeInactiveStudents, setIncludeInactiveStudents] = useState(false);
   const [allChallansPage, setAllChallansPage] = useState(1);
@@ -543,7 +548,7 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
                                 const walletsList = [];
                                 if (Array.isArray(c.payments) && c.payments.length > 0) {
                                   c.payments.forEach((p) => {
-                                    if (p.walletName && !walletsList.includes(p.walletName)) {
+                                    if (p.status !== 'REVERSED' && p.walletName && !walletsList.includes(p.walletName)) {
                                       walletsList.push(p.walletName);
                                     }
                                   });
@@ -627,7 +632,17 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
                                   </TooltipTrigger>
                                   <TooltipContent>Print</TooltipContent>
                                 </Tooltip>
-                                {c.status !== 'PAID' && c.status !== 'VOID' && c.status !== 'SUPERSEDED' && c.status !== 'SETTLED' && !isSettled && (canPayFee || canUpdate) && (
+                                {(Number(c.paidAmount || 0) > 0 || (Array.isArray(c.payments) && c.payments.length > 0)) && (
+                                  <Tooltip>
+                                    <TooltipTrigger asChild>
+                                      <Button size="sm" variant="outline" className="text-rose-700 border-rose-200 hover:bg-rose-50" onClick={() => setPaymentsPaneChallan(c)}>
+                                        <RotateCcw className="h-4 w-4" />
+                                      </Button>
+                                    </TooltipTrigger>
+                                    <TooltipContent>{canDelete ? "Payments / Reverse" : "Payments"}</TooltipContent>
+                                  </Tooltip>
+                                )}
+                                {c.status !== 'PAID' && c.status !== 'VOID' && c.status !== 'SUPERSEDED' && c.status !== 'SETTLED' && !isSettled && canPayFee && (
                                   <Tooltip>
                                     <TooltipTrigger asChild>
                                       <Button
@@ -636,6 +651,7 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
                                         className="text-green-600 border-green-300 hover:bg-green-50"
                                         onClick={() => {
                                           setPayingChallan(c);
+                                          payHostelRequestKeyRef.current = (globalThis.crypto?.randomUUID?.() || `hst-${Date.now()}-${Math.random().toString(36).slice(2)}`);
                                           setPayHostelAmount(String(balance));
                                           setPayHostelDate(new Date().toISOString().split('T')[0]);
                                           const defaultW = activeWallets[0];
@@ -660,9 +676,10 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
                                         onClick={() => {
                                           setEditingHostelChallan(c);
                                           const existingHeads = c.heads || [];
+                                          // Keep defined heads (with their fee head id) as well, so saving never drops or renames them
                                           const loadedCustomHeads = existingHeads
-                                            .filter((h) => !h.feeHeadId && h.headName !== 'Hostel Fee' && h.headName !== 'Arrears')
-                                            .map((h) => ({ headName: h.headName, amount: String(h.amount) }));
+                                            .filter((h) => h.feeHeadId || (h.headName !== 'Hostel Fee' && h.headName !== 'Arrears'))
+                                            .map((h) => ({ headName: h.headName, amount: String(h.amount), ...(h.feeHeadId ? { feeHeadId: h.feeHeadId } : {}) }));
                                           setEditHostelChallanForm({
                                             hostelFee: String(c.hostelFee || ""),
                                             arrearsAmount: Number(c.arrearsAmount || 0),
@@ -1391,8 +1408,8 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
                     className="bg-emerald-600 hover:bg-emerald-700 text-white"
                     onClick={async () => {
                       const amt = Number(payHostelAmount);
-                      if (!amt || amt <= 0) {
-                        toast({ title: "Valid amount is required", variant: "destructive" });
+                      if (!amt || amt <= 0 || !Number.isInteger(amt)) {
+                        toast({ title: "Enter a whole amount greater than zero", variant: "destructive" });
                         return;
                       }
                       if (!payHostelWalletId) {
@@ -1401,15 +1418,15 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
                       }
                       setPayHostelLoading(true);
                       try {
-                        await recordHostelPayment(payingChallan.id, {
-                          amount: amt,
+                        const result = await payHostelChallanV2(payingChallan.id, {
+                          requestKey: payHostelRequestKeyRef.current,
+                          cash: amt,
                           paymentMode: payHostelPaymentMode,
                           paidDate: payHostelDate,
                           walletId: payHostelWalletId,
                           remarks: payHostelRemarks,
                         });
-                        const effBal = payingChallan ? getChallanBalanceEffective(payingChallan, hostelLateFee) : 0;
-                        const isExcessPayment = amt > effBal;
+                        const toCredit = Number(result?.breakdown?.overpayment || result?.payment?.overpayment || 0);
                         invalidateAllChallanQueries();
                         queryClient.invalidateQueries({ queryKey: ["wallets"] });
                         queryClient.invalidateQueries({ queryKey: ["walletHistory"] });
@@ -1417,9 +1434,9 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
                         setPayHostelChallanOpen(false);
                         setPayingChallan(null);
                         toast({
-                          title: "Payment Recorded",
-                          description: isExcessPayment
-                            ? `PKR ${amt.toLocaleString()} recorded. PKR ${(amt - effBal).toLocaleString()} added to advance credit ledger.`
+                          title: result?.duplicate ? "Payment already recorded" : `Payment ${result?.payment?.paymentNo || ""} recorded`,
+                          description: toCredit > 0
+                            ? `PKR ${amt.toLocaleString()} recorded. PKR ${toCredit.toLocaleString()} added to the boarder's advance credit.`
                             : `PKR ${amt.toLocaleString()} recorded and credited to account.`
                         });
                       } catch (e) {
@@ -1633,14 +1650,18 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
                           </TableHeader>
                           <TableBody>
                             {payments.map((p, idx) => (
-                              <TableRow key={p._id || idx} className="h-8 text-xs">
+                              <TableRow key={p._id || idx} className={`h-8 text-xs ${p.status === 'REVERSED' ? 'opacity-60' : ''}`}>
                                 <TableCell className="py-1 font-mono text-[11px] font-semibold text-primary">
+                                  {p.paymentNo ? <div>{p.paymentNo}</div> : null}
                                   {p.receiptNo || (p.referenceNo ? `#${p.referenceNo}` : '—')}
+                                  {p.status === 'REVERSED' && (
+                                    <Badge variant="outline" className="ml-1 text-[9px] px-1 py-0 border-rose-300 text-rose-700 bg-rose-50" title={p.reversalReason || ''}>Reversed</Badge>
+                                  )}
                                 </TableCell>
                                 <TableCell className="py-1 text-muted-foreground">
                                   {p.paymentDate ? new Date(p.paymentDate).toLocaleDateString() : '—'}
                                 </TableCell>
-                                <TableCell className="py-1 text-right font-semibold font-mono text-emerald-600">
+                                <TableCell className={`py-1 text-right font-semibold font-mono ${p.status === 'REVERSED' ? 'line-through text-muted-foreground' : 'text-emerald-600'}`}>
                                   PKR {Number(p.amount || 0).toLocaleString()}
                                 </TableCell>
                                 <TableCell className="py-1">
@@ -1753,7 +1774,7 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
 
             const validHeads = (editHostelChallanForm.heads || [])
               .filter((h) => h.headName && h.amount)
-              .map((h) => ({ headName: h.headName, amount: Number(h.amount) || 0 }));
+              .map((h) => ({ headName: h.headName, amount: Number(h.amount) || 0, ...(h.feeHeadId ? { feeHeadId: h.feeHeadId } : {}) }));
             const editHeadsTotal = validHeads.reduce((sum, h) => sum + h.amount, 0);
 
             const baseFee = Number(editHostelChallanForm.hostelFee !== "" ? editHostelChallanForm.hostelFee : (editingHostelChallan.hostelFee || 0));
@@ -2008,7 +2029,7 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
 
                       const validHeadsToSave = (editHostelChallanForm.heads || [])
                         .filter((h) => h.headName && h.amount)
-                        .map((h) => ({ headName: h.headName, amount: Number(h.amount) }));
+                        .map((h) => ({ headName: h.headName, amount: Number(h.amount), ...(h.feeHeadId ? { feeHeadId: h.feeHeadId } : {}) }));
                       const payload = {
                         dueDate: editHostelChallanForm.dueDate || undefined,
                         discount: editHostelChallanForm.discount !== "" ? Number(editHostelChallanForm.discount) : undefined,
@@ -2064,6 +2085,14 @@ export const FeesTab = ({ hostelRegistrations = [] }) => {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <ReversePaymentsPane
+        kind="hostel"
+        open={Boolean(paymentsPaneChallan)}
+        onOpenChange={(o) => { if (!o) setPaymentsPaneChallan(null); }}
+        challan={paymentsPaneChallan}
+        onReversed={invalidateAllChallanQueries}
+      />
     </div>
   );
 };

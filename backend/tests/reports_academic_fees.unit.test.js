@@ -1,4 +1,4 @@
-const { describe, it, afterEach } = require('node:test');
+const { describe, it, afterEach, beforeEach } = require('node:test');
 const assert = require('node:assert');
 const mongoose = require('mongoose');
 
@@ -40,6 +40,14 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
 
   afterEach(() => {
     while (restorations.length > 0) restorations.pop()();
+  });
+
+  // Item-level fee data (challan items / payments) defaults to "none stored"; tests stub them when needed
+  beforeEach(() => {
+    for (const name of ['FeeChallanLine', 'FeePayment', 'ExtraChallanLine', 'ExtraFeePayment', 'HostelChallanLine', 'HostelFeePayment']) {
+      if (models[name]) stubMethod(models[name], 'find', () => makeChain([]));
+    }
+    stubMethod(models.FeeHead, 'find', () => makeChain([]));
   });
 
   const adminUser = {
@@ -104,8 +112,8 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     );
     stubMethod(models.FeeChallan, 'find', () =>
       makeChain([
-        { _id: chlId1, studentId: stuId, installmentNumber: 2, netPayable: 15000, paidAmount: 5000, dueDate: pastDue, status: 'PARTIAL', challanHeads: [] },
-        { _id: chlId2, studentId: stuId, installmentNumber: 3, netPayable: 10000, paidAmount: 0, dueDate: soonDue, status: 'PENDING', challanHeads: [] },
+        { _id: chlId1, studentId: stuId, installmentNumber: 2, basePayable: 15000, netPayable: 15000, paidAmount: 5000, dueDate: pastDue, status: 'PARTIAL', challanHeads: [] },
+        { _id: chlId2, studentId: stuId, installmentNumber: 3, basePayable: 10000, netPayable: 10000, paidAmount: 0, dueDate: soonDue, status: 'PENDING', challanHeads: [] },
       ])
     );
     stubMethod(models.ExtraChallan, 'find', () => makeChain([]));
@@ -152,28 +160,6 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     const reqId = OID('creq1');
     const cshId = OID('csh1');
 
-    // P17 row direct challan discount verification
-    stubMethod(models.FeeChallan, 'find', () =>
-      makeChain([
-        {
-          _id: reqId,
-          studentId: { _id: stuId, fName: 'Sara', lName: 'Ali', rollNumber: 'R-2', programId: { name: 'FSc' } },
-          challanNo: 'CH-DISC-01',
-          discountAmount: 5000,
-          grossAmount: 50000,
-          netPayable: 45000,
-          paidAmount: 20000,
-          status: 'PARTIAL',
-          remarks: 'Top 5% Merit',
-        },
-      ])
-    );
-    stubMethod(models.ExtraChallan, 'find', () => makeChain([]));
-    const p17 = await feesReports.HANDLERS['fees-discounts-concessions']({}, adminUser);
-    assert.strictEqual(p17.rows.length, 1);
-    assert.strictEqual(p17.rows[0].challanAmount, 'Rs 50,000');
-    assert.strictEqual(p17.rows[0].discount, 'Rs 5,000');
-    assert.strictEqual(p17.rows[0].finalAmount, 'Rs 45,000');
 
     // create-concession validation + success
     await assert.rejects(

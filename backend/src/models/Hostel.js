@@ -143,6 +143,14 @@ const HostelChallanPaymentSchema = new mongoose.Schema({
   walletName: { type: String, default: '' },
   walletType: { type: String, default: '' },
   transactionId: { type: mongoose.Schema.Types.ObjectId, ref: 'WalletTransaction', default: null },
+  receiptId: { type: mongoose.Schema.Types.ObjectId, ref: 'FeePaymentReceipt', default: null },
+  receiptNo: { type: String, default: '' },
+  // item-level payments (HostelFeePayment): number, receipt and whether it was reversed
+  paymentNo: { type: String, default: '' },
+  hostelFeePaymentId: { type: mongoose.Schema.Types.ObjectId, ref: 'HostelFeePayment', default: null },
+  status: { type: String, enum: ['POSTED', 'REVERSED'], default: 'POSTED' },
+  reversedAt: { type: Date, default: null },
+  reversalReason: { type: String, default: '' },
 }, { _id: true });
 
 const HostelChallanHeadSchema = new mongoose.Schema({
@@ -249,9 +257,11 @@ const HostelCreditLedgerSchema = new mongoose.Schema({
   sourceChallanId: { type: mongoose.Schema.Types.ObjectId, ref: 'HostelChallan' },
   sourceChallanNo: { type: String, default: '' },
   sourceMonth: { type: String, default: '' },
+  // set when the credit came from an overpayment taken through the item-level flow (removed on reversal)
+  sourcePaymentId: { type: mongoose.Schema.Types.ObjectId, ref: 'HostelFeePayment', default: null },
   amount: { type: Number, required: true },
   availableBalance: { type: Number, required: true },
-  status: { type: String, enum: ['AVAILABLE', 'CONSUMED', 'REFUNDED'], default: 'AVAILABLE' },
+  status: { type: String, enum: ['AVAILABLE', 'CONSUMED', 'REFUNDED', 'REVERSED'], default: 'AVAILABLE' },
   allocations: [{
     targetChallanId: { type: mongoose.Schema.Types.ObjectId, ref: 'HostelChallan' },
     targetChallanNo: { type: String, default: '' },

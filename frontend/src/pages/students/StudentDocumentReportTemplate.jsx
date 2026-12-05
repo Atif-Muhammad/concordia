@@ -1243,7 +1243,7 @@ export const StudentDocumentReportDialog = ({
         new Date(),
         "yyyyMMdd"
       )}`;
-      const opened = await openManagedPrintWindow({
+      const opened = await openManagedPrintWindow({ report: true,
         html: fullPrintHtml,
         title: docTitle,
         toast,

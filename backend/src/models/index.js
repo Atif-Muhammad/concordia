@@ -67,6 +67,7 @@ const { SyllabusPlan } = require('./AcademicsSyllabus');
 const { StockMovement, PurchaseOrder } = require('./InventoryProcurement');
 const { GradeScheme } = require('./GradeScheme');
 const { FeeReminderLog, FeeConcessionRequest } = require('./FeeExtensions');
+const { FeeChallanLine, FeePayment, Counter, ExtraChallanLine, ExtraFeePayment, HostelChallanLine, HostelFeePayment } = require('./FeePaymentV2');
 
 module.exports = {
   ActivityLog,
@@ -130,4 +131,11 @@ module.exports = {
   GradeScheme,
   FeeReminderLog,
   FeeConcessionRequest,
+  FeeChallanLine,
+  FeePayment,
+  Counter,
+  ExtraChallanLine,
+  ExtraFeePayment,
+  HostelChallanLine,
+  HostelFeePayment,
 };

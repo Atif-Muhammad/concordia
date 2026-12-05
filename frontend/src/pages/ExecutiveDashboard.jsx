@@ -332,10 +332,11 @@ const StatCard = ({ title, value, change, icon: Icon, color, bgColor, breakdown,
                   <TooltipTrigger asChild>
                     <Info className="w-3 h-3 text-muted-foreground/60 cursor-help shrink-0" />
                   </TooltipTrigger>
-                  <TooltipContent className="text-xs space-y-1 p-3">
+                  <TooltipContent className="text-xs space-y-1 p-3 max-w-xs">
                     <p className="font-semibold mb-1">Breakdown</p>
-                    <p>Regular Fee: PKR {Math.round(breakdown.regular).toLocaleString()}</p>
-                    <p>Extra Challans: PKR {Math.round(breakdown.extra).toLocaleString()}</p>
+                    {breakdown.map((line) => (
+                      <p key={line.label}>{line.label}: {formatPKR(line.value)}</p>
+                    ))}
                   </TooltipContent>
                 </Tooltip>
               )}
@@ -483,6 +484,13 @@ const ExecutiveDashboard = () => {
       outstanding: fees?.extraPendingAmount ?? 0,
     },
   };
+  const advanceCreditHeld = fees?.advanceCreditHeld ?? finance?.breakdown?.advanceCreditHeld ?? 0;
+  const collectedThisMonth = fees?.thisMonth?.collected ?? finance?.collectedThisMonth ?? 0;
+  const thisMonthLabel = (() => {
+    const from = String(fees?.thisMonth?.range || finance?.thisMonthRange || "").slice(0, 10);
+    const d = from ? new Date(`${from}T00:00:00`) : new Date();
+    return d.toLocaleString("en-US", { month: "short", year: "numeric" });
+  })();
   const totalInflow = finance?.totalInflow ?? finance?.monthlyIncome ?? fees?.totalFeeCollected ?? 0;
   const totalOutflow = finance?.totalOutflow ?? finance?.monthlyExpense ?? 0;
   const totalPending = finance?.totalPending ?? fees?.pendingAmount ?? finance?.totalReceivable ?? 0;
@@ -558,7 +566,7 @@ const ExecutiveDashboard = () => {
         logoDataUrl,
       });
 
-      await openManagedPrintWindow({
+      await openManagedPrintWindow({ report: true,
         html: htmlContent,
         title: `Concordia_Average_Tuition_Fee_${String(sessionLabel || "Report").replace(/[^a-zA-Z0-9_-]/g, "_")}`,
         toast,
@@ -635,8 +643,16 @@ const ExecutiveDashboard = () => {
             color="text-green-600" bgColor="bg-green-500/10"
             loading={feesLoading}
             value={fees ? formatPKR(feeBreakdown.installment.collected) : "---"}
-            change={fees ? `Pending ${formatPKR(feeBreakdown.installment.outstanding)} - ${sessionLabel}` : ""}
-            breakdown={{ regular: feeBreakdown.installment.collected, extra: feeBreakdown.extraChallans.collected }}
+            change={fees ? `Pending ${formatPKR(feeBreakdown.installment.outstanding)} · This month ${formatPKR(collectedThisMonth)} · ${sessionLabel}` : ""}
+            breakdown={[
+              { label: "Paid into fee challans", value: feeBreakdown.installment.collected },
+              { label: "Still owed", value: feeBreakdown.installment.outstanding },
+              ...(feeBreakdown.installment.inactiveOutstanding > 0
+                ? [{ label: "Also owed by inactive students (not in pending)", value: feeBreakdown.installment.inactiveOutstanding }]
+                : []),
+              { label: "Overpaid, held as advance credit", value: advanceCreditHeld },
+              { label: `Collected this month, fee + extra (${thisMonthLabel})`, value: collectedThisMonth },
+            ]}
           />
           <StatCard
             title="Hostel Fees" icon={Briefcase}
@@ -912,8 +928,21 @@ const ExecutiveDashboard = () => {
                       <div>
                         <p className="text-sm font-medium text-muted-foreground">Total Inflow</p>
                         <p className="text-base font-semibold text-green-600">{formatPKR(totalInflow)}</p>
+                        {finance?.breakdown && (
+                          <p className="text-[11px] text-muted-foreground">
+                            Fees received {formatPKR(finance.breakdown.feesReceived)} (incl. {formatPKR(finance.breakdown.advanceCreditHeld)} held as advance) + other income {formatPKR(finance.breakdown.directIncome)}
+                          </p>
+                        )}
                       </div>
                       <div className="p-2 bg-green-500/20 rounded-md"><TrendingUp className="w-4 h-4 text-green-600" /></div>
+                    </div>
+                    <div className="flex items-center justify-between p-3 rounded-md bg-muted/50 border border-border">
+                      <div>
+                        <p className="text-sm font-medium text-muted-foreground">Fee Collected This Month ({thisMonthLabel})</p>
+                        <p className="text-base font-semibold text-green-600">{formatPKR(collectedThisMonth)}</p>
+                        <p className="text-[11px] text-muted-foreground">Same as the Fee Collection report for this month</p>
+                      </div>
+                      <div className="p-2 bg-green-500/20 rounded-md"><DollarSign className="w-4 h-4 text-green-600" /></div>
                     </div>
                     <div className="flex items-center justify-between p-3 rounded-md bg-muted/50 border border-border">
                       <div>

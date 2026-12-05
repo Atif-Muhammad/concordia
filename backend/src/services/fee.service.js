@@ -1,6 +1,10 @@
 const mongoose = require('mongoose');
 const {
   FeeHead,
+  FeeChallanLine,
+  ExtraChallanLine,
+  HostelChallanLine,
+  ExtraFeePayment,
   FeeStructure,
   FeeChallan,
   ExtraChallan,
@@ -30,6 +34,15 @@ const {
   buildFlexibleWhitespaceRegex,
   buildStudentSearchCondition,
 } = require('../utils/studentSearch');
+const {
+  resolveAncestorChallanIds,
+  resolveExtraAncestorIds,
+  loadChallanLines,
+  summarizeChallanLines,
+} = require('./reports/feeCalculations');
+const { toObjectIds, applyMultiIdFilter, applyMultiStringFilter } = require('../utils/filterHelpers');
+const feePayment = require('./fee.payment.service');
+const extraPayment = require('./extra.payment.service');
 
 const getPreviousMonthInfo = (monthInput) => {
   const monthNames = ["January","February","March","April","May","June","July","August","September","October","November","December"];
@@ -96,10 +109,22 @@ const getPreviousMonthInfo = (monthInput) => {
   };
 };
 
+// Challans paid through payment flow v2 (fee.payment.service.js) keep their amounts in FeeChallanLine rows.
+// Legacy writers (self-heal, cron, absentee sync, edit/delete/pay) must never change them.
+const isPaymentFlowV2 = (c) => Number(c?.paymentFlowVersion) === 2;
+const V2_FILTER = { paymentFlowVersion: { $ne: 2 } };
+function refuseIfPaymentFlowV2(challan, action) {
+  if (isPaymentFlowV2(challan)) {
+    const err = new Error(`Challan ${challan.challanNo} uses the new payment flow and cannot be ${action} here.`);
+    err.statusCode = 409;
+    throw err;
+  }
+}
+
 class FeeService {
   // Fee Heads
   async getHeads() {
-    return FeeHead.find().sort({ name: 1 });
+    return FeeHead.find().sort({ priority: 1, name: 1 });
   }
 
   async createHead(data) {
@@ -107,7 +132,7 @@ class FeeService {
   }
 
   async updateHead(id, data) {
-    return FeeHead.findByIdAndUpdate(id, data, { new: true });
+    return FeeHead.findByIdAndUpdate(id, data, { new: true, runValidators: true });
   }
 
   async deleteHead(id) {
@@ -259,7 +284,7 @@ class FeeService {
     let challanQuery = FeeChallan.find(query);
     if (isReportMode) {
       challanQuery = challanQuery.select(
-        '_id challanNo installmentNumber amount basePayable dueDate fineAmount lateFeeAmount snapshotLateFee headsAmount arrearsAmount grossAmount discountAmount discount advanceApplied advanceAmount netPayable totalAmount status paidAmount directPaidAmount settledViaArrearsAmount settledAmount month session sessionId classId studentId challanHeads selectedHeads arrearAllocations advanceAllocations paidDate paidTime paidBy paymentMode walletId walletName receivedByName remarks'
+        '_id paymentFlowVersion challanNo installmentNumber amount basePayable dueDate fineAmount lateFeeAmount snapshotLateFee headsAmount arrearsAmount grossAmount discountAmount discount advanceApplied advanceAmount netPayable totalAmount status paidAmount directPaidAmount settledViaArrearsAmount settledAmount month session sessionId classId studentId challanHeads selectedHeads arrearAllocations advanceAllocations paidDate paidTime paidBy paymentMode walletId walletName receivedByName remarks'
       )
       .populate({
         path: 'studentId',
@@ -460,7 +485,7 @@ class FeeService {
           : (Array.isArray(c.arrearAllocations) ? c.arrearAllocations.reduce((s, a) => s + (Number(a.amountCarriedForward || a.amountSettled || a.amount) || 0), 0) : 0)
       );
       let arrearAllocChanged = false;
-      if (Array.isArray(c.arrearAllocations) && c.arrearAllocations.length > 0) {
+      if (!isPaymentFlowV2(c) && Array.isArray(c.arrearAllocations) && c.arrearAllocations.length > 0) {
         for (const alloc of c.arrearAllocations) {
           const src = alloc.sourceChallanId;
           if (src && typeof src === 'object') {
@@ -484,7 +509,7 @@ class FeeService {
       const hasDirectPayment = Number(c.paidAmount || 0) > 0;
       const isSettledOrSuperseded = ['PAID', 'VOID', 'SUPERSEDED', 'SETTLED'].includes(c.status) || Boolean(c.supersededBy) || Boolean(c.settledByChallanId);
       const isFullyPaidByAdvance = Number(c.advanceApplied || 0) >= (Number(c.grossAmount || c.totalAmount || 0)) && (Number(c.grossAmount || c.totalAmount || 0) > 0);
-      const isEligibleForAutoFine = ['PENDING', 'PARTIAL', 'OVERDUE'].includes(c.status) && !isSettledOrSuperseded && !hasDirectPayment && !isFullyPaidByAdvance;
+      const isEligibleForAutoFine = !isPaymentFlowV2(c) && ['PENDING', 'PARTIAL', 'OVERDUE'].includes(c.status) && !isSettledOrSuperseded && !hasDirectPayment && !isFullyPaidByAdvance;
       let fineUpdated = false;
       const effectiveRate = Number(c.lateFeeRatePerDay || defaultLateFeeRate || 0);
 
@@ -574,7 +599,7 @@ class FeeService {
         }
       }
 
-      if (advanceApplied > 0 && (!c.status || c.status === 'PENDING')) {
+      if (!isPaymentFlowV2(c) && advanceApplied > 0 && (!c.status || c.status === 'PENDING')) {
         c.status = (netPayable === 0 ? 'PAID' : 'PARTIAL');
         FeeChallan.updateOne(
           { _id: c._id },
@@ -611,7 +636,7 @@ class FeeService {
             if (!c.settledByChallanNo) c.settledByChallanNo = cur.settledByChallanNo || cur.challanNo;
             if (!c.settledByChallanId) c.settledByChallanId = cur.settledByChallanId || cur._id;
             FeeChallan.updateOne(
-              { _id: c._id, status: 'SUPERSEDED' },
+              { _id: c._id, status: 'SUPERSEDED', ...V2_FILTER },
               { $set: { status: 'SETTLED', settledViaArrearsAmount, settledByChallanNo: c.settledByChallanNo, settledByChallanId: c.settledByChallanId } }
             ).exec();
             if (c.studentId) {
@@ -758,7 +783,7 @@ class FeeService {
     const hasDirectPayment = Number(c.paidAmount || 0) > 0;
     const isSettledOrSuperseded = ['PAID', 'VOID', 'SUPERSEDED', 'SETTLED'].includes(c.status) || Boolean(c.supersededBy) || Boolean(c.settledByChallanId);
     const isFullyPaidByAdvance = Number(c.advanceApplied || 0) >= (Number(c.grossAmount || c.totalAmount || 0)) && (Number(c.grossAmount || c.totalAmount || 0) > 0);
-    const isEligibleForAutoFine = ['PENDING', 'PARTIAL', 'OVERDUE'].includes(c.status) && !isSettledOrSuperseded && !hasDirectPayment && !isFullyPaidByAdvance;
+    const isEligibleForAutoFine = !isPaymentFlowV2(c) && ['PENDING', 'PARTIAL', 'OVERDUE'].includes(c.status) && !isSettledOrSuperseded && !hasDirectPayment && !isFullyPaidByAdvance;
     let fineUpdated = false;
 
     if (isEligibleForAutoFine && c.dueDate && effectiveRate > 0) {
@@ -793,7 +818,7 @@ class FeeService {
       : (Array.isArray(c.selectedHeads) ? c.selectedHeads.reduce((s, h) => s + (Number(h?.amount) || 0), 0) : 0)));
     let arrearsAmount = Number(c.arrearsAmount ?? (Array.isArray(c.arrearAllocations) ? c.arrearAllocations.reduce((s, a) => s + (Number(a.amountCarriedForward) || 0), 0) : 0));
     let arrearAllocChanged = false;
-    if (Array.isArray(c.arrearAllocations) && c.arrearAllocations.length > 0) {
+    if (!isPaymentFlowV2(c) && Array.isArray(c.arrearAllocations) && c.arrearAllocations.length > 0) {
       for (const alloc of c.arrearAllocations) {
         const src = alloc.sourceChallanId;
         if (src && typeof src === 'object') {
@@ -1045,45 +1070,12 @@ class FeeService {
     const heads = Number(data.headsAmount || 0);
     data.grossAmount = basePay + arrears + heads;
 
-    let appliedAdvanceInfo = null;
-    if ((!data.advanceApplied || Number(data.advanceApplied) === 0) && data.studentId) {
-      try {
-        const rawCredits = await StudentCreditLedger.find({
-          studentId: data.studentId,
-          status: 'AVAILABLE',
-          remainingAmount: { $gt: 0 }
-        }).sort({ createdAt: 1 });
-
-        const availableCredits = [];
-        for (const cr of rawCredits) {
-          if (cr.sourceChallanId) {
-            const srcExists = await FeeChallan.exists({ _id: cr.sourceChallanId });
-            if (!srcExists) {
-              await StudentCreditLedger.findByIdAndDelete(cr._id);
-              continue;
-            }
-          }
-          availableCredits.push(cr);
-        }
-
-        const totalAvailableCredit = availableCredits.reduce((sum, r) => sum + (Number(r.remainingAmount) || 0), 0);
-        if (totalAvailableCredit > 0) {
-          const discountAmount = Number(data.discountAmount || data.discount || 0);
-          const netBeforeAdvance = Math.max(0, data.grossAmount - discountAmount);
-          const advanceToApply = Math.min(netBeforeAdvance, totalAvailableCredit);
-          if (advanceToApply > 0) {
-            data.advanceApplied = advanceToApply;
-            appliedAdvanceInfo = { availableCredits, advanceToApply };
-          }
-        }
-      } catch (crErr) {
-        console.error('Error auto-applying advance credit in createChallan:', crErr);
-      }
-    }
-
-    const advanceApplied = Number(data.advanceApplied || 0);
+    // Payment flow v2: advance credit is applied as a v2 payment after creation (initializeChallanV2), in the
+    // same transaction as the challan. A manually entered advanceApplied is not taken from here.
+    await feePayment.assertTransactionsSupported();
+    data.advanceApplied = 0;
     const discountAmount = Number(data.discountAmount || data.discount || 0);
-    data.netPayable = Math.max(0, data.grossAmount - advanceApplied - discountAmount);
+    data.netPayable = Math.max(0, data.grossAmount - discountAmount);
     data.totalAmount = data.netPayable;
 
     if (data.netPayable === 0 && data.isScholarship100) {
@@ -1092,81 +1084,24 @@ class FeeService {
       data.paidBy = '100% Scholarship';
       data.paymentMode = 'Scholarship';
       data.remarks = data.remarks || '100% Scholarship';
-    } else if (data.netPayable === 0 && advanceApplied > 0) {
-      data.status = 'PAID';
-      data.paidDate = new Date();
-      data.paidBy = 'Advance Credit';
-      data.paymentMode = 'Advance Credit';
-    } else if (advanceApplied > 0) {
-      data.status = 'PARTIAL';
-      data.paidDate = new Date();
-      data.paidBy = 'Advance Credit';
-      data.paymentMode = 'Advance Credit';
+    } else {
+      data.status = 'PENDING';
+      delete data.paidDate;
     }
 
-    const createdChallan = await FeeChallan.create(data);
-
-    // If advance credit was applied, deduct from StudentCreditLedger and issue ADVANCE_SETTLEMENT receipt
-    if (appliedAdvanceInfo && appliedAdvanceInfo.advanceToApply > 0) {
-      try {
-        let remToDeduct = appliedAdvanceInfo.advanceToApply;
-        const advanceAllocations = [];
-        for (const record of appliedAdvanceInfo.availableCredits) {
-          if (remToDeduct <= 0) break;
-          const take = Math.min(remToDeduct, record.remainingAmount);
-          record.remainingAmount -= take;
-          record.allocations.push({
-            targetChallanId: createdChallan._id,
-            targetChallanNo: createdChallan.challanNo,
-            amountApplied: take,
-            appliedAt: new Date()
-          });
-          if (record.remainingAmount === 0) record.status = 'EXHAUSTED';
-          await record.save();
-
-          let sourceMonth = '';
-          if (record.sourceChallanId) {
-            const srcCh = await FeeChallan.findById(record.sourceChallanId).select('month installmentNumber').lean();
-            sourceMonth = srcCh?.month || (srcCh?.installmentNumber ? `Inst #${srcCh.installmentNumber}` : '');
-          }
-
-          advanceAllocations.push({
-            sourceChallanId: record.sourceChallanId,
-            sourceChallanNo: record.sourceChallanNo,
-            sourceMonth,
-            amountApplied: take,
-            appliedAt: new Date()
-          });
-          remToDeduct -= take;
-        }
-
-        createdChallan.advanceAllocations = advanceAllocations;
-        if (advanceAllocations.length > 0) {
-          createdChallan.advanceFromChallanNo = advanceAllocations.map(a => a.sourceChallanNo).filter(Boolean).join(', ');
-          createdChallan.advanceFromMonth = advanceAllocations[0].sourceMonth || '';
-          createdChallan.advanceFromChallanId = advanceAllocations[0].sourceChallanId || null;
-        }
-        await createdChallan.save();
-
-        const advRecNo = `REC-ADV-${createdChallan.challanNo || createdChallan._id.toString().slice(-4)}`;
-        await FeePaymentReceipt.create({
-          receiptNo: advRecNo,
-          challanId: createdChallan._id,
-          studentId: createdChallan.studentId,
-          receiptType: 'ADVANCE_SETTLEMENT',
-          amountPaid: 0,
-          advanceCreditUsed: appliedAdvanceInfo.advanceToApply,
-          paymentMode: 'Advance Credit',
-          paidDate: createdChallan.paidDate || new Date(),
-          remarks: 'Settled via advance credit from student credit ledger',
-        }).catch(() => null);
-
-        if (createdChallan.studentId) {
-          await this.syncStudentAdvanceBalance(createdChallan.studentId);
-        }
-      } catch (advErr) {
-        console.error('Error finalizing advance deduction in createChallan:', advErr);
+    let createdChallan;
+    await mongoose.connection.transaction(async (session) => {
+      const [created] = await FeeChallan.create([data], { session });
+      if (created.studentId) {
+        await feePayment.initializeChallanV2(created._id, { session });
+        createdChallan = await FeeChallan.findById(created._id).session(session);
+      } else {
+        createdChallan = created;
       }
+    });
+
+    if (createdChallan.studentId) {
+      await this.syncStudentAdvanceBalance(createdChallan.studentId);
     }
 
     return createdChallan;
@@ -1196,6 +1131,11 @@ class FeeService {
       return ExtraChallan.findByIdAndUpdate(id, data, { new: true });
     }
 
+    {
+      const err = new Error(`Challan ${challan.challanNo} is edited through the new challan editor (PATCH /api/fee/v2/challans/:id).`);
+      err.statusCode = 409;
+      throw err;
+    }
     const isLocked = ['PAID', 'SETTLED', 'VOID', 'SUPERSEDED'].includes((challan.status || '').toUpperCase()) ||
       (Number(challan.netPayable || 0) === 0 && Number(challan.advanceApplied || 0) > 0) ||
       (Number(challan.paidAmount || 0) >= Number(challan.netPayable || challan.totalAmount || 0) && Number(challan.totalAmount || challan.netPayable || 0) > 0);
@@ -1369,6 +1309,7 @@ class FeeService {
 
       for (const leader of leadingChallans) {
         if (visited.has(leader._id.toString())) continue;
+        if (isPaymentFlowV2(leader)) continue;
         visited.add(leader._id.toString());
 
         let matchedAlloc = false;
@@ -1469,6 +1410,7 @@ class FeeService {
 
       const eligibleChallans = await FeeChallan.find({
         status: { $nin: ['PAID', 'SETTLED', 'VOID', 'SUPERSEDED'] },
+        ...V2_FILTER,
         supersededBy: { $in: [null, undefined] },
         settledByChallanId: { $in: [null, undefined] },
         paidDate: { $in: [null, undefined] },
@@ -1545,6 +1487,26 @@ class FeeService {
         console.log(`[FeeCron] Automatically updated late fee for ${updatedCount} installment challans.`);
       }
 
+      // Payment flow v2 challans: late fee kept current until the first real payment freezes it
+      const v2Open = await FeeChallan.find({
+        paymentFlowVersion: 2,
+        status: { $in: ['PENDING', 'OVERDUE', 'PARTIAL'] },
+        paidAmount: { $in: [0, null] },
+        dueDate: { $ne: null }
+      }).select('_id studentId').lean();
+      let v2Updated = 0;
+      for (const c of v2Open) {
+        if (!activeStudentSet.has(String(c.studentId))) continue;
+        try {
+          if ((await feePayment.refreshLateFeeV2(c._id)) !== null) v2Updated++;
+        } catch (v2Err) {
+          console.error(`[FeeCron] Late fee refresh failed for v2 challan ${c._id}:`, v2Err.message);
+        }
+      }
+      if (v2Updated > 0) {
+        console.log(`[FeeCron] Updated late fee for ${v2Updated} payment-flow-v2 challans.`);
+      }
+
       // Auto late fee update for ExtraChallan
       try {
         const extraLateFeeRate = Number(feeSettings?.extraChallanLateFee || feeSettings?.lateFeeRatePerDay || 0);
@@ -1572,8 +1534,9 @@ class FeeService {
               ec.lateFeeFine = autoFine;
               if (ec.status === 'PENDING' && autoFine > 0) ec.status = 'OVERDUE';
               else if (ec.status === 'OVERDUE' && autoFine === 0) ec.status = 'PENDING';
-              ec.totalAmount = Math.max(0, Number(ec.amount || 0) + autoFine - Number(ec.discount || 0));
+              ec.totalAmount = Math.max(0, Number(ec.amount || 0) + Number(ec.arrearsAmount || 0) + autoFine - Number(ec.discount || 0));
               await ec.save();
+              await ExtraChallanLine.updateOne({ challanId: ec._id, lineKey: 'LATE_FEE', paid: 0 }, { $set: { billed: autoFine, pending: autoFine, status: autoFine > 0 ? 'PENDING' : 'PAID' } });
               extraUpdated++;
             }
           }
@@ -1619,8 +1582,15 @@ class FeeService {
               const arrears = Number(hc.arrearsAmount || 0);
               const disc = Number(hc.discount || 0);
               const fine = Number(hc.fineAmount || 0);
-              hc.totalAmount = Math.max(0, base + heads + arrears + fine + autoFine - disc);
+              const advance = Number(hc.advanceApplied || 0);
+              hc.totalAmount = Math.max(0, base + heads + arrears + fine + autoFine - disc - advance);
+              hc.amount = hc.totalAmount;
               await hc.save();
+              // Item-level flow: keep the (still unpaid) late fee item in step
+              await HostelChallanLine.updateOne(
+                { challanId: hc._id, lineKey: 'LATE_FEE', paid: 0 },
+                { $set: { billed: autoFine, pending: autoFine, status: autoFine > 0 ? 'PENDING' : 'PAID' } }
+              );
               hostelUpdated++;
             }
           }
@@ -1640,6 +1610,16 @@ class FeeService {
     const challan = await FeeChallan.findById(id);
     if (!challan) {
       return this.deleteExtraChallan(id, userId);
+    }
+    if (isPaymentFlowV2(challan)) {
+      const { FeePayment, FeeChallanLine } = require('../models');
+      const paid = await FeePayment.exists({ status: 'POSTED', $or: [{ challanId: challan._id }, { 'allocations.challanId': challan._id }] });
+      if (paid) {
+        const err = new Error(`Challan ${challan.challanNo} has payments. Reverse them first (Reverse Payments), then delete.`);
+        err.statusCode = 409;
+        throw err;
+      }
+      await FeeChallanLine.deleteMany({ challanId: challan._id });
     }
 
     // 0. Reverse any wallet deductions / deposits associated with this challan
@@ -2007,11 +1987,19 @@ class FeeService {
   async recordPayment({ challanId, id, amount, paidDate, paidBy, paymentMode, remarks, walletId, useAdvanceCredit, receivedByName }, userId) {
     const targetId = challanId || id;
     let challan = await FeeChallan.findById(targetId);
+    if (challan) {
+      const err = new Error(`Challan ${challan.challanNo} is paid through the new payment flow (POST /api/fee/v2/challans/:id/payments).`);
+      err.statusCode = 409;
+      throw err;
+    }
     let isExtra = false;
     if (!challan) {
       challan = await ExtraChallan.findById(targetId);
       if (!challan) throw new Error('Challan not found');
       isExtra = true;
+      const err = new Error(`Extra challan ${challan.challanNo} is paid through the item-level payment flow (POST /api/fee/v2/extra-challans/:id/payments).`);
+      err.statusCode = 409;
+      throw err;
     }
 
     const payAmount = Number(amount) || 0;
@@ -2894,12 +2882,23 @@ class FeeService {
       data.status = 'PENDING';
     }
 
-    return ExtraChallan.findByIdAndUpdate(id, data, { new: true });
+    // Challans already on the item-level flow keep their items in step (refused if a paid head would be dropped)
+    const merged = { ...challan.toObject(), ...data };
+    return feePayment.runAtomically(async (session) => {
+      await extraPayment.syncExtraLinesAfterEdit(merged, { session });
+      return ExtraChallan.findByIdAndUpdate(id, data, { new: true, session });
+    });
   }
 
   async deleteExtraChallan(id, userId) {
     const challan = await ExtraChallan.findById(id);
     if (!challan) return null;
+    if (await ExtraFeePayment.exists({ status: 'POSTED', $or: [{ challanId: challan._id }, { 'allocations.challanId': challan._id }] })) {
+      const err = new Error(`Extra challan ${challan.challanNo} has payments. Reverse them before deleting the challan.`);
+      err.statusCode = 409;
+      throw err;
+    }
+    await ExtraChallanLine.deleteMany({ challanId: challan._id });
 
     try {
       const user = userId ? await User.findById(userId).select('name role') : null;
@@ -3021,10 +3020,11 @@ class FeeService {
     };
   }
 
-  async updateSettings(data) {
+  async updateSettings(data, reqUser = null) {
     let settings = await FeeSettings.findOne();
     const oldAbsenteeRate = Number(settings?.absenteeFinePerDay ?? 300);
     const payload = { ...data };
+    delete payload.paymentFlowV2; // v2 is the only flow; no switch
     if (payload.lateFeeRatePerDay !== undefined) {
       payload.lateFeeRatePerDay = Number(payload.lateFeeRatePerDay) || 0;
       payload.lateFeeFinePerDay = payload.lateFeeRatePerDay;
@@ -3097,7 +3097,8 @@ class FeeService {
 
     const challans = await FeeChallan.find({
       studentId: { $in: activeStudentIds },
-      status: { $in: ['PENDING', 'PARTIAL', 'SUPERSEDED'] }
+      status: { $in: ['PENDING', 'PARTIAL', 'SUPERSEDED'] },
+      ...V2_FILTER
     }).lean();
 
     const allChallans = await FeeChallan.find({
@@ -3242,7 +3243,7 @@ class FeeService {
             });
 
             await FeeChallan.updateOne(
-              { _id: downCh._id },
+              { _id: downCh._id, ...V2_FILTER },
               {
                 $set: {
                   arrearsAmount: newDownArrears,
@@ -3298,6 +3299,7 @@ class FeeService {
       const challan = await FeeChallan.findOne({
         studentId,
         status: { $in: ['PENDING', 'PARTIAL', 'SUPERSEDED'] },
+        ...V2_FILTER,
         $or: [
           { absenteeMonth: { $regex: new RegExp(`^${targetMonthName}$`, 'i') } },
           { month: { $regex: new RegExp(`^${nextMonthName}$`, 'i') } }
@@ -3416,7 +3418,7 @@ class FeeService {
           });
 
           await FeeChallan.updateOne(
-            { _id: downCh._id },
+            { _id: downCh._id, ...V2_FILTER },
             {
               $set: {
                 arrearsAmount: newDownArrears,
@@ -3475,6 +3477,66 @@ class FeeService {
     };
   }
 
+  /**
+   * Month-wise Fee Summary report (Fee Management > Reports > Fee Summary).
+   * All money figures come from the shared fee-calculation engines (reports/fee-calculations).
+   * Filters: sessionId, month (comma list), programId, classId, sectionId, status (comma list).
+   * Program / class use the challan's own (historical) class; section uses the student's current section.
+   */
+  async getMonthWiseFeeSummary(filters = {}) {
+    const query = {};
+    applyMultiIdFilter(query, 'sessionId', filters.sessionId);
+    applyMultiStringFilter(query, 'month', filters.month);
+    applyMultiStringFilter(query, 'status', filters.status);
+
+    const programIds = toObjectIds(filters.programId);
+    const classIds = toObjectIds(filters.classId);
+    if (programIds.length > 0) {
+      const programClassIds = await Class.find({ programId: { $in: programIds } }).distinct('_id');
+      const allowed = classIds.length > 0
+        ? classIds.filter(id => programClassIds.some(p => p.equals(id)))
+        : programClassIds;
+      query.classId = { $in: allowed };
+    } else if (classIds.length > 0) {
+      query.classId = { $in: classIds };
+    }
+    const sectionIds = toObjectIds(filters.sectionId);
+    if (sectionIds.length > 0) {
+      query.studentId = { $in: await Student.find({ sectionId: { $in: sectionIds } }).distinct('_id') };
+    }
+
+    const [challans, activeIds, feeHeads] = await Promise.all([
+      FeeChallan.find(query)
+        .populate({ path: 'studentId', select: '_id status passedOut isScholarship100 sectionId', populate: { path: 'sectionId', select: '_id name' } })
+        .populate({ path: 'classId', select: '_id name programId', populate: { path: 'programId', select: '_id name' } })
+        .lean(),
+      getActiveStudentIds(Student),
+      FeeHead.find({ isTuition: { $ne: true } }).select('name').sort({ name: 1 }).lean(),
+    ]);
+
+    const groupBy = ['program', 'class', 'section'].includes(filters.groupBy) ? filters.groupBy : 'class';
+    // Item-level amounts (payment flow v2 items; older challans' money placed into items in the same order)
+    const linesById = await loadChallanLines(challans, { FeeChallanLine, FeeHead });
+    const { components, totals, groups, problems } = summarizeChallanLines(challans, linesById, {
+      feeHeads,
+      groupBy,
+      activeStudentSet: new Set(activeIds.map(String)),
+    });
+
+    return {
+      filters: {
+        sessionId: filters.sessionId || 'all',
+        month: filters.month || 'all',
+        status: filters.status || 'all',
+        groupBy,
+      },
+      components,
+      totals,
+      groups,
+      problems,
+    };
+  }
+
   async getFeeReportSummary(filters = {}) {
     const { sessionId, type, dateFrom, dateTo, sessionMatch, studentSessionMatch } = this._buildFeeReportFilters(filters);
 
@@ -3524,18 +3586,29 @@ class FeeService {
       return d >= fromTime && d <= toTime;
     };
 
+    const regularAncestorIds = resolveAncestorChallanIds(challans);
+    const extraAncestorIds = resolveExtraAncestorIds(extraChallans);
+    const hostelAncestorIds = resolveAncestorChallanIds(hostelChallans);
+
     let regularCollected = 0;
     let regularPending = 0;
     for (const c of challans) {
-      if (c.status === 'VOID' || c.status === 'SUPERSEDED') continue;
+      if (c.status === 'VOID') continue;
       const paid = Number(c.paidAmount || 0);
-      const total = Number(c.totalAmount || c.netPayable || c.amount || 0);
+      const isScholarship100 = Boolean(
+        c.isScholarship100 === true ||
+        c.isScholarship100 === 'true' ||
+        String(c.scholarshipCategory || '').toLowerCase().includes('100%') ||
+        (c.studentId && typeof c.studentId === 'object' && (c.studentId.isScholarship100 === true || c.studentId.isScholarship100 === 'true'))
+      );
+      const total = isScholarship100 ? 0 : Number(c.netPayable ?? c.totalAmount ?? c.amount ?? 0);
       if (paid > 0 && matchesDate(c)) {
         regularCollected += paid;
       }
       const sId = (c.studentId?._id || c.studentId || '').toString();
       const isInactive = !sId || !activeStudentSet.has(sId);
-      if (!['PAID', 'SETTLED'].includes(c.status) && !isInactive) {
+      const isAncestor = regularAncestorIds.has(String(c._id));
+      if (!['PAID', 'SETTLED'].includes(c.status) && !isAncestor && !isInactive && !isScholarship100) {
         regularPending += Math.max(0, total - paid);
       }
     }
@@ -3543,15 +3616,16 @@ class FeeService {
     let extraCollected = 0;
     let extraPending = 0;
     for (const ec of extraChallans) {
-      if (ec.status === 'VOID' || ec.status === 'SUPERSEDED') continue;
+      if (ec.status === 'VOID') continue;
       const paid = Number(ec.paidAmount || 0);
-      const total = Number(ec.totalAmount || ec.amount || 0);
+      const total = Number(ec.netPayable ?? ec.totalAmount ?? ec.amount ?? 0);
       if (paid > 0 && matchesDate(ec)) {
         extraCollected += paid;
       }
       const sId = (ec.studentId?._id || ec.studentId || '').toString();
       const isInactive = !sId || !activeStudentSet.has(sId);
-      if (ec.status !== 'PAID' && !isInactive) {
+      const isAncestor = extraAncestorIds.has(String(ec._id));
+      if (ec.status !== 'PAID' && !isAncestor && !isInactive) {
         extraPending += Math.max(0, total - paid);
       }
     }
@@ -3559,15 +3633,16 @@ class FeeService {
     let hostelCollected = 0;
     let hostelPending = 0;
     for (const hc of hostelChallans) {
-      if (hc.status === 'VOID' || hc.status === 'SUPERSEDED') continue;
+      if (hc.status === 'VOID') continue;
       const paid = Number(hc.paidAmount || 0);
-      const total = Number(hc.totalAmount || hc.amount || hc.hostelFee || 0);
+      const total = Number(hc.netPayable ?? hc.totalAmount ?? hc.amount ?? hc.hostelFee ?? 0);
       if (paid > 0 && matchesDate(hc)) {
         hostelCollected += paid;
       }
       const sId = (hc.studentId?._id || hc.studentId || '').toString();
       const isInactive = Boolean(sId) && !activeStudentSet.has(sId);
-      if (!['PAID', 'SETTLED'].includes(hc.status) && !isInactive) {
+      const isAncestor = hostelAncestorIds.has(String(hc._id));
+      if (!['PAID', 'SETTLED'].includes(hc.status) && !isAncestor && !isInactive) {
         hostelPending += Math.max(0, total - paid);
       }
     }
@@ -3906,7 +3981,7 @@ class FeeService {
 
     // Lean, targeted projection - only fetch needed fields!
     const students = await Student.find(query)
-      .select('fName lName fatherOrguardian rollNumber tuitionFee numberOfInstallments installments programId classId sectionId sessionId status passedOut isScholarship100')
+      .select('fName lName fatherOrguardian rollNumber tuitionFee numberOfInstallments installments programId classId sectionId sessionId status passedOut isScholarship100 scholarshipCategory concessionType scholarshipRemarks scholarshipAuthority')
       .populate('programId', 'name')
       .populate('classId', 'name allowSections')
       .populate('sectionId', 'name')
@@ -3920,26 +3995,45 @@ class FeeService {
       const rollNumber = (s.rollNumber ?? '').toString() || '-';
 
       const isActive = isStudentActive(s);
-      const installments = (s.installments || []).map(inst => ({
-        id: inst._id?.toString() || `${s._id}-inst-${inst.installmentNumber}`,
-        installmentNumber: inst.installmentNumber,
-        month: inst.month || '-',
-        dueDate: inst.dueDate,
-        amount: Number(inst.amount ?? inst.basePayable ?? 0),
-        paidAmount: Number(inst.paidAmount ?? 0),
-        pendingAmount: isActive ? Number(inst.pendingAmount ?? 0) : 0,
-        status: (inst.status || 'PENDING').toUpperCase()
-      })).sort((a, b) => a.installmentNumber - b.installmentNumber);
+      const isScholarshipStudent = Boolean(
+        s.isScholarship100 === true ||
+        s.isScholarship100 === 'true' ||
+        String(s.scholarshipCategory || '').toLowerCase().includes('100%') ||
+        String(s.concessionType || '').toLowerCase().includes('100%') ||
+        String(s.scholarshipRemarks || '').toLowerCase().includes('100%') ||
+        String(s.scholarshipAuthority || '').toLowerCase().includes('100%')
+      );
+
+      const installments = (s.installments || []).map(inst => {
+        const amount = Number(inst.amount ?? inst.basePayable ?? 0);
+        const paidAmount = Number(inst.paidAmount ?? 0);
+        const pendingAmount = isActive ? (isScholarshipStudent ? 0 : Number(inst.pendingAmount ?? Math.max(0, amount - paidAmount))) : 0;
+        return {
+          id: inst._id?.toString() || `${s._id}-inst-${inst.installmentNumber}`,
+          installmentNumber: inst.installmentNumber,
+          month: inst.month || '-',
+          dueDate: inst.dueDate,
+          amount,
+          paidAmount,
+          pendingAmount,
+          status: isScholarshipStudent && paidAmount === 0 ? 'SCHOLARSHIP' : (inst.status || 'PENDING').toUpperCase()
+        };
+      }).sort((a, b) => a.installmentNumber - b.installmentNumber);
 
       const totalInstallmentAmount = installments.reduce((sum, i) => sum + i.amount, 0);
       const totalPaidAmount = installments.reduce((sum, i) => sum + i.paidAmount, 0);
       const totalPendingAmount = installments.reduce((sum, i) => sum + i.pendingAmount, 0);
-      const decidedTuitionFee = s.isScholarship100 ? 0 : Number(s.tuitionFee ?? totalInstallmentAmount ?? 0);
+      const decidedTuitionFee = isScholarshipStudent ? 0 : Number(s.tuitionFee ?? totalInstallmentAmount ?? 0);
 
       return {
         id: s._id.toString(),
         status: s.status || null,
         passedOut: Boolean(s.passedOut),
+        isScholarship100: isScholarshipStudent,
+        scholarshipAuthority: s.scholarshipAuthority || null,
+        scholarshipCategory: s.scholarshipCategory || null,
+        scholarshipRemarks: s.scholarshipRemarks || null,
+        concessionType: s.concessionType || null,
         studentName: fullName,
         fatherName,
         rollNumber,
@@ -3952,7 +4046,7 @@ class FeeService {
         sectionName: s.sectionId?.name || '',
         sessionName: s.sessionId?.name || '-',
         tuitionFee: decidedTuitionFee,
-        totalFee: totalInstallmentAmount,
+        totalFee: isScholarshipStudent ? 0 : totalInstallmentAmount,
         totalPaid: totalPaidAmount,
         totalPending: totalPendingAmount,
         installments,
@@ -4212,6 +4306,9 @@ class FeeService {
     const { prevMonthStr, prevMonthName } = getPreviousMonthInfo(month);
     const settings = await this.getSettings().catch(() => null);
     const absenteeRate = Number(settings?.absenteeFinePerDay || 300);
+    // Payment flow v2 is the only flow: challans get their items at generation and available advance credit is
+    // applied as a v2 payment, all in one transaction. Without transaction support nothing is generated.
+    await feePayment.assertTransactionsSupported();
 
     const objectIdStudentIds = studentIds.map(id =>
       id instanceof mongoose.Types.ObjectId ? id : new mongoose.Types.ObjectId(String(id))
@@ -4448,27 +4545,6 @@ class FeeService {
           }
         }
 
-        // 2. Advance Payments Auto-Application from StudentCreditLedger
-        const rawCreditRecords = await StudentCreditLedger.find({
-          studentId: student._id,
-          status: 'AVAILABLE',
-          remainingAmount: { $gt: 0 }
-        }).sort({ createdAt: 1 });
-
-        const creditRecords = [];
-        for (const cr of rawCreditRecords) {
-          if (cr.sourceChallanId) {
-            const srcExists = await FeeChallan.exists({ _id: cr.sourceChallanId });
-            if (!srcExists) {
-              await StudentCreditLedger.findByIdAndDelete(cr._id);
-              continue;
-            }
-          }
-          creditRecords.push(cr);
-        }
-
-        const totalAvailableCredit = creditRecords.reduce((sum, r) => sum + (Number(r.remainingAmount) || 0), 0);
-
         // Calculate absentee fine for previous month
         const absenteeCount = absenteeCountMap.get(student._id.toString()) || 0;
         const absenteeFineAmount = absenteeCount * absenteeRate;
@@ -4511,15 +4587,11 @@ class FeeService {
           : Number(matchingInst.discountAmount || matchingInst.discount || 0);
         const grossAmount = basePayable + totalArrears + headsAmount;
         const netBeforeAdvance = Math.max(0, grossAmount - discountAmount);
-        const advanceToApply = Math.min(netBeforeAdvance, totalAvailableCredit);
-        const netPayable = Math.max(0, netBeforeAdvance - advanceToApply);
+        const netPayable = netBeforeAdvance;
         const isScholarshipPaid = Boolean(isScholarshipStudent && netPayable === 0);
-        const isFullyPaidByAdvance = (netPayable === 0 && advanceToApply > 0 && !isScholarshipPaid);
-        const isPartiallyPaidByAdvance = (advanceToApply > 0 && !isFullyPaidByAdvance && !isScholarshipPaid);
 
         const challanNo = await this.generate8DigitChallanNo();
-
-        const createdChallan = await FeeChallan.create({
+        const challanData = {
           studentId: student._id,
           challanNo,
           installmentNumber,
@@ -4531,7 +4603,7 @@ class FeeService {
           grossAmount,
           discount: discountAmount,
           discountAmount,
-          advanceApplied: advanceToApply,
+          advanceApplied: 0,
           netPayable,
           totalAmount: netPayable,
           dueDate: effectiveDueDate,
@@ -4542,128 +4614,58 @@ class FeeService {
           installmentId: matchingInst._id,
           arrearAllocations,
           supersedes: supersededChallanIds,
-          status: isScholarshipPaid ? 'PAID' : (isFullyPaidByAdvance ? 'PAID' : (isPartiallyPaidByAdvance ? 'PARTIAL' : 'PENDING')),
+          status: isScholarshipPaid ? 'PAID' : 'PENDING',
           paidAmount: 0,
-          paidDate: (isScholarshipPaid || isFullyPaidByAdvance || isPartiallyPaidByAdvance) ? new Date() : undefined,
-          paidBy: isScholarshipPaid ? '100% Scholarship' : (advanceToApply > 0 ? 'Advance Credit' : 'Cash'),
-          paymentMode: isScholarshipPaid ? 'Scholarship' : (advanceToApply > 0 ? 'Advance Credit' : 'Cash'),
+          paidDate: isScholarshipPaid ? new Date() : undefined,
+          paidBy: isScholarshipPaid ? '100% Scholarship' : 'Cash',
+          paymentMode: isScholarshipPaid ? 'Scholarship' : 'Cash',
           isScholarship100: isScholarshipStudent,
           remarks: isScholarshipStudent ? (student.scholarshipAuthority ? `100% Scholarship (${student.scholarshipAuthority})` : '100% Scholarship') : '',
           absenteeCount,
           absenteeFineAmount,
           absenteeMonth: absenteeCount > 0 ? prevMonthName : '',
           absenteeRate
-        });
+        };
 
         if (isScholarshipPaid) {
           matchingInst.status = 'PAID';
-          matchingInst.challanGenerated = true;
           matchingInst.discount = basePayable;
           matchingInst.discountAmount = basePayable;
           matchingInst.pendingAmount = 0;
           matchingInst.paidAmount = 0;
         }
-
-        // 3. Mark prior challans as SUPERSEDED
-        if (supersededChallanIds.length > 0) {
-          await FeeChallan.updateMany(
-            { _id: { $in: supersededChallanIds } },
-            { $set: { status: 'SUPERSEDED', supersededBy: createdChallan._id } }
-          );
-
-          if (Array.isArray(student.installments)) {
-            for (const prevId of supersededChallanIds) {
-              const prevChallan = eligiblePriors.find(p => p._id.toString() === prevId.toString());
-              if (prevChallan) {
-                const prevInst = student.installments.find(i =>
-                  (prevChallan.installmentId && i._id?.toString() === prevChallan.installmentId.toString()) ||
-                  (prevChallan.installmentNumber && i.installmentNumber === prevChallan.installmentNumber) ||
-                  (prevChallan.month && i.month && prevChallan.month.toLowerCase() === i.month.toLowerCase())
-                );
-                if (prevInst) {
-                  prevInst.status = 'SUPERSEDED';
-                }
-              }
+        if (supersededChallanIds.length > 0 && Array.isArray(student.installments)) {
+          for (const prevId of supersededChallanIds) {
+            const prevChallan = eligiblePriors.find(p => p._id.toString() === prevId.toString());
+            if (prevChallan) {
+              const prevInst = student.installments.find(i =>
+                (prevChallan.installmentId && i._id?.toString() === prevChallan.installmentId.toString()) ||
+                (prevChallan.installmentNumber && i.installmentNumber === prevChallan.installmentNumber) ||
+                (prevChallan.month && i.month && prevChallan.month.toLowerCase() === i.month.toLowerCase())
+              );
+              if (prevInst) prevInst.status = 'SUPERSEDED';
             }
           }
         }
+        matchingInst.challanGenerated = true;
 
-        // 4. Deduct credit from StudentCreditLedger
-        if (advanceToApply > 0) {
-          let remToDeduct = advanceToApply;
-          const advanceAllocations = [];
-          for (const record of creditRecords) {
-            if (remToDeduct <= 0) break;
-            const take = Math.min(remToDeduct, record.remainingAmount);
-            record.remainingAmount -= take;
-            record.allocations.push({
-              targetChallanId: createdChallan._id,
-              targetChallanNo: createdChallan.challanNo,
-              amountApplied: take,
-              appliedAt: new Date()
-            });
-            if (record.remainingAmount === 0) {
-              record.status = 'EXHAUSTED';
-            }
-            await record.save();
-
-            let sourceMonth = '';
-            if (record.sourceChallanId) {
-              const srcCh = await FeeChallan.findById(record.sourceChallanId).select('month installmentNumber').lean();
-              sourceMonth = srcCh?.month || (srcCh?.installmentNumber ? `Inst #${srcCh.installmentNumber}` : '');
-            }
-
-            advanceAllocations.push({
-              sourceChallanId: record.sourceChallanId,
-              sourceChallanNo: record.sourceChallanNo,
-              sourceMonth,
-              amountApplied: take,
-              appliedAt: new Date()
-            });
-
-            remToDeduct -= take;
+        // 3. Save everything in one transaction: challan, superseded older challans, student, items, and
+        //    available advance credit applied as a v2 payment (credit is only taken if still available: no double spend)
+        let createdChallan;
+        await mongoose.connection.transaction(async (session) => {
+          const [created] = await FeeChallan.create([challanData], { session });
+          if (supersededChallanIds.length > 0) {
+            await FeeChallan.updateMany(
+              { _id: { $in: supersededChallanIds } },
+              { $set: { status: 'SUPERSEDED', supersededBy: created._id } },
+              { session }
+            );
           }
-
-          createdChallan.advanceAllocations = advanceAllocations;
-          if (advanceAllocations.length > 0) {
-            createdChallan.advanceFromChallanNo = advanceAllocations.map(a => a.sourceChallanNo).filter(Boolean).join(', ');
-            createdChallan.advanceFromMonth = advanceAllocations[0].sourceMonth || '';
-            createdChallan.advanceFromChallanId = advanceAllocations[0].sourceChallanId || null;
-          }
-          await createdChallan.save();
-
-          const advRecNo = `REC-ADV-${createdChallan.challanNo || createdChallan._id.toString().slice(-4)}`;
-          await FeePaymentReceipt.create({
-            receiptNo: advRecNo,
-            challanId: createdChallan._id,
-            studentId: createdChallan.studentId,
-            receiptType: 'ADVANCE_SETTLEMENT',
-            amountPaid: 0,
-            advanceCreditUsed: advanceToApply,
-            paymentMode: 'Advance Credit',
-            paidDate: createdChallan.paidDate || new Date(),
-            remarks: 'Settled via advance credit from student credit ledger',
-          }).catch(() => null);
-
-          if (student._id) {
-            await this.syncStudentAdvanceBalance(student._id);
-          }
-        }
-
-        // 5. Update matching installment on Student
-        if (matchingInst) {
-          matchingInst.challanGenerated = true;
-          if (isFullyPaidByAdvance) {
-            matchingInst.status = 'PAID';
-            matchingInst.paidAmount = advanceToApply;
-            matchingInst.pendingAmount = 0;
-          } else if (isPartiallyPaidByAdvance) {
-            matchingInst.status = 'PARTIAL';
-            matchingInst.paidAmount = advanceToApply;
-            matchingInst.pendingAmount = netPayable;
-          }
-          await student.save();
-        }
+          await student.save({ session });
+          await feePayment.initializeChallanV2(created._id, { session });
+          createdChallan = await FeeChallan.findById(created._id).session(session);
+        });
+        await this.syncStudentAdvanceBalance(student._id);
 
         const studentObj = student.toObject ? student.toObject() : student;
         const createdObj = createdChallan.toObject ? createdChallan.toObject() : createdChallan;
@@ -4915,7 +4917,7 @@ class FeeService {
       const hasDirectPayment = Number(c.paidAmount || 0) > 0;
       const isSettledOrSuperseded = ['PAID', 'VOID', 'SUPERSEDED', 'SETTLED'].includes(c.status) || Boolean(c.supersededBy) || Boolean(c.settledByChallanId);
       const isFullyPaidByAdvance = Number(c.advanceApplied || 0) >= (Number(c.grossAmount || c.totalAmount || 0)) && (Number(c.grossAmount || c.totalAmount || 0) > 0);
-      const isEligibleForAutoFine = ['PENDING', 'PARTIAL', 'OVERDUE'].includes(c.status) && !isSettledOrSuperseded && !hasDirectPayment && !isFullyPaidByAdvance;
+      const isEligibleForAutoFine = !isPaymentFlowV2(c) && ['PENDING', 'PARTIAL', 'OVERDUE'].includes(c.status) && !isSettledOrSuperseded && !hasDirectPayment && !isFullyPaidByAdvance;
       let fineUpdated = false;
       const effectiveRate = Number(c.lateFeeRatePerDay || defaultLateFeeRate || 0);
 
@@ -5017,7 +5019,7 @@ class FeeService {
             if (!c.settledByChallanNo) c.settledByChallanNo = nextCh.settledByChallanNo || nextCh.challanNo;
             if (!c.settledByChallanId) c.settledByChallanId = nextCh.settledByChallanId || nextCh._id;
             FeeChallan.updateOne(
-              { _id: c._id, status: 'SUPERSEDED' },
+              { _id: c._id, status: 'SUPERSEDED', ...V2_FILTER },
               { $set: { status: 'SETTLED', settledViaArrearsAmount, settledByChallanNo: c.settledByChallanNo, settledByChallanId: c.settledByChallanId } }
             ).exec();
             if (c.studentId) {

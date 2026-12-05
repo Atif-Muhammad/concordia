@@ -900,7 +900,7 @@ export const AdmissionConversionReportDialog = ({
         </html>
       `;
 
-      await openManagedPrintWindow({
+      await openManagedPrintWindow({ report: true,
         html,
         title: `Admission Conversion Report - ${format(new Date(), "yyyy-MM-dd")}`,
         toast,

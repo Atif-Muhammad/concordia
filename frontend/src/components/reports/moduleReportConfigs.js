@@ -1,6 +1,6 @@
 import {
   Users, UserCheck, UserPlus, UserMinus, FileCheck2, FileSpreadsheet,
-  DollarSign, Receipt, CalendarClock, AlertTriangle, Bell, Layers, Percent, Wallet,
+  DollarSign, Receipt, CalendarClock, AlertTriangle, Bell, Layers, Wallet,
   Award, BookOpen, Trophy, AlertCircle, BarChart3, CheckSquare, CalendarOff,
   ClipboardCheck, CalendarDays, TrendingUp, BookMarked, Briefcase, Clock, Calendar,
   Building2, Package, ShoppingCart, Activity, ShieldAlert, History, PhoneCall,
@@ -154,13 +154,6 @@ export const MODULE_REPORT_LISTS = {
       badge: "#16",
     },
     {
-      key: "fees-discounts-concessions",
-      title: "Student Discounts",
-      description: "Direct fee discounts on student challans with itemized verification.",
-      icon: Percent,
-      badge: "#17",
-    },
-    {
       key: "fees-scholarships",
       title: "Student Scholarships",
       description: "Agreed student fee vs standard program tuition benchmark and trends.",
@@ -180,6 +173,13 @@ export const MODULE_REPORT_LISTS = {
       description: "Assessed total, total paid and outstanding due by class and section.",
       icon: BookOpen,
       badge: "#50",
+    },
+    {
+      key: "fees-extra-challans",
+      title: "Extra Challan Report",
+      description: "Extra challan amounts per head: billed, discount, paid and pending.",
+      icon: FileSpreadsheet,
+      badge: "#51",
     },
   ],
   Examination: [

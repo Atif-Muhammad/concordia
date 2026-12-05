@@ -29,6 +29,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Badge } from "@/components/ui/badge";
 import {
   Popover,
   PopoverContent,
@@ -411,6 +412,17 @@ export const StudentInstallmentReportsTab = ({
       let rawInsts = s.installments || s.feeInstallments || [];
       if (!Array.isArray(rawInsts)) rawInsts = [];
 
+      // Check if student has 100% scholarship
+      const is100Scholarship = Boolean(
+        s.isScholarship100 === true ||
+        s.isScholarship100 === "true" ||
+        String(s.scholarshipCategory || "").toLowerCase().includes("100%") ||
+        String(s.concessionType || "").toLowerCase().includes("100%") ||
+        String(s.scholarshipRemarks || "").toLowerCase().includes("100%") ||
+        String(s.scholarshipAuthority || "").toLowerCase().includes("100%") ||
+        (s.tuitionFee !== undefined && s.tuitionFee !== null && Number(s.tuitionFee) === 0 && rawInsts.length > 0 && rawInsts.every((i) => Number(i.paidAmount || 0) === 0))
+      );
+
       // Map installments
       let mappedInsts = rawInsts.map((inst, idx) => {
         const instNo = inst.installmentNumber || idx + 1;
@@ -418,10 +430,12 @@ export const StudentInstallmentReportsTab = ({
         const dueDate = inst.dueDate;
         const amount = Number(inst.amount ?? inst.basePayable ?? inst.totalAmount ?? 0);
         const paidAmount = Number(inst.paidAmount ?? 0);
-        const pendingAmount = !isStudentActive(s) ? 0 : Number(
+        const pendingAmount = (!isStudentActive(s) || is100Scholarship) ? 0 : Number(
           inst.pendingAmount ?? Math.max(0, amount - paidAmount)
         );
-        const status = (inst.status || "PENDING").toUpperCase();
+        const status = is100Scholarship && paidAmount === 0
+          ? "SCHOLARSHIP"
+          : (inst.status || "PENDING").toUpperCase();
 
         return {
           id: inst._id || inst.id || `${sId}-inst-${instNo}`,
@@ -455,8 +469,10 @@ export const StudentInstallmentReportsTab = ({
         0
       );
 
-      // Total decided tuition fee: priority to s.tuitionFee, fallback to sum of installments
-      const decidedTuitionFee = Number(s.tuitionFee ?? totalFee ?? 0);
+      // Total decided tuition fee: 0 for 100% scholarship, otherwise priority to s.tuitionFee, fallback to totalFee
+      const decidedTuitionFee = is100Scholarship
+        ? 0
+        : Number(s.tuitionFee !== undefined && s.tuitionFee !== null ? s.tuitionFee : (totalFee ?? 0));
 
       return {
         id: sId,
@@ -471,10 +487,11 @@ export const StudentInstallmentReportsTab = ({
         allInstallments: mappedInsts,
         displayInstallments: displayInsts,
         totalInstallmentsCount: mappedInsts.length,
+        isScholarship100: is100Scholarship,
         tuitionFee: decidedTuitionFee,
-        totalFee,
+        totalFee: is100Scholarship ? 0 : totalFee,
         totalPaid,
-        totalPending,
+        totalPending: is100Scholarship ? 0 : totalPending,
       };
     });
   }, [
@@ -849,7 +866,7 @@ export const StudentInstallmentReportsTab = ({
                           .join("")}
                       </div>
                       <div class="inst-tally-line">
-                        Total Decided Tuition Fee: <strong>PKR ${Number(s.tuitionFee || s.totalFee || 0).toLocaleString()}</strong>
+                        Total Decided Tuition Fee: <strong>PKR ${Number(s.tuitionFee ?? 0).toLocaleString()}</strong>${s.isScholarship100 ? ' <span style="display:inline-block; margin-left:6px; font-size:10px; background:#ecfdf5; color:#047857; border:1px solid #a7f3d0; border-radius:4px; padding:1px 5px; font-weight:600;">100% Scholarship</span>' : ''}
                       </div>
                     </td>
                   </tr>
@@ -880,7 +897,7 @@ export const StudentInstallmentReportsTab = ({
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html,
       title: "Student Installment Months Report",
       toast,
@@ -913,7 +930,7 @@ export const StudentInstallmentReportsTab = ({
         "Installment Months": s.displayInstallments
           .map((i) => `${i.installmentNumber} | ${i.month}`)
           .join(", "),
-        "Total Decided Tuition Fee (PKR)": s.tuitionFee,
+        "Total Decided Tuition Fee (PKR)": s.isScholarship100 ? 0 : Number(s.tuitionFee ?? 0),
       }));
 
       // Append Grand Total Row
@@ -1278,11 +1295,19 @@ export const StudentInstallmentReportsTab = ({
 
                             {/* Bottom line: Decided tuition fee only (no submissions, no pending text) */}
                             <div className="flex justify-end items-center pt-1.5 border-t border-dashed border-border/60 text-xs">
-                              <div className="text-muted-foreground font-medium">
-                                Total Decided Tuition Fee:{" "}
+                              <div className="text-muted-foreground font-medium flex items-center gap-1.5">
+                                <span>Total Decided Tuition Fee:</span>
                                 <span className="font-bold text-foreground">
-                                  PKR {Number(student.tuitionFee || student.totalFee || 0).toLocaleString()}
+                                  PKR {Number(student.tuitionFee ?? 0).toLocaleString()}
                                 </span>
+                                {student.isScholarship100 && (
+                                  <Badge
+                                    variant="outline"
+                                    className="ml-1 text-[10px] h-4.5 px-1.5 font-semibold bg-emerald-50 text-emerald-700 border-emerald-200"
+                                  >
+                                    100% Scholarship
+                                  </Badge>
+                                )}
                               </div>
                             </div>
                           </div>

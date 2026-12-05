@@ -15,7 +15,15 @@ const FeeHeadSchema = new mongoose.Schema({
   isExaminationFee: { type: Boolean, default: false },
   isAlliedCharges: { type: Boolean, default: false },
   isHostelFee: { type: Boolean, default: false },
-  isOther: { type: Boolean, default: false }
+  isOther: { type: Boolean, default: false },
+  // Payment order for fee heads in payment flow v2 (lower is paid first). Snapshotted onto challan lines.
+  priority: {
+    type: Number,
+    default: 100,
+    min: [1, 'Priority must be at least 1'],
+    max: [9999, 'Priority cannot exceed 9999'],
+    validate: { validator: Number.isInteger, message: 'Priority must be a whole number' }
+  }
 }, { timestamps: true });
 
 FeeHeadSchema.virtual('id').get(function () {
@@ -143,7 +151,19 @@ const FeeChallanSchema = new mongoose.Schema({
   isScholarship100: { type: Boolean, default: false },
   remarks: { type: String, default: '' },
   walletId: { type: mongoose.Schema.Types.ObjectId, ref: 'Wallet' },
-  walletName: { type: String }
+  walletName: { type: String },
+  // 2 = paid through payment flow v2 (has FeeChallanLine rows). Legacy writers must leave these challans alone.
+  paymentFlowVersion: { type: Number, default: 1 },
+  // Tuition discount changes made in the challan editor (discounts given while paying live on FeePayment)
+  discountEdits: [{
+    _id: false,
+    previous: { type: Number, default: 0 },
+    amount: { type: Number, default: 0 },
+    reason: { type: String, default: '' },
+    approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    approvedByName: { type: String, default: '' },
+    at: { type: Date, default: Date.now },
+  }]
 }, { timestamps: true });
 
 FeeChallanSchema.virtual('id').get(function () {
@@ -208,7 +228,8 @@ const StudentCreditLedgerSchema = new mongoose.Schema({
   sourceChallanNo: { type: String },
   amount: { type: Number, required: true },
   remainingAmount: { type: Number, required: true },
-  status: { type: String, enum: ['AVAILABLE', 'EXHAUSTED', 'REFUNDED'], default: 'AVAILABLE' },
+  // VOID = credit created by a payment that was later reversed (payment flow v2)
+  status: { type: String, enum: ['AVAILABLE', 'EXHAUSTED', 'REFUNDED', 'VOID'], default: 'AVAILABLE' },
   allocations: [{
     targetChallanId: { type: mongoose.Schema.Types.ObjectId, ref: 'FeeChallan' },
     targetChallanNo: { type: String },

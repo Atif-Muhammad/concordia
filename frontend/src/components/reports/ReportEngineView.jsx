@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
-  BarChart, Bar, LineChart, Line, PieChart, Pie, Cell,
+  BarChart, Bar, LineChart, Line, PieChart, Pie, Cell, LabelList,
   XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
 } from "recharts";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -57,6 +57,17 @@ const CHART_PALETTE = [
   MODERN_CHART_COLORS.teal,
   MODERN_CHART_COLORS.danger,
 ];
+
+// Compact money ticks (Rs 1.2Cr / 4.5L / 45K) and full amounts for labels and tooltips
+const compactMoney = (v) => {
+  const n = Number(v) || 0;
+  const a = Math.abs(n);
+  if (a >= 1e7) return `Rs ${(n / 1e7).toFixed(a >= 1e8 ? 0 : 1)}Cr`;
+  if (a >= 1e5) return `Rs ${(n / 1e5).toFixed(a >= 1e6 ? 0 : 1)}L`;
+  if (a >= 1e3) return `Rs ${(n / 1e3).toFixed(a >= 1e4 ? 0 : 1)}K`;
+  return `Rs ${Math.round(n)}`;
+};
+const fullMoney = (v) => `Rs ${Math.round(Number(v) || 0).toLocaleString()}`;
 
 const toChartNumber = (val) => {
   const num = Number(val);
@@ -789,8 +800,9 @@ export const ReportEngineView = ({
 
   const applyFilters = () => setAppliedFilters({ ...filters });
   const resetFilters = () => {
-    setFilters({});
-    setAppliedFilters({});
+    // Back to how the report opened (e.g. the current month for date-range reports)
+    setFilters({ ...initialFilters });
+    setAppliedFilters({ ...initialFilters });
     setLocalSearch("");
   };
 
@@ -1682,7 +1694,7 @@ export const ReportEngineView = ({
                 const hasManyPoints = Array.isArray(ch.data) && ch.data.length > 4;
                 const shouldAngle = ch.compact || hasLongLabels || hasManyPoints;
                 const chartHeight = ch.height || (shouldAngle ? 270 : 230);
-                const needsHorizontalScroll = Array.isArray(ch.data) && ch.data.length > 7;
+                const needsHorizontalScroll = ch.orientation !== "horizontal" && Array.isArray(ch.data) && ch.data.length > 7;
                 const chartMinWidth = needsHorizontalScroll ? Math.max(780, ch.data.length * 80) : "100%";
 
                 const formatChartTick = (val) => {
@@ -1762,6 +1774,49 @@ export const ReportEngineView = ({
                                 />
                               ))}
                             </LineChart>
+                          ) : ch.orientation === "horizontal" ? (
+                            <BarChart
+                              data={ch.data}
+                              layout="vertical"
+                              margin={{ top: 4, right: 84, left: 8, bottom: 4 }}
+                              barCategoryGap="22%"
+                            >
+                              <CartesianGrid strokeDasharray="3 3" horizontal={false} />
+                              <XAxis
+                                type="number"
+                                tick={{ fontSize: 10 }}
+                                tickFormatter={ch.valueFormat === "currency" ? compactMoney : undefined}
+                                axisLine={false}
+                                tickLine={false}
+                              />
+                              <YAxis
+                                type="category"
+                                dataKey={ch.xKey}
+                                width={Math.min(180, Math.max(90, Math.max(0, ...ch.data.map(d => String(d?.[ch.xKey] || "").length)) * 6.5))}
+                                tick={{ fontSize: 11 }}
+                                tickFormatter={(v) => (String(v).length > 28 ? `${String(v).slice(0, 26)}…` : v)}
+                                axisLine={false}
+                                tickLine={false}
+                              />
+                              <Tooltip
+                                cursor={{ fill: "hsl(var(--muted) / 0.4)" }}
+                                formatter={(v, name) => [ch.valueFormat === "currency" ? fullMoney(v) : v, name]}
+                              />
+                              {!ch.hideLegend && <Legend verticalAlign="top" align="right" height={28} />}
+                              {ch.series.map((s, si) => (
+                                <Bar key={s.dataKey} dataKey={s.dataKey} name={s.label} fill={s.color} radius={[0, 4, 4, 0]} maxBarSize={26}>
+                                  {ch.colorEachBar && si === 0 && ch.data.map((_, ci) => (
+                                    <Cell key={ci} fill={CHART_PALETTE[ci % CHART_PALETTE.length]} />
+                                  ))}
+                                  <LabelList
+                                    dataKey={s.dataKey}
+                                    position="right"
+                                    formatter={ch.valueFormat === "currency" ? fullMoney : undefined}
+                                    style={{ fontSize: 10, fill: "hsl(var(--foreground))" }}
+                                  />
+                                </Bar>
+                              ))}
+                            </BarChart>
                           ) : (
                             <BarChart
                               data={ch.data}

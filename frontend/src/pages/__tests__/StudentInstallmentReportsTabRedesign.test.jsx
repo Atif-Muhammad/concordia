@@ -223,4 +223,78 @@ describe("StudentInstallmentReportsTab Redesign & Refinement Tests", () => {
       "1 | August, 2 | September, 3 | October"
     );
   });
+
+  it("handles 100% scholarship edge case: sets decided tuition fee and pending amount to 0", () => {
+    const raw100ScholarshipStudent = {
+      id: "stud-sch-100",
+      studentName: "Atif Muhammad",
+      fatherName: "Father Name",
+      rollNumber: "PSH-HSSC-26-001",
+      programName: "FSC Pre Engineering",
+      className: "1st Year",
+      sectionName: "A",
+      isScholarship100: true,
+      scholarshipCategory: "100% Full Scholarship",
+      tuitionFee: 60000, // Raw DB tuition fee before 100% scholarship
+      installments: [
+        {
+          id: "inst-1",
+          installmentNumber: 1,
+          month: "August",
+          amount: 20000,
+          paidAmount: 0,
+          pendingAmount: 20000,
+          status: "PENDING",
+        },
+        {
+          id: "inst-2",
+          installmentNumber: 2,
+          month: "September",
+          amount: 20000,
+          paidAmount: 0,
+          pendingAmount: 20000,
+          status: "PENDING",
+        },
+      ],
+    };
+
+    const is100Scholarship = Boolean(
+      raw100ScholarshipStudent.isScholarship100 === true ||
+      raw100ScholarshipStudent.isScholarship100 === "true" ||
+      String(raw100ScholarshipStudent.scholarshipCategory || "").toLowerCase().includes("100%")
+    );
+
+    expect(is100Scholarship).toBe(true);
+
+    const totalFee = raw100ScholarshipStudent.installments.reduce((sum, inst) => sum + inst.amount, 0);
+    const decidedTuitionFee = is100Scholarship
+      ? 0
+      : Number(raw100ScholarshipStudent.tuitionFee !== undefined && raw100ScholarshipStudent.tuitionFee !== null ? raw100ScholarshipStudent.tuitionFee : totalFee);
+
+    expect(decidedTuitionFee).toBe(0);
+
+    // Mapped installments for 100% scholarship student
+    const mappedInsts = raw100ScholarshipStudent.installments.map((inst) => ({
+      ...inst,
+      pendingAmount: is100Scholarship ? 0 : inst.pendingAmount,
+      status: is100Scholarship && inst.paidAmount === 0 ? "SCHOLARSHIP" : inst.status,
+    }));
+
+    expect(mappedInsts.every((i) => i.pendingAmount === 0)).toBe(true);
+    expect(mappedInsts.every((i) => i.status === "SCHOLARSHIP")).toBe(true);
+
+    // Verify print representation
+    const printLine = `Total Decided Tuition Fee: <strong>PKR ${Number(decidedTuitionFee ?? 0).toLocaleString()}</strong>${is100Scholarship ? ' <span style="display:inline-block; margin-left:6px; font-size:10px; background:#ecfdf5; color:#047857; border:1px solid #a7f3d0; border-radius:4px; padding:1px 5px; font-weight:600;">100% Scholarship</span>' : ''}`;
+    expect(printLine).toContain("PKR 0");
+    expect(printLine).toContain("100% Scholarship");
+    expect(printLine).not.toContain("PKR 60,000");
+
+    // Verify grand total calculation
+    const allStudents = [
+      { tuitionFee: decidedTuitionFee, isScholarship100: is100Scholarship },
+      { tuitionFee: 60000, isScholarship100: false },
+    ];
+    const grandTotalTuitionFee = allStudents.reduce((sum, s) => sum + (s.isScholarship100 ? 0 : Number(s.tuitionFee ?? 0)), 0);
+    expect(grandTotalTuitionFee).toBe(60000);
+  });
 });

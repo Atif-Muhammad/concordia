@@ -1010,7 +1010,7 @@ export const StudentDataExportDialog = ({
         </html>
       `;
 
-      await openManagedPrintWindow({
+      await openManagedPrintWindow({ report: true,
         html,
         title: "Student Data Export Report",
         toast,

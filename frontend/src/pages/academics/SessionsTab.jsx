@@ -138,6 +138,27 @@ export default function SessionsTab() {
       });
       return;
     }
+    if (sessionForm.startDate > sessionForm.endDate) {
+      toast({
+        title: "Start date must be on or before the end date",
+        variant: "destructive",
+      });
+      return;
+    }
+    // Sessions cannot share any day (the server checks this too)
+    const editingId = String(editing?.id || editing?._id || "");
+    const day = (d) => new Date(d).toISOString().split("T")[0];
+    const clash = academicSessions.find((s) =>
+      String(s.id || s._id) !== editingId && s.startDate && s.endDate &&
+      day(s.startDate) <= sessionForm.endDate && day(s.endDate) >= sessionForm.startDate);
+    if (clash) {
+      toast({
+        title: "Session dates overlap",
+        description: `These dates overlap "${clash.name}" (${day(clash.startDate)} to ${day(clash.endDate)}). Sessions cannot share any day.`,
+        variant: "destructive",
+      });
+      return;
+    }
 
     const data = {
       name: sessionForm.name,

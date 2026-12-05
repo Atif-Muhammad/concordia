@@ -6492,6 +6492,24 @@ export const getNewFeeReportSummary = async (sessionId, type, dateFrom, dateTo) 
   }
 };
 
+// Month-wise Fee Summary (amounts computed by backend fee-calculation engines)
+export const getMonthWiseFeeSummary = async (filters = {}) => {
+  try {
+    const params = new URLSearchParams();
+    Object.entries(filters).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '' && v !== 'all') params.append(k, v);
+    });
+    const query = params.toString() ? `?${params.toString()}` : '';
+    const response = await axios.get(`${base_url}/fee/reports/month-summary${query}`, {
+      withCredentials: true,
+    });
+    return response.data;
+  } catch (error) {
+    const message = error.response?.data?.message || error.response?.data?.error || error.message || 'Something went wrong';
+    throw { message, status: error.response?.status || 500 };
+  }
+};
+
 export const getNewRevenueOverTime = async (sessionId) => {
   try {
     const params = sessionId && sessionId !== 'all' ? `?sessionId=${sessionId}` : '';
@@ -6551,6 +6569,108 @@ export const getHrReportsAnalytics = async (month, date) => {
 };
 
 // --- Settings ---
+
+// ---- Fee payment flow v2 (backend/src/services/fee.payment.service.js) ----
+// Errors keep the server's code (e.g. NOTHING_DUE, DISCOUNT_TOO_LARGE) so the dialog can react to it.
+const v2Error = (error) => ({
+  message: error.response?.data?.message || error.message || 'Something went wrong',
+  code: error.response?.data?.code,
+  details: error.response?.data?.details,
+  status: error.response?.status || 500,
+});
+
+export const payFeeChallanV2 = async (challanId, body) => {
+  try {
+    const response = await axios.post(`${base_url}/fee/v2/challans/${challanId}/payments`, body, { withCredentials: true });
+    return response.data;
+  } catch (error) {
+    throw v2Error(error);
+  }
+};
+
+export const getChallanPaymentsV2 = async (challanId) => {
+  try {
+    const response = await axios.get(`${base_url}/fee/v2/challans/${challanId}/payments`, { withCredentials: true });
+    return response.data?.payments || [];
+  } catch (error) {
+    throw v2Error(error);
+  }
+};
+
+// Edit an open challan (PENDING / PARTIAL / OVERDUE): heads, due date, remarks
+export const editFeeChallanV2 = async (challanId, body) => {
+  try {
+    const response = await axios.patch(`${base_url}/fee/v2/challans/${challanId}`, body, { withCredentials: true });
+    return response.data;
+  } catch (error) {
+    throw v2Error(error);
+  }
+};
+
+// Extra challans: same item-level payment flow (heads only, no tuition / advance credit)
+export const payExtraChallanV2 = async (challanId, body) => {
+  try {
+    const response = await axios.post(`${base_url}/fee/v2/extra-challans/${challanId}/payments`, body, { withCredentials: true });
+    return response.data;
+  } catch (error) {
+    throw v2Error(error);
+  }
+};
+
+export const getExtraChallanPaymentsV2 = async (challanId) => {
+  try {
+    const response = await axios.get(`${base_url}/fee/v2/extra-challans/${challanId}/payments`, { withCredentials: true });
+    return response.data?.payments || [];
+  } catch (error) {
+    throw v2Error(error);
+  }
+};
+
+export const reverseExtraPaymentV2 = async (paymentId, reason) => {
+  try {
+    const response = await axios.post(`${base_url}/fee/v2/extra-payments/${paymentId}/reverse`, { reason }, { withCredentials: true });
+    return response.data;
+  } catch (error) {
+    throw v2Error(error);
+  }
+};
+
+// Hostel challans: same item-level flow (hostel fee in place of tuition; overpayment becomes advance credit)
+export const payHostelChallanV2 = async (challanId, body) => {
+  try {
+    const response = await axios.post(`${base_url}/fee/v2/hostel-challans/${challanId}/payments`, body, { withCredentials: true });
+    return response.data;
+  } catch (error) {
+    throw v2Error(error);
+  }
+};
+
+export const getHostelChallanPaymentsV2 = async (challanId) => {
+  try {
+    const response = await axios.get(`${base_url}/fee/v2/hostel-challans/${challanId}/payments`, { withCredentials: true });
+    return response.data?.payments || [];
+  } catch (error) {
+    throw v2Error(error);
+  }
+};
+
+export const reverseHostelPaymentV2 = async (paymentId, reason) => {
+  try {
+    const response = await axios.post(`${base_url}/fee/v2/hostel-payments/${paymentId}/reverse`, { reason }, { withCredentials: true });
+    return response.data;
+  } catch (error) {
+    throw v2Error(error);
+  }
+};
+
+export const reverseFeePaymentV2 = async (paymentId, reason) => {
+  try {
+    const response = await axios.post(`${base_url}/fee/v2/payments/${paymentId}/reverse`, { reason }, { withCredentials: true });
+    return response.data;
+  } catch (error) {
+    throw v2Error(error);
+  }
+};
 
 export const getNewFeeSettings = async () => {
   try {

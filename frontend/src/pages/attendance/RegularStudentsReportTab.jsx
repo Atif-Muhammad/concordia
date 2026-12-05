@@ -656,7 +656,7 @@ export default function RegularStudentsReportTab({ onBack }) {
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html: fullHtml,
       title: `100_Percent_Regular_Students_${sessionLabel.replace(/\s+/g, "_")}`,
     });

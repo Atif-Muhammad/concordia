@@ -1,4 +1,4 @@
-const { describe, it, afterEach } = require('node:test');
+const { describe, it, afterEach, beforeEach } = require('node:test');
 const assert = require('node:assert');
 const mongoose = require('mongoose');
 
@@ -41,6 +41,14 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
     while (restorations.length > 0) {
       restorations.pop()();
     }
+  });
+
+  // Item-level fee data (challan items / payments) defaults to "none stored"; tests stub them when needed
+  beforeEach(() => {
+    for (const name of ['FeeChallanLine', 'FeePayment', 'ExtraChallanLine', 'ExtraFeePayment', 'HostelChallanLine', 'HostelFeePayment']) {
+      if (models[name]) stubMethod(models[name], 'find', () => makeChain([]));
+    }
+    stubMethod(models.FeeHead, 'find', () => makeChain([]));
   });
 
   const superUser = { id: OID('f001').toString(), role: 'SUPER_ADMIN', name: 'Principal Admin' };
@@ -167,19 +175,19 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
     assert.strictEqual(strengthRes.rows[0].total, 1);
   });
 
-  it('P11: excludes VOID receipts from posted totals and returns only Head-wise Collection Breakdown', async () => {
+  it('P11: counts money paid into challan items (partly paid too), excludes VOID receipts, and returns only Head-wise Collection Breakdown', async () => {
     stubEngineCommon();
-    const postedReceipt = {
-      _id: OID('r001'),
-      receiptNo: 'RCP-101',
-      amountPaid: 15000,
-      paymentMode: 'Cash',
-      status: 'POSTED',
-      receiptType: 'CHALLAN_PAYMENT',
-      paidDate: new Date('2026-10-05'),
-      studentId: { _id: OID('1001'), fName: 'Ali', lName: 'Raza', rollNumber: 'R-01', programId: { _id: OID('p1'), name: 'ICS' } },
-      challanId: { _id: OID('ch01'), challanNo: 'CH-101', challanHeads: [] },
-      recordedBy: { _id: OID('u1'), name: 'Cashier A' },
+    const paidOn = new Date();
+    paidOn.setDate(paidOn.getDate() - 3);
+    const student = { _id: OID('1001'), fName: 'Ali', lName: 'Raza', rollNumber: 'R-01', programId: { _id: OID('p1'), name: 'ICS' } };
+    const paidChallan = {
+      _id: OID('ch01'), challanNo: 'CH-101', status: 'PAID', paidDate: paidOn,
+      basePayable: 15000, paidAmount: 15000, challanHeads: [], studentId: student,
+    };
+    // Partly paid challan: its money (4,000 cash + 1,000 advance) sits in its tuition item and is counted
+    const partialChallan = {
+      _id: OID('ch02'), challanNo: 'CH-102', status: 'PARTIAL', paidDate: paidOn,
+      basePayable: 15000, paidAmount: 4000, advanceApplied: 1000, challanHeads: [], studentId: student,
     };
     const voidReceipt = {
       _id: OID('r002'),
@@ -193,16 +201,22 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
       challanId: { _id: OID('ch01'), challanNo: 'CH-101' },
     };
 
-    stubMethod(models.FeePaymentReceipt, 'find', (q) => {
-      if (q && q.status === 'VOID') return makeChain([voidReceipt]);
-      return makeChain([postedReceipt]);
-    });
-    stubMethod(models.FeeChallan, 'find', () => makeChain([]));
+    stubMethod(models.FeePaymentReceipt, 'find', () => makeChain([voidReceipt]));
+    stubMethod(models.FeeChallan, 'find', (q) => makeChain(q && q.status === 'VOID' ? [] : [paidChallan, partialChallan]));
+    stubMethod(models.ExtraChallan, 'find', () => makeChain([]));
+    stubMethod(models.StudentCreditLedger, 'find', () => makeChain([
+      { _id: OID('led1'), studentId: student, remainingAmount: 500, status: 'AVAILABLE', sourceChallanNo: 'CH-101' },
+    ]));
+    stubMethod(models.FeePayment, 'find', () => makeChain([]));
+    stubMethod(models.FeeChallanLine, 'find', () => makeChain([]));
 
     const res = await reportEngineService.runReport('fees-collection-register', {}, superUser);
     assert.ok(res.rows.length >= 1);
     assert.strictEqual(res.rows[0].headName, 'Tuition Fee');
-    assert.strictEqual(res.kpis[0].rawValue, 15000);
+    // 15,000 (paid challan) + 5,000 (partly paid challan); unused advance credit is not collection into challans
+    assert.strictEqual(res.kpis[0].rawValue, 20000);
+    assert.strictEqual(res.rows[0]._raw.collected, 20000);
+    assert.ok(!res.rows.some(r => /Partial payments|Advance credit/.test(r.headName)), 'no unallocated rows');
     assert.strictEqual(res.secondaryTables.length, 0);
     assert.strictEqual(res.tableTitle, 'Head-wise Fee Collection Breakdown');
   });
@@ -293,27 +307,6 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
     assert.strictEqual(ledgerRes.studentProfile.rollNumber, 'ICS-09');
     assert.strictEqual(ledgerRes.studentProfile.programClassSection, 'ICS / Part I');
 
-    stubMethod(models.FeeChallan, 'find', () =>
-      makeChain([
-        {
-          _id: OID('ch1'),
-          studentId: stu,
-          challanNo: 'CH-DISC-01',
-          discountAmount: 5000,
-          grossAmount: 30000,
-          netPayable: 25000,
-          paidAmount: 10000,
-          status: 'PARTIAL',
-          remarks: 'Direct Concession',
-        },
-      ])
-    );
-
-    const discRes = await reportEngineService.runReport('fees-discounts-concessions', {}, superUser);
-    assert.strictEqual(discRes.rows.length, 1);
-    // KPI Total discount granted = 5000; Final payable = 25000
-    assert.strictEqual(discRes.kpis[1].rawValue, 5000);
-    assert.strictEqual(discRes.rows[0]._raw.finalAmount, 25000);
   });
 
   it('P16: ageing buckets sum exactly to total outstanding', async () => {

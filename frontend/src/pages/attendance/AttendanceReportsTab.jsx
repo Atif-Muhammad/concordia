@@ -939,7 +939,7 @@ export default function AttendanceReportsTab({ onBack }) {
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html: fullHtml,
       title: `Students_Attendance_${classLabel}_${sectionLabel}`,
     });

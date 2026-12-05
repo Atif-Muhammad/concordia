@@ -569,7 +569,7 @@ export const ReportsTab = () => {
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html,
       title: `Month-Wise Staff Payroll Report - ${mwYear}`,
       toast,
@@ -1000,7 +1000,7 @@ export const ReportsTab = () => {
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html,
       title: `Payroll Totals Report - Annual Allowances & Deductions (${totYear})`,
       toast,

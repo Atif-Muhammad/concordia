@@ -596,7 +596,7 @@ export default function IndividualReportsTab({
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html: printHtml,
       title: `Student_Attendance_${rollNumber}_${studentName}`,
       toast,

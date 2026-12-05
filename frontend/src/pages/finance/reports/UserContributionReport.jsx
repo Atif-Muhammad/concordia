@@ -407,7 +407,7 @@ export default function UserContributionReport({ onBack }) {
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html: htmlContent,
       title: "Staff Expense & Income Attribution Report - Concordia College",
       toast,

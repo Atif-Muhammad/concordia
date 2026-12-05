@@ -909,7 +909,7 @@ export default function ClosingTab() {
     const docTitle = closingMode === "DAILY"
       ? `Daily Income & Expense Report - ${closingDate || todayDateStr}`
       : `Monthly Income & Expense Report - ${monthlyRange.monthName || closingMonth}`;
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html,
       title: docTitle,
       toast,

@@ -839,7 +839,7 @@ export const FeeReportsTab = ({
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html,
       title: "Fee Report - Pending Challans",
       toast,
@@ -1100,16 +1100,7 @@ export const FeeReportsTab = ({
       });
     }
 
-    // 6. Student Discount Report
-    if (canViewFeeReports) {
-      list.push({
-        key: "fee-discount",
-        title: "Student Discount Report",
-        description: "Program and class-wise breakdown of student fee discounts and concessions awarded for the month, with nominal gross versus net realized totals.",
-        icon: Tag,
-        iconBg: "bg-[#6b21a8]",
-      });
-    }
+    
 
     // 7–15: ERP Fee Management Category Templates
     if (canViewFeeReports && Array.isArray(MODULE_REPORT_LISTS["Fee Management"])) {
@@ -1195,7 +1186,12 @@ export const FeeReportsTab = ({
         </Button>
         <ReportEngineView
           reportKey="fees-collection-register"
-          initialFilters={drillFilters}
+          initialFilters={{
+            // Opens on the current month (1st to last day)
+            dateFrom: format(new Date(new Date().getFullYear(), new Date().getMonth(), 1), "yyyy-MM-dd"),
+            dateTo: format(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0), "yyyy-MM-dd"),
+            ...drillFilters,
+          }}
           onDrillDown={(targetKey, nextFilters) => {
             setDrillFilters(nextFilters || {});
             setSelectedReport(targetKey);

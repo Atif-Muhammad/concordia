@@ -11,8 +11,21 @@ const {
   Wallet,
   WalletTransaction,
   User,
-  FeePaymentReceipt
+  FeePaymentReceipt,
+  HostelChallanLine,
+  HostelFeePayment,
+  FeeHead,
 } = require('../models');
+const feePayment = require('./fee.payment.service');
+const hostelPayment = require('./hostel.payment.service');
+
+/** Hostel challans are paid through the item-level flow (POST /api/fee/v2/hostel-challans/:id/payments). */
+const movedToItemFlow = (what) => {
+  const err = new Error(`${what} Hostel challans are paid and reversed through the item-level payment flow (POST /api/fee/v2/hostel-challans/:id/payments, POST /api/fee/v2/hostel-payments/:id/reverse).`);
+  err.statusCode = 409;
+  err.code = 'USE_ITEM_PAYMENT_FLOW';
+  return err;
+};
 const {
   isStudentActive,
   withActiveStudentFilter,
@@ -1531,7 +1544,7 @@ class HostelService {
         sourceMonth: prevChallan.month,
         originalDueAmount: Number(prevChallan.totalAmount || prevChallan.amount || 0),
         amountCarriedForward: computedArrears,
-        amountSettled: (isFullyPaidByAdvance && advanceToApply >= computedArrears) ? computedArrears : 0
+        amountSettled: 0 // set below when advance credit pays the arrears (through the older challans' items)
       }];
       challanData.supersedes = [prevChallan._id];
     }
@@ -1580,19 +1593,17 @@ class HostelService {
       await reg.save();
     }
 
-    // Mark previous challan superseded or settled if its arrears were carried over
+    // Previous challan is carried forward; advance credit applied here pays its arrears first,
+    // into the older challans' own items (oldest first), exactly as a payment would.
     if (computedArrears > 0 && prevChallan && prevChallan.status !== 'PAID') {
       prevChallan.supersededBy = challan._id;
-      if (isFullyPaidByAdvance && advanceToApply >= computedArrears) {
-        prevChallan.status = 'SETTLED';
-        prevChallan.settledViaArrearsAmount = computedArrears;
-        prevChallan.settledByChallanId = challan._id;
-        prevChallan.settledByChallanNo = challan.challanNumber || challan.challanNo;
-        prevChallan.settledByMonth = challan.month;
-      } else {
-        prevChallan.status = 'SUPERSEDED';
-      }
+      prevChallan.status = 'SUPERSEDED';
       await prevChallan.save();
+      const advanceToArrears = Math.min(advanceToApply, computedArrears);
+      if (advanceToArrears > 0) {
+        await feePayment.runAtomically((session) => hostelPayment.settleArrearsFromAdvance(challan._id, advanceToArrears, { session }));
+        return HostelChallan.findById(challan._id);
+      }
     }
 
     return challan;
@@ -1625,7 +1636,14 @@ class HostelService {
     } else if (payload.lateFeeFine !== undefined) {
       challan.lateFeeFine = Number(payload.lateFeeFine);
     }
-    if (payload.arrearsAmount !== undefined) challan.arrearsAmount = Number(payload.arrearsAmount);
+    if (payload.arrearsAmount !== undefined && Number(payload.arrearsAmount) !== Number(challan.arrearsAmount || 0)) {
+      if ((challan.arrearAllocations || []).length > 0 || (await HostelChallanLine.exists({ challanId: challan._id }))) {
+        const err = new Error('Arrears come from the older challan this one carried forward and cannot be edited.');
+        err.statusCode = 409;
+        throw err;
+      }
+      challan.arrearsAmount = Number(payload.arrearsAmount);
+    }
     if (payload.discount !== undefined) challan.discount = Number(payload.discount);
     if (payload.hostelFee !== undefined) challan.hostelFee = Number(payload.hostelFee);
     if (payload.numberOfMonths !== undefined) challan.numberOfMonths = Number(payload.numberOfMonths);
@@ -1655,13 +1673,26 @@ class HostelService {
       challan.status = 'PENDING';
     }
 
-    await challan.save();
-    return challan;
+    // Items already stored (paid through the item-level flow) follow the edit; refused if money would be lost
+    return feePayment.runAtomically(async (session) => {
+      await hostelPayment.syncHostelLinesAfterEdit(challan.toObject(), { session });
+      await challan.save({ session });
+      return challan;
+    });
   }
 
   async deleteChallan(id, userId) {
     const challan = await HostelChallan.findById(id);
     if (!challan) return null;
+
+    const posted = await HostelFeePayment.exists({ status: 'POSTED', $or: [{ challanId: challan._id }, { 'allocations.challanId': challan._id }] });
+    if (posted) {
+      const err = new Error('This challan has payments. Reverse them first (Fees tab > Payments / Reverse), then delete the challan.');
+      err.statusCode = 409;
+      throw err;
+    }
+    // Older challans with stored items get back exactly what this challan's advance credit paid on them
+    const olderRestored = await feePayment.runAtomically((session) => hostelPayment.undoArrearsForDelete(challan, { session }));
 
     try {
       const user = userId ? await User.findById(userId).select('name role') : null;
@@ -1761,8 +1792,8 @@ class HostelService {
         await HostelCreditLedger.deleteMany({ sourceChallanId: challan._id });
       }
 
-      // 3. Restore any previously superseded / settled challans
-      const supersededPrior = await HostelChallan.find({
+      // 3. Restore any previously superseded / settled challans (record-based; itemised ones were restored above)
+      const supersededPrior = olderRestored ? [] : await HostelChallan.find({
         $or: [{ supersededBy: challan._id }, { settledByChallanId: challan._id }]
       });
       for (const prior of supersededPrior) {
@@ -1788,218 +1819,12 @@ class HostelService {
       console.error('Error during hostel challan delete cleanup:', err);
     }
 
+    await HostelChallanLine.deleteMany({ challanId: challan._id });
     return HostelChallan.findByIdAndDelete(id);
   }
 
-  async recordPayment(id, { amount, paymentMode, paidDate, paidBy, remarks, walletId }, userId) {
-    const challan = await HostelChallan.findById(id)
-      .populate({
-        path: 'registrationId',
-        populate: { path: 'studentId' }
-      })
-      .populate({
-        path: 'hostelRegistrationId',
-        populate: { path: 'studentId' }
-      });
-    if (!challan) throw new Error('Challan not found');
-
-    const payAmount = Number(amount || 0);
-    if (!payAmount || payAmount <= 0) throw new Error('Payment amount must be greater than zero');
-
-    let walletRecord = null;
-    let walletTx = null;
-
-    if (walletId) {
-      const wallet = await Wallet.findById(walletId);
-      if (!wallet) throw new Error('Selected Account / Wallet not found');
-
-      // Credit wallet
-      wallet.currentBalance = (Number(wallet.currentBalance) || 0) + payAmount;
-      await wallet.save();
-      walletRecord = wallet;
-
-      const reg = challan.registrationId || challan.hostelRegistrationId;
-      const student = reg?.studentId;
-      const studentName = student
-        ? `${student.fName || ''} ${student.lName || ''}`.trim()
-        : (reg?.externalName || challan.hostelRegNumber || 'Boarder');
-      const rollNo = student?.rollNumber || reg?.id || '';
-
-      const user = userId ? await User.findById(userId).select('name role') : null;
-      const pDate = paidDate
-        ? (typeof paidDate === 'string' ? paidDate.split('T')[0] : new Date(paidDate).toISOString().split('T')[0])
-        : new Date().toISOString().split('T')[0];
-
-      walletTx = await WalletTransaction.create({
-        transactionType: 'HOSTEL_FEE',
-        category: 'HOSTEL_FEE',
-        destinationWallet: wallet._id,
-        amount: payAmount,
-        date: pDate,
-        month: challan.month || '',
-        referenceNo: challan.challanNumber || challan.challanNo || '',
-        challanId: challan._id,
-        challanNumber: challan.challanNumber || challan.challanNo || '',
-        studentName,
-        rollNumber: rollNo,
-        paymentMode: paymentMode || paidBy || (walletRecord.type === 'BANK' ? 'Bank Transfer' : 'Cash'),
-        description: remarks || `Hostel fee collection for Challan #${challan.challanNumber || challan.challanNo} (${challan.month || ''}) - ${studentName}`,
-        performedBy: userId || null,
-        performedByName: user ? `${user.name} (${user.designation || (user.role === 'TEACHER' ? 'Teacher' : (user.role || 'Staff'))})` : 'System',
-        balanceAfterDestination: wallet.currentBalance,
-      });
-    }
-
-    const paymentRecord = {
-      amount: payAmount,
-      paymentDate: paidDate ? new Date(paidDate) : new Date(),
-      paymentMethod: paymentMode || paidBy || (walletRecord?.type === 'BANK' ? 'Bank Transfer' : 'Cash'),
-      paidBy: paidBy || paymentMode || 'Cash',
-      remarks: remarks || '',
-      walletId: walletRecord ? walletRecord._id : (walletId || null),
-      walletName: walletRecord ? walletRecord.name : '',
-      walletType: walletRecord ? walletRecord.type : '',
-      transactionId: walletTx ? walletTx._id : null,
-    };
-
-    const reg = challan.registrationId || challan.hostelRegistrationId;
-    const stId = reg?.studentId?._id || reg?.studentId || challan.studentId || null;
-    const cNo = challan.challanNumber || challan.challanNo || String(challan._id).slice(-6);
-    const receiptNo = `REC-HST-${cNo}-${Date.now().toString().slice(-4)}`;
-
-    let receiptDoc = null;
-    try {
-      receiptDoc = await FeePaymentReceipt.create({
-        receiptNo,
-        challanType: 'HostelChallan',
-        challanId: challan._id,
-        studentId: stId || undefined,
-        receiptType: 'DIRECT',
-        amountPaid: payAmount,
-        walletId: walletRecord ? walletRecord._id : (walletId || undefined),
-        paymentMode: paymentRecord.paymentMethod,
-        paidDate: paymentRecord.paymentDate,
-        recordedBy: userId || null,
-        allocatedToHeads: payAmount,
-        remarks: remarks || `Hostel fee collection for Challan #${cNo}`
-      });
-    } catch (recErr) {
-      console.error('Failed to create FeePaymentReceipt for hostel payment:', recErr);
-    }
-
-    paymentRecord.receiptId = receiptDoc ? receiptDoc._id : null;
-    paymentRecord.receiptNo = receiptDoc ? receiptDoc.receiptNo : receiptNo;
-
-    if (!Array.isArray(challan.payments)) challan.payments = [];
-    challan.payments.push(paymentRecord);
-
-    const total = challan.totalAmount || challan.amount || 0;
-    const previousPaid = Number(challan.paidAmount || 0);
-    const remainingDue = Math.max(0, total - previousPaid);
-
-    let paymentAppliedToChallan = payAmount;
-    let excessToCredit = 0;
-
-    if (payAmount > remainingDue) {
-      paymentAppliedToChallan = remainingDue;
-      excessToCredit = payAmount - remainingDue;
-    }
-
-    challan.paidAmount = previousPaid + paymentAppliedToChallan;
-    challan.paidDate = paymentRecord.paymentDate;
-    challan.paidAt = paymentRecord.paymentDate;
-    challan.paidBy = paymentRecord.paidBy;
-    challan.paymentMode = paymentRecord.paymentMethod;
-    if (walletRecord) {
-      challan.walletId = walletRecord._id;
-      challan.walletName = walletRecord.name;
-    }
-
-    if (challan.paidAmount >= total) {
-      challan.status = 'PAID';
-    } else if (challan.paidAmount > 0) {
-      challan.status = 'PARTIAL';
-    }
-
-    // Arrears settlement on superseded source challan(s)
-    let remPayForArrears = paymentAppliedToChallan;
-    if (Array.isArray(challan.arrearAllocations) && challan.arrearAllocations.length > 0) {
-      for (const alloc of challan.arrearAllocations) {
-        const needed = Math.max(0, (alloc.amountCarriedForward || 0) - (alloc.amountSettled || 0));
-        if (needed > 0 && remPayForArrears > 0) {
-          const settle = Math.min(needed, remPayForArrears);
-          alloc.amountSettled = (alloc.amountSettled || 0) + settle;
-          remPayForArrears -= settle;
-
-          if (alloc.sourceChallanId && settle > 0) {
-            const sourceChallan = await HostelChallan.findById(alloc.sourceChallanId);
-            if (sourceChallan) {
-              sourceChallan.settledViaArrearsAmount = (sourceChallan.settledViaArrearsAmount || 0) + settle;
-              sourceChallan.settledByChallanId = challan._id;
-              sourceChallan.settledByChallanNo = challan.challanNumber || challan.challanNo;
-              sourceChallan.settledByMonth = challan.month;
-              if (alloc.amountSettled >= alloc.amountCarriedForward) {
-                sourceChallan.status = 'SETTLED';
-              }
-              await sourceChallan.save();
-            }
-          }
-        }
-      }
-    } else if (Number(challan.arrearsAmount || 0) > 0) {
-      // Fallback for challans created before arrearAllocations was added
-      const supersededList = await HostelChallan.find({ supersededBy: challan._id });
-      for (const sourceChallan of supersededList) {
-        const sourceTotal = Number(sourceChallan.totalAmount || sourceChallan.amount || 0);
-        const sourcePaid = Number(sourceChallan.paidAmount || 0);
-        const alreadySettled = Number(sourceChallan.settledViaArrearsAmount || 0);
-        const needed = Math.max(0, sourceTotal - sourcePaid - alreadySettled);
-        if (needed > 0 && remPayForArrears > 0) {
-          const settle = Math.min(needed, remPayForArrears);
-          sourceChallan.settledViaArrearsAmount = alreadySettled + settle;
-          sourceChallan.settledByChallanId = challan._id;
-          sourceChallan.settledByChallanNo = challan.challanNumber || challan.challanNo;
-          sourceChallan.settledByMonth = challan.month;
-          remPayForArrears -= settle;
-          if ((sourcePaid + sourceChallan.settledViaArrearsAmount) >= sourceTotal) {
-            sourceChallan.status = 'SETTLED';
-          }
-          await sourceChallan.save();
-        }
-      }
-    }
-
-    // Excess Payment -> HostelCreditLedger & Registration advanceBalance
-    const currentExcess = excessToCredit;
-
-    if (currentExcess > 0) {
-      const reg = challan.registrationId || challan.hostelRegistrationId;
-      const regId = reg?._id || challan.registrationId || challan.hostelRegistrationId;
-      const student = reg?.studentId;
-      const studentId = student?._id || student || null;
-
-      await HostelCreditLedger.create({
-        registrationId: regId,
-        studentId,
-        sourceChallanId: challan._id,
-        sourceChallanNo: challan.challanNumber || challan.challanNo,
-        sourceMonth: challan.month || '',
-        amount: currentExcess,
-        availableBalance: currentExcess,
-        status: 'AVAILABLE',
-        allocations: []
-      });
-      challan.excessCreditGenerated = (Number(challan.excessCreditGenerated) || 0) + currentExcess;
-
-      const regDoc = await HostelRegistration.findById(regId);
-      if (regDoc) {
-        regDoc.advanceBalance = (Number(regDoc.advanceBalance) || 0) + currentExcess;
-        await regDoc.save();
-      }
-    }
-
-    await challan.save();
-    return challan;
+  async recordPayment() {
+    throw movedToItemFlow('This payment endpoint is retired.');
   }
 
   async getRegistrationCredit(registrationId) {
@@ -2036,6 +1861,9 @@ class HostelService {
           remarks: p.remarks,
           walletId: p.walletId,
           walletName: p.walletName,
+          paymentNo: p.paymentNo || '',
+          receiptNo: p.receiptNo || '',
+          status: p.status || 'POSTED',
         });
       }
     }
@@ -2043,87 +1871,12 @@ class HostelService {
     return allPayments.sort((a, b) => new Date(b.paymentDate) - new Date(a.paymentDate));
   }
 
-  async createRegistrationPayment(registrationId, paymentData, userId) {
-    // Find oldest unpaid or partial challan for this registration
-    const challan = await HostelChallan.findOne({
-      $or: [{ registrationId }, { hostelRegistrationId: registrationId }],
-      status: { $in: ['PENDING', 'PARTIAL', 'OVERDUE'] }
-    }).sort({ dueDate: 1 });
-
-    if (!challan) throw new Error('No pending or partial challans found for this registration');
-    return this.recordPayment(challan._id, paymentData, userId);
+  async createRegistrationPayment() {
+    throw movedToItemFlow('Take the payment on a specific challan.');
   }
 
-  async deleteRegistrationPayment(registrationId, paymentId, userId) {
-    const challans = await HostelChallan.find({
-      $or: [{ registrationId }, { hostelRegistrationId: registrationId }]
-    });
-
-    for (const c of challans) {
-      const idx = (c.payments || []).findIndex(p => p._id.toString() === paymentId);
-      if (idx !== -1) {
-        const removed = c.payments.splice(idx, 1)[0];
-        if (removed.walletId) {
-          try {
-            const w = await Wallet.findById(removed.walletId);
-            if (w) {
-              const payAmt = Number(removed.amount || 0);
-              w.currentBalance = (Number(w.currentBalance) || 0) - payAmt;
-              await w.save();
-
-              const user = userId ? await User.findById(userId).select('name role') : null;
-              const userName = user ? `${user.name} (${user.role})` : 'System';
-
-              await WalletTransaction.create({
-                transactionType: 'HOSTEL_FEE',
-                category: 'HOSTEL_FEE',
-                destinationWallet: w._id,
-                amount: -Math.abs(payAmt),
-                date: new Date().toISOString().split('T')[0],
-                month: c.month || '',
-                referenceNo: `REV-${c.challanNumber || c.challanNo || paymentId}`,
-                challanId: c._id,
-                challanNumber: c.challanNumber || c.challanNo || '',
-                sourceCategory: 'HOSTEL_FEE_REVERSAL',
-                sourceModule: 'Hostel Fee',
-                paymentMode: removed.paymentMethod || 'Reversal',
-                description: `Reversal: Hostel Payment deleted for Challan #${c.challanNumber || c.challanNo} - fee reversed from ${w.name}`,
-                performedBy: userId || null,
-                performedByName: userName,
-                balanceAfterDestination: w.currentBalance,
-                isReversal: true,
-              });
-            }
-          } catch (e) {
-            console.error('Error reverting wallet on payment delete:', e);
-          }
-        }
-
-        if (removed.receiptId || removed.receiptNo) {
-          try {
-            await FeePaymentReceipt.findOneAndDelete({
-              $or: [
-                ...(removed.receiptId ? [{ _id: removed.receiptId }] : []),
-                ...(removed.receiptNo ? [{ receiptNo: removed.receiptNo }] : [])
-              ]
-            });
-          } catch (delRecErr) {
-            console.error('Error deleting FeePaymentReceipt on hostel payment delete:', delRecErr);
-          }
-        }
-        c.paidAmount = Math.max(0, (c.paidAmount || 0) - (removed.amount || 0));
-        const total = c.totalAmount || c.amount || 0;
-        if (c.paidAmount === 0) {
-          c.status = 'PENDING';
-        } else if (c.paidAmount < total) {
-          c.status = 'PARTIAL';
-        }
-        await c.save();
-        return { message: 'Payment deleted' };
-      }
-    }
-
-    throw new Error('Payment record not found');
+  async deleteRegistrationPayment() {
+    throw movedToItemFlow('Payments are no longer deleted; reverse them instead.');
   }
 
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -2141,8 +1894,11 @@ class HostelService {
     const challans = await HostelChallan.find(query).populate({
       path: 'registrationId',
       populate: { path: 'studentId' }
-    });
+    }).lean();
 
+    // Amounts from the challan items (hostel fee, late fee, fine, heads), each rupee on the challan that billed
+    // it: carried-forward challans keep their own unpaid items, newer challans never count arrears again.
+    const linesById = await hostelPayment.loadHostelChallanLines(challans, { HostelChallanLine, FeeHead });
     let totalCollected = 0;
     let totalOutstanding = 0;
     let totalBaseFee = 0;
@@ -2153,14 +1909,19 @@ class HostelService {
     const perStudentMap = {};
 
     for (const c of challans) {
-      const isVoidOrSuperseded = c.status === 'VOID' || c.status === 'SUPERSEDED';
-      const total = Number(c.totalAmount || c.amount || 0);
-      const paid = Number(c.paidAmount || 0);
-      const balance = Math.max(0, total - paid);
-      const base = Number(c.hostelFee || 0);
-      const heads = Array.isArray(c.heads) ? c.heads.reduce((sum, h) => sum + (Number(h.amount) || 0), 0) : 0;
-      const lateFee = Number(c.lateFeeFine || c.fineAmount || 0);
-      const discount = Number(c.discount || 0);
+      const isVoid = c.status === 'VOID';
+      const entry = linesById.get(String(c._id));
+      const lines = entry && entry.origin !== 'error' ? entry.lines : [];
+      const n = hostelPayment.hostelChallanNumbers(c, entry);
+      const billedOf = (kinds) => lines.filter(l => kinds.includes(l.kind)).reduce((t, l) => t + Number(l.billed || 0), 0);
+      const total = n.net;
+      const paid = n.paid;
+      const balance = n.pending;
+      const base = billedOf(['HOSTEL_FEE']);
+      const heads = billedOf(['HEAD', 'CUSTOM_HEAD']);
+      const lateFee = billedOf(['LATE_FEE', 'FINE']);
+      const discount = n.discount;
+      const isVoidOrSuperseded = isVoid;
 
       const reg = c.registrationId;
       const isInactiveInternalStudent = Boolean(reg?.studentId) && !isStudentActive(reg.studentId);
@@ -2177,7 +1938,7 @@ class HostelService {
 
       const m = c.month || (c.createdAt ? new Date(c.createdAt).toLocaleString('default', { month: 'long', year: 'numeric' }) : 'Unknown');
       if (!monthlyMap[m]) monthlyMap[m] = 0;
-      monthlyMap[m] += paid;
+      if (!isVoid) monthlyMap[m] += paid;
 
       const regId = reg ? reg._id.toString() : (c.hostelRegNumber || 'Unknown');
       const studentName = reg?.studentId
@@ -2266,11 +2027,12 @@ class HostelService {
       if (filters.startDate) challanQuery.createdAt.$gte = new Date(filters.startDate);
       if (filters.endDate) challanQuery.createdAt.$lte = new Date(filters.endDate);
     }
-    const challans = await HostelChallan.find(challanQuery);
+    const challans = (await HostelChallan.find(challanQuery).lean()).filter(c => c.status !== 'VOID');
+    const linesById = await hostelPayment.loadHostelChallanLines(challans, { HostelChallanLine, FeeHead });
     const collectionMap = {};
     for (const c of challans) {
       const month = c.month || (c.createdAt ? new Date(c.createdAt).toLocaleString('default', { month: 'long', year: 'numeric' }) : 'Unknown');
-      collectionMap[month] = (collectionMap[month] || 0) + (c.paidAmount || 0);
+      collectionMap[month] = (collectionMap[month] || 0) + hostelPayment.hostelChallanNumbers(c, linesById.get(String(c._id))).paid;
     }
     const collectionSeries = Object.entries(collectionMap).map(([month, collected]) => ({ month, collected }));
 

@@ -645,7 +645,7 @@ export const FeeCollectionReport = ({
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html,
       title: `Fee Collection Report - ${selectedMonth}`,
       toast,

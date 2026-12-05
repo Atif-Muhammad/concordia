@@ -30,6 +30,7 @@ const inventoryRoutes = require('./src/routes/inventory.routes');
 const dashboardRoutes = require('./src/routes/dashboard.routes');
 const walletRoutes = require('./src/routes/wallet.routes');
 const reportRoutes = require('./src/routes/report.routes');
+const feePaymentRoutes = require('./src/routes/fee.payment.routes');
 
 const app = express();
 
@@ -92,6 +93,7 @@ app.use('/api/department', departmentRoutes);
 app.use('/api/teacher', teacherRoutes);
 app.use('/api/attendance', attendanceRoutes);
 app.use('/api/academics', academicsRoutes);
+app.use('/api/fee/v2', feePaymentRoutes); // payment flow v2 (before the legacy /api/fee router)
 app.use('/api/fee-management', feeRoutes);
 app.use('/api/fee', feeRoutes);
 app.use('/api/exams', examinationRoutes);

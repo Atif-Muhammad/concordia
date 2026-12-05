@@ -403,7 +403,7 @@ export default function ProfitLossReport({ onBack }) {
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html: htmlContent,
       title: "Statement of Profit & Loss - Concordia College",
       toast,

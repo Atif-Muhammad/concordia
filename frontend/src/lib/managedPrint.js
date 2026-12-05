@@ -49,7 +49,50 @@ const waitForPrintAssets = async (printWindow, timeoutMs = 2500) => {
   await Promise.race([assetPromise, timeoutPromise]);
 };
 
-export const openManagedPrintWindow = async ({ html, title = "Print Challan", toast, printWindow = null }) => {
+/**
+ * Fixed white space on paper for printed reports (and "Save as PDF").
+ * Pages were being cut at the left / top when the print dialog used "Margins: None" or the printer's
+ * unprintable border ate into content placed at the page edge. This adds, on EVERY printed page:
+ *  - a page margin (@page, applied last so it wins over the report's own rule), and
+ *  - an inner gap that does not depend on the dialog's margin setting: repeating top/bottom spacer rows
+ *    (thead / tfoot of a wrapper table repeat on each page) and left/right padding.
+ * Wide tables are kept inside the page width (cells wrap instead of running off the side).
+ */
+export const REPORT_PAGE_MARGIN_MM = 8;
+export const REPORT_INNER_GAP_MM = 5;
+
+const SAFE_PRINT_CSS = `
+  @page { margin: ${REPORT_PAGE_MARGIN_MM}mm; }
+  html, body { margin: 0 !important; padding: 0 !important; width: auto !important; min-width: 0 !important; }
+  table.cerp-safe-print { width: 100%; border-collapse: collapse; border: 0; margin: 0; }
+  table.cerp-safe-print > thead > tr > td,
+  table.cerp-safe-print > tfoot > tr > td { height: ${REPORT_INNER_GAP_MM}mm; padding: 0; border: 0; background: transparent; }
+  table.cerp-safe-print > tbody > tr > td.cerp-safe-print-body { padding: 0 ${REPORT_INNER_GAP_MM}mm; border: 0; vertical-align: top; }
+  table.cerp-safe-print > thead { display: table-header-group; }
+  table.cerp-safe-print > tfoot { display: table-footer-group; }
+  .cerp-safe-print-body table { max-width: 100%; }
+  .cerp-safe-print-body th, .cerp-safe-print-body td { overflow-wrap: anywhere; }
+  .cerp-safe-print-body img, .cerp-safe-print-body svg { max-width: 100%; }
+  @media print { .cerp-safe-print-body tr { break-inside: avoid; page-break-inside: avoid; } }
+`;
+
+export const applySafePrintLayout = (html = "") => {
+  const src = String(html || "");
+  if (!src || src.includes("cerp-safe-print")) return src;
+  const style = `<style data-safe-print>${SAFE_PRINT_CSS}</style>`;
+  let out = /<\/head>/i.test(src) ? src.replace(/<\/head>/i, `${style}</head>`) : `${style}${src}`;
+  const open = out.match(/<body[^>]*>/i);
+  const closeIdx = out.search(/<\/body>/i);
+  const wrapStart = '<table class="cerp-safe-print" role="presentation"><thead><tr><td></td></tr></thead><tfoot><tr><td></td></tr></tfoot><tbody><tr><td class="cerp-safe-print-body">';
+  const wrapEnd = "</td></tr></tbody></table>";
+  if (open && closeIdx > -1) {
+    const bodyStart = open.index + open[0].length;
+    return `${out.slice(0, bodyStart)}${wrapStart}${out.slice(bodyStart, closeIdx)}${wrapEnd}${out.slice(closeIdx)}`;
+  }
+  return `${wrapStart}${out}${wrapEnd}`;
+};
+
+export const openManagedPrintWindow = async ({ html, title = "Print Challan", toast, printWindow = null, report = false }) => {
   const targetWindow = printWindow || window.open("", "_blank");
 
   if (!targetWindow) {
@@ -62,7 +105,8 @@ export const openManagedPrintWindow = async ({ html, title = "Print Challan", to
   }
 
   writePreparingDocument(targetWindow, title);
-  const preparedHtml = preparePrintHtml(html);
+  // Reports get a fixed margin on every printed page; challans keep their own exact layout
+  const preparedHtml = report ? applySafePrintLayout(preparePrintHtml(html)) : preparePrintHtml(html);
 
   await new Promise((resolve) => setTimeout(resolve, 50));
 

@@ -77,6 +77,7 @@ router.get('/reports/student-installments', feeController.getStudentInstallmentR
 router.get('/installment-report', feeController.getStudentInstallmentReport);
 router.get('/reports/analytics', feeController.getFeeReportsAnalytics);
 router.get('/reports/summary', feeController.getFeeReportSummary);
+router.get('/reports/month-summary', authMiddleware, feeController.getMonthWiseFeeSummary);
 router.get('/reports/class-stats', feeController.getClassStats);
 router.get('/reports/class-collection', feeController.getClassStats);
 router.get('/reports/collection-summary', feeController.getFeeReportSummary);

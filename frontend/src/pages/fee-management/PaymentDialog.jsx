@@ -1,12 +1,16 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   recordFeePayment,
-  recordExtraFeePayment,
   updateFeeChallan,
   getWallets,
   getStudentCreditBalance,
+  payFeeChallanV2,
+  getChallanPaymentsV2,
+  payExtraChallanV2,
+  getExtraChallanPaymentsV2,
 } from "@/services/api";
+import usePermissions from "@/hooks/usePermissions";
 import {
   Dialog,
   DialogContent,
@@ -26,7 +30,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
-import { Layers, AlertCircle, DollarSign, Wallet, Loader2 } from "lucide-react";
+import { Layers, AlertCircle, DollarSign, Wallet, Loader2, Clock, Info } from "lucide-react";
 import { format } from "date-fns";
 import {
   buildPaidTimestamp,
@@ -35,6 +39,27 @@ import {
   getSelectedHeadsTotal,
   calculateLateFee,
 } from "./feeFinancialUtils";
+
+// Whole days since 1970 for a "yyyy-MM-dd" string (calendar days, no time-zone drift)
+const dayNumber = (d) => {
+  const [y, m, dd] = String(d).slice(0, 10).split('-').map(Number);
+  return Math.floor(Date.UTC(y, m - 1, dd) / 86400000);
+};
+
+/**
+ * Payment flow v2 late fee for a fee challan, as the server will charge it: days from the due date to the
+ * paid date x rate per day; fixed at the stored amount once the challan has a real payment.
+ */
+const v2LateFeeFor = ({ challan, paidDate, payments, settingsRate }) => {
+  const stored = Number(challan.lateFeeAmount ?? challan.snapshotLateFee ?? challan.lateFeeFine ?? 0);
+  const rate = Number(challan.lateFeeRatePerDay || settingsRate || 0);
+  const dueDay = challan.dueDate ? dayNumber(format(new Date(challan.dueDate), "yyyy-MM-dd")) : null;
+  const paidDay = paidDate ? dayNumber(paidDate) : null;
+  const daysLate = dueDay !== null && paidDay !== null ? Math.max(0, paidDay - dueDay) : 0;
+  const frozen = Number(challan.paidAmount || 0) > 0 ||
+    (payments || []).some(p => p.status === 'POSTED' && p.onThisChallan && p.source !== 'GENERATION_ADVANCE');
+  return { stored, rate, daysLate, frozen, paidDay, lateFee: frozen ? stored : daysLate * rate };
+};
 
 export const PaymentDialog = ({
   open,
@@ -69,7 +94,16 @@ export const PaymentDialog = ({
   });
   const currentUserName = currentUser?.name || currentUser?.username || 'Super Admin';
 
+  // Payment flow v2: switch from fee settings; challans already on v2 always use it
+  const { hasAction } = usePermissions("Fee Management", "challans");
+  const canDiscount = hasAction("discount");
+  const [discountInput, setDiscountInput] = useState("");
+  const [discountReason, setDiscountReason] = useState("");
+  const [requestKey, setRequestKey] = useState("");
+
   const [paymentAmount, setPaymentAmount] = useState("");
+  // Late fee included in the receiving amount; when the late fee changes (paid date edited), receiving follows
+  const receivingLateFeeRef = useRef(null);
   const [selectedWalletId, setSelectedWalletId] = useState("");
   const [isPaymentLoading, setIsPaymentLoading] = useState(false);
   const [challanForm, setChallanForm] = useState({
@@ -88,6 +122,15 @@ export const PaymentDialog = ({
     enabled: !!studentId && open,
   });
 
+  // Payments already on this challan: after the first real payment the late fee no longer changes
+  const challanKey = challan?.id || challan?._id;
+  const isExtraChallan = challan?.isExtra === true || challan?.challanType === 'FEE_HEADS_ONLY';
+  const { data: challanPayments = [] } = useQuery({
+    queryKey: ['challanPaymentsV2', isExtraChallan ? 'extra' : 'fee', challanKey],
+    queryFn: () => (isExtraChallan ? getExtraChallanPaymentsV2(challanKey) : getChallanPaymentsV2(challanKey)),
+    enabled: open && Boolean(challanKey),
+  });
+
   const availableCredit = Number(studentCreditData?.availableCredit || 0);
   const [useCredit, setUseCredit] = useState(false);
   const [creditToApply, setCreditToApply] = useState(0);
@@ -96,6 +139,14 @@ export const PaymentDialog = ({
     if (challan && open) {
       setUseCredit(false);
       setCreditToApply(0);
+      setDiscountInput("");
+      setDiscountReason("");
+      // One key per opened dialog: a double click or retry can never record the payment twice
+      setRequestKey(
+        (typeof crypto !== "undefined" && crypto.randomUUID)
+          ? crypto.randomUUID()
+          : `pay-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`
+      );
 
       const isExtra = challan.isExtra === true || challan.challanType === 'FEE_HEADS_ONLY';
       const isClosed = ['PAID', 'VOID', 'SUPERSEDED', 'SETTLED'].includes(challan.status);
@@ -139,6 +190,7 @@ export const PaymentDialog = ({
       const outstanding = Math.max(0, effectiveTotal - alreadyPaid);
 
       setPaymentAmount(outstanding.toString());
+      receivingLateFeeRef.current = storedFee + addFee;
       setChallanForm(prev => ({
         paidDate: format(new Date(), "yyyy-MM-dd"),
         paidTime: getCurrentPaidTime(),
@@ -170,6 +222,22 @@ export const PaymentDialog = ({
     }
   }, [activeWallets, challanForm.paidBy, selectedWalletId]);
 
+  const liveV2LateFee = challan
+    ? v2LateFeeFor({
+      challan,
+      paidDate: challanForm.paidDate,
+      payments: challanPayments,
+      settingsRate: isExtraChallan ? extraChallanLateFee : (lateFeeRatePerDay || challan.installment?.lateFeeRatePerDay),
+    }).lateFee
+    : null;
+  useEffect(() => {
+    if (!open || liveV2LateFee === null || receivingLateFeeRef.current === null) return;
+    const delta = liveV2LateFee - receivingLateFeeRef.current;
+    if (delta === 0) return;
+    receivingLateFeeRef.current = liveV2LateFee;
+    setPaymentAmount(prev => String(Math.max(0, (parseFloat(prev) || 0) + delta)));
+  }, [liveV2LateFee, open]);
+
   if (!challan) return null;
 
   const isExtraC = challan.isExtra === true || challan.challanType === 'FEE_HEADS_ONLY';
@@ -186,8 +254,20 @@ export const PaymentDialog = ({
     ? Number(challan.lateFeeFine || 0)
     : Number(challan.lateFeeAmount ?? challan.snapshotLateFee ?? challan.lateFeeFine ?? 0);
 
-  const lateFee = Math.max(storedLateFee, autoLateFee);
-  const additionalLateFee = Math.max(0, autoLateFee - storedLateFee);
+  // Item-level flow (fee and extra challans): the late fee is counted from the due date to the paid date,
+  // and is fixed after the first real payment
+  const isFlowV2 = true;
+  const v2 = v2LateFeeFor({ challan, paidDate: challanForm.paidDate, payments: challanPayments, settingsRate: rate });
+  const { rate: v2Rate, daysLate, frozen: lateFeeFrozen, paidDay, lateFee: v2LateFee } = v2;
+  const todayDay = dayNumber(format(new Date(), "yyyy-MM-dd"));
+  const createdDay = challan.createdAt ? dayNumber(format(new Date(challan.createdAt), "yyyy-MM-dd")) : null;
+  const paidDateProblem = paidDay === null ? "Pick the paid date."
+    : paidDay > todayDay ? "The paid date cannot be in the future."
+    : (createdDay !== null && paidDay < createdDay) ? "The paid date cannot be before the challan was made."
+    : null;
+
+  const lateFee = isFlowV2 ? v2LateFee : Math.max(storedLateFee, autoLateFee);
+  const additionalLateFee = isFlowV2 ? v2LateFee - storedLateFee : Math.max(0, autoLateFee - storedLateFee);
 
   const base = isExtraC
     ? Number(challan.headsAmount ?? getSelectedHeadsTotal(challan) ?? (challan.amount || 0))
@@ -216,14 +296,21 @@ export const PaymentDialog = ({
   const totalDue = baseTotalDue + additionalLateFee;
   const receiving = parseFloat(paymentAmount) || 0;
   const appliedCreditNum = useCredit ? (parseFloat(creditToApply) || 0) : 0;
-  const remaining = totalDue - alreadyPaid - receiving - appliedCreditNum;
+  // Discount and advance credit apply to fee challans only (extra challans have neither)
+  const useV2 = !isExtraC;
+  const discountNum = useV2 ? (parseFloat(discountInput) || 0) : 0;
+  const remaining = totalDue - alreadyPaid - discountNum - receiving - appliedCreditNum;
   const student = challan.student;
   const studentClass = challan.studentClass?.name || student?.class?.name || 'N/A';
   const selectedWallet = activeWallets.find(w => (w._id || w.id).toString() === selectedWalletId);
 
   const confirmPayment = async () => {
     if (!challan) return;
-    if (receiving <= 0 && appliedCreditNum <= 0) {
+    if (isFlowV2 && paidDateProblem) {
+      toast({ title: paidDateProblem, variant: "destructive" });
+      return;
+    }
+    if (receiving <= 0 && appliedCreditNum <= 0 && discountNum <= 0) {
       toast({ title: "Please enter receiving amount or apply credit", variant: "destructive" });
       return;
     }
@@ -237,21 +324,23 @@ export const PaymentDialog = ({
         toast({ title: "Overpayment not allowed", description: "Payment cannot exceed remaining challan amount.", variant: "destructive" });
         return;
       }
+      if (!Number.isInteger(receiving) || receiving <= 0) {
+        toast({ title: "Enter a whole rupee amount", variant: "destructive" });
+        return;
+      }
+      if (!selectedWalletId) {
+        toast({ title: "Select the wallet the cash was received into", variant: "destructive" });
+        return;
+      }
       setIsPaymentLoading(true);
       try {
-        await recordExtraFeePayment({
-          id: challan.id,
-          challanId: challan.id,
-          data: {
-            amount: receiving,
-            paymentMode: resolvedMode,
-            paidBy: resolvedStaffOrAdmin,
-            receivedByName: resolvedStaffOrAdmin,
-            paymentDate: submissionDate,
-            paidDate: submissionDate,
-            remarks: challanForm.remarks || undefined,
-            walletId: selectedWalletId || undefined,
-          }
+        const result = await payExtraChallanV2(challan.id || challan._id, {
+          requestKey,
+          cash: receiving,
+          paidDate: submissionDate,
+          paymentMode: resolvedMode,
+          walletId: selectedWalletId,
+          remarks: challanForm.remarks || undefined,
         });
         queryClient.invalidateQueries({ queryKey: ['feeChallans'] });
         queryClient.invalidateQueries({ queryKey: ['extraChallans'] });
@@ -260,11 +349,66 @@ export const PaymentDialog = ({
         queryClient.invalidateQueries({ queryKey: ['walletHistory'] });
         queryClient.invalidateQueries({ queryKey: ['walletTuitionLogs'] });
         queryClient.invalidateQueries({ queryKey: ['walletStats'] });
-        toast({ title: "Payment recorded successfully" });
+        queryClient.invalidateQueries({ queryKey: ['challanPaymentsV2'] });
+        toast({
+          title: result?.duplicate ? "This payment was already recorded" : "Payment recorded successfully",
+          description: result?.payment?.paymentNo ? `Payment ${result.payment.paymentNo}` : undefined,
+        });
         onOpenChange(false);
         onPaymentSuccess?.();
       } catch (err) {
-        toast({ title: err.message || "Failed to record payment", variant: "destructive" });
+        toast({
+          title: err.code === "CONFLICT" ? "Someone else changed this challan" : "Payment not recorded",
+          description: err.message || "Failed to record payment",
+          variant: "destructive",
+        });
+      } finally {
+        setIsPaymentLoading(false);
+      }
+      return;
+    }
+
+    if (useV2) {
+      const isWhole = (n) => Number.isInteger(n) && n >= 0;
+      if (![receiving, appliedCreditNum, discountNum].every(isWhole)) {
+        toast({ title: "Amounts must be whole rupees", variant: "destructive" });
+        return;
+      }
+      if (discountNum > 0 && !discountReason.trim()) {
+        toast({ title: "Enter a reason for the discount", variant: "destructive" });
+        return;
+      }
+      if (receiving > 0 && !selectedWalletId) {
+        toast({ title: "Select the wallet the cash was received into", variant: "destructive" });
+        return;
+      }
+      setIsPaymentLoading(true);
+      try {
+        const result = await payFeeChallanV2(challan.id || challan._id, {
+          requestKey,
+          cash: receiving,
+          advanceToUse: appliedCreditNum,
+          discountAmount: discountNum,
+          discountReason: discountReason.trim(),
+          paidDate: submissionDate,
+          paymentMode: resolvedMode,
+          walletId: receiving > 0 ? selectedWalletId : undefined,
+          remarks: challanForm.remarks || undefined,
+        });
+        ['feeChallans', 'extraChallans', 'studentFeeHistory', 'studentFees', 'students', 'studentCredit', 'wallets', 'walletHistory', 'walletTuitionLogs', 'walletStats']
+          .forEach((key) => queryClient.invalidateQueries({ queryKey: [key] }));
+        toast({
+          title: result?.duplicate ? "This payment was already recorded" : "Payment recorded successfully",
+          description: result?.payment?.paymentNo ? `Payment ${result.payment.paymentNo}${result?.overpayment > 0 ? ` · PKR ${Number(result.overpayment).toLocaleString()} moved to advance credit` : ''}` : undefined,
+        });
+        onOpenChange(false);
+        onPaymentSuccess?.();
+      } catch (err) {
+        toast({
+          title: err.code === "CONFLICT" ? "Someone else changed this challan" : "Payment not recorded",
+          description: err.message || "Failed to record payment",
+          variant: "destructive",
+        });
       } finally {
         setIsPaymentLoading(false);
       }
@@ -308,7 +452,7 @@ export const PaymentDialog = ({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="p-0 border-none" bodyClassName="p-0 gap-0">
-        <DialogHeader className="px-4 sm:px-5 py-3 border-b border-border flex flex-row items-center justify-between space-y-0 shrink-0">
+        <DialogHeader className="px-3 py-2 border-b border-border flex flex-row items-center justify-between space-y-0 shrink-0">
           <div className="flex items-center gap-2">
             <div className="p-1.5 rounded-lg bg-primary/10 text-primary">
               <DollarSign className="w-4 h-4" />
@@ -322,9 +466,9 @@ export const PaymentDialog = ({
           </div>
         </DialogHeader>
 
-        <div className="w-full p-4 sm:p-5 space-y-4">
+        <div className="w-full p-3 space-y-2.5">
           {challan.status === 'VOID' && (
-            <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 p-2.5 rounded-md flex items-center gap-2 text-amber-800 dark:text-amber-300 text-xs font-medium">
+            <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 p-2 rounded-md flex items-center gap-2 text-amber-800 dark:text-amber-300 text-xs font-medium">
               <AlertCircle className="w-4 h-4 flex-shrink-0" />
               <div>
                 This challan has been <span className="font-bold underline uppercase">Superseded</span>. Payment is disabled on this record.
@@ -334,7 +478,7 @@ export const PaymentDialog = ({
 
           {/* Student Advance Credit Available Banner */}
           {availableCredit > 0 && !isExtraC && (
-            <div className="p-2.5 rounded-md border border-emerald-200 bg-emerald-50/80 dark:bg-emerald-950/30 flex items-center justify-between text-xs">
+            <div className="p-2 rounded-md border border-emerald-200 bg-emerald-50/80 dark:bg-emerald-950/30 flex items-center justify-between text-xs">
               <div className="flex items-center gap-2">
                 <Badge variant="outline" className="border-emerald-300 text-emerald-800 bg-emerald-100 font-bold text-[10px]">
                   Credit Available
@@ -353,7 +497,7 @@ export const PaymentDialog = ({
                     onChange={(e) => {
                       const isChecked = e.target.checked;
                       setUseCredit(isChecked);
-                      const fullDue = Math.max(0, totalDue - alreadyPaid);
+                      const fullDue = Math.max(0, totalDue - alreadyPaid - discountNum);
                       if (isChecked) {
                         const maxApply = Math.min(availableCredit, fullDue);
                         setCreditToApply(maxApply);
@@ -375,7 +519,7 @@ export const PaymentDialog = ({
                     onChange={(e) => {
                       const val = Math.min(availableCredit, Math.max(0, parseFloat(e.target.value) || 0));
                       setCreditToApply(val);
-                      const fullDue = Math.max(0, totalDue - alreadyPaid);
+                      const fullDue = Math.max(0, totalDue - alreadyPaid - discountNum);
                       setPaymentAmount(Math.max(0, fullDue - val).toString());
                     }}
                   />
@@ -388,16 +532,19 @@ export const PaymentDialog = ({
             <table className="w-full border-collapse">
               <thead>
                 <tr className="bg-muted/60 text-muted-foreground text-[11px] font-semibold text-center border-b border-border">
-                  <th className="border-r border-border/50 py-1.5 px-2">Roll No</th>
-                  <th className="border-r border-border/50 py-1.5 px-2">Student</th>
-                  <th className="border-r border-border/50 py-1.5 px-2">Class</th>
-                  <th className="border-r border-border/50 py-1.5 px-2">{challan.challanType === 'FEE_HEADS_ONLY' ? 'Type' : 'Month'}</th>
-                  <th className="border-r border-border/50 py-1.5 px-2 min-w-[75px]">{challan.challanType === 'FEE_HEADS_ONLY' ? 'Total' : 'Base Fee'}</th>
-                  <th className="border-r border-border/50 py-1.5 px-2 min-w-[70px]">Arrears</th>
-                  <th className="border-r border-border/50 py-1.5 px-2 min-w-[70px]">Late Fee</th>
-                  <th className="border-r border-border/50 py-1.5 px-2 min-w-[80px]">Total Due</th>
-                  <th className="border-r border-border/50 py-1.5 px-2 min-w-[65px]">Paid</th>
-                  <th className="border-r border-border/50 py-1.5 px-2 min-w-[110px]">
+                  <th className="border-r border-border/50 py-1 px-1.5">Roll No</th>
+                  <th className="border-r border-border/50 py-1 px-1.5">Student</th>
+                  <th className="border-r border-border/50 py-1 px-1.5">Class</th>
+                  <th className="border-r border-border/50 py-1 px-1.5">{challan.challanType === 'FEE_HEADS_ONLY' ? 'Type' : 'Month'}</th>
+                  <th className="border-r border-border/50 py-1 px-1.5 min-w-[75px]">{challan.challanType === 'FEE_HEADS_ONLY' ? 'Total' : 'Base Fee'}</th>
+                  <th className="border-r border-border/50 py-1 px-1.5 min-w-[70px]">Arrears</th>
+                  <th className="border-r border-border/50 py-1 px-1.5 min-w-[70px]">Late Fee</th>
+                  <th className="border-r border-border/50 py-1 px-1.5 min-w-[80px]">Total Due</th>
+                  <th className="border-r border-border/50 py-1 px-1.5 min-w-[65px]">Paid</th>
+                  {useV2 && (
+                    <th className="border-r border-border/50 py-1 px-1.5 min-w-[90px]" title="Reduces the tuition still payable on this challan">Discount</th>
+                  )}
+                  <th className="border-r border-border/50 py-1 px-1.5 min-w-[110px]">
                     <div className="flex items-center justify-center gap-1">
                       <span>Receiving</span>
                       <Button
@@ -405,7 +552,7 @@ export const PaymentDialog = ({
                         size="sm"
                         className="h-4 px-1.5 text-[9px] text-primary border-primary/30 hover:bg-primary/10 font-bold"
                         onClick={() => {
-                          const full = Math.max(0, totalDue - alreadyPaid - appliedCreditNum);
+                          const full = Math.max(0, totalDue - alreadyPaid - discountNum - appliedCreditNum);
                           setPaymentAmount(full.toString());
                         }}
                       >
@@ -413,25 +560,25 @@ export const PaymentDialog = ({
                       </Button>
                     </div>
                   </th>
-                  <th className="py-1.5 px-2 min-w-[80px]">Remaining</th>
+                  <th className="py-1 px-1.5 min-w-[80px]">Remaining</th>
                 </tr>
               </thead>
               <tbody>
                 <tr className="text-xs text-center bg-card hover:bg-muted/20 transition-colors">
-                  <td className="border-r border-border/50 py-2 px-2 font-mono text-[11px]">{student?.rollNumber || '—'}</td>
-                  <td className="border-r border-border/50 py-2 px-2.5 text-left">
+                  <td className="border-r border-border/50 py-1 px-1.5 font-mono text-[11px]">{student?.rollNumber || '—'}</td>
+                  <td className="border-r border-border/50 py-1 px-2 text-left">
                     <div className="font-semibold text-foreground text-xs">{student?.fName} {student?.lName}</div>
                     <div className="text-[10px] text-muted-foreground">{student?.fatherOrguardian || ''}</div>
                   </td>
-                  <td className="border-r border-border/50 py-2 px-2 text-xs">{studentClass}</td>
-                  <td className="border-r border-border/50 py-2 px-2 font-semibold text-foreground">
+                  <td className="border-r border-border/50 py-1 px-1.5 text-xs">{studentClass}</td>
+                  <td className="border-r border-border/50 py-1 px-1.5 font-semibold text-foreground">
                     {challan.challanType === 'FEE_HEADS_ONLY' ? (
                       <Badge variant="outline" className="text-[10px] border-purple-400 text-purple-700 bg-purple-50">EXTRA CHALLAN</Badge>
                     ) : (
                       challan.month || (challan.installmentNo ? `Inst #${challan.installmentNo}` : 'N/A')
                     )}
                   </td>
-                  <td className="border-r border-border/50 py-2 px-2 font-medium">
+                  <td className="border-r border-border/50 py-1 px-1.5 font-medium">
                     <div>{base.toLocaleString()}</div>
                     {heads > 0 && !isExtraC && (
                       <div className="text-[9px] text-purple-600 font-normal">+{heads.toLocaleString()} heads</div>
@@ -440,7 +587,7 @@ export const PaymentDialog = ({
                       <div className="text-[9px] text-emerald-600 font-normal">-{discount.toLocaleString()} disc</div>
                     )}
                   </td>
-                  <td className="border-r border-border/50 py-2 px-2 text-orange-600 font-semibold">
+                  <td className="border-r border-border/50 py-1 px-1.5 text-orange-600 font-semibold">
                     {arrears > 0 ? (
                       <div>
                         <div>{arrears.toLocaleString()}</div>
@@ -452,18 +599,20 @@ export const PaymentDialog = ({
                       </div>
                     ) : <span className="text-muted-foreground/60">0</span>}
                   </td>
-                  <td className="border-r border-border/50 py-2 px-2 text-red-600 font-semibold">
+                  <td className="border-r border-border/50 py-1 px-1.5 text-red-600 font-semibold">
                     {lateFee > 0 ? (
                       <div>
                         <div>{lateFee.toLocaleString()}</div>
-                        {autoLateFee > 0 && storedLateFee === 0 && (
+                        {isFlowV2 ? (
+                          <div className="text-[9px] text-red-500 font-normal italic">{lateFeeFrozen ? "Fixed" : "To paid date"}</div>
+                        ) : autoLateFee > 0 && storedLateFee === 0 && (
                           <div className="text-[9px] text-red-500 font-normal italic">Auto accrued</div>
                         )}
                       </div>
                     ) : <span className="text-muted-foreground/60">0</span>}
                   </td>
-                  <td className="border-r border-border/50 py-2 px-2 font-bold text-foreground">{totalDue.toLocaleString()}</td>
-                  <td className="border-r border-border/50 py-2 px-2 text-emerald-600 font-semibold">
+                  <td className="border-r border-border/50 py-1 px-1.5 font-bold text-foreground">{totalDue.toLocaleString()}</td>
+                  <td className="border-r border-border/50 py-1 px-1.5 text-emerald-600 font-semibold">
                     <div>{alreadyPaid.toLocaleString()}</div>
                     {advanceApplied > 0 && directPaid > 0 && (
                       <div className="text-[9px] text-muted-foreground font-normal">
@@ -476,7 +625,28 @@ export const PaymentDialog = ({
                       </div>
                     )}
                   </td>
-                  <td className="border-r border-border/50 py-1.5 px-2">
+                  {useV2 && (
+                    <td className="border-r border-border/50 py-1 px-1.5">
+                      <Input
+                        type="number"
+                        min={0}
+                        step={1}
+                        disabled={!canDiscount}
+                        title={canDiscount ? "Discount on tuition (needs a reason)" : "You do not have permission to give discounts"}
+                        placeholder="0"
+                        className="h-7 text-center text-xs font-bold border-emerald-400/60 focus-visible:ring-emerald-500 text-emerald-700 disabled:opacity-60"
+                        value={discountInput}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setDiscountInput(val);
+                          const disc = parseFloat(val) || 0;
+                          const fullDue = Math.max(0, totalDue - alreadyPaid - disc - appliedCreditNum);
+                          setPaymentAmount(fullDue.toString());
+                        }}
+                      />
+                    </td>
+                  )}
+                  <td className="border-r border-border/50 py-1 px-1.5">
                     <Input
                       type="number"
                       autoFocus
@@ -495,7 +665,7 @@ export const PaymentDialog = ({
                       }}
                     />
                   </td>
-                  <td className="py-2 px-2">
+                  <td className="py-1 px-1.5">
                     {remaining < 0 && !isExtraC ? (
                       <div className="bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-bold text-[11px] py-1 px-1.5 rounded text-center">
                         {Math.abs(remaining).toLocaleString()} Advance
@@ -519,6 +689,9 @@ export const PaymentDialog = ({
                   <td className="border-r border-border/50 py-1.5 px-1 text-red-600">{lateFee.toLocaleString()}</td>
                   <td className="border-r border-border/50 py-1.5 px-1 text-foreground font-extrabold">{totalDue.toLocaleString()}</td>
                   <td className="border-r border-border/50 py-1.5 px-1 text-emerald-600">{alreadyPaid.toLocaleString()}</td>
+                  {useV2 && (
+                    <td className="border-r border-border/50 py-1.5 px-1 text-emerald-700">{discountNum > 0 ? `-${discountNum.toLocaleString()}` : "0"}</td>
+                  )}
                   <td className="border-r border-border/50 py-1.5 px-1 text-primary font-black">
                     {(parseFloat(paymentAmount) || 0).toLocaleString()}
                   </td>
@@ -535,6 +708,20 @@ export const PaymentDialog = ({
               </tbody>
             </table>
           </div>
+
+          {useV2 && discountNum > 0 && (
+            <div className="space-y-1">
+              <Label className="text-xs font-semibold text-foreground">
+                Discount Reason <span className="text-destructive">*</span>
+              </Label>
+              <Input
+                value={discountReason}
+                onChange={(e) => setDiscountReason(e.target.value)}
+                placeholder="e.g. Sibling concession approved by Principal"
+                className="h-8 text-xs"
+              />
+            </div>
+          )}
 
           {challan?.challanType === 'FEE_HEADS_ONLY' && (challan?.heads?.length ?? 0) > 0 && (
             <div className="border border-purple-200 dark:border-purple-900/50 rounded-lg overflow-hidden">
@@ -569,8 +756,8 @@ export const PaymentDialog = ({
             </div>
           )}
 
-          <div className="space-y-3.5 pt-1">
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-2.5">
+          <div className="space-y-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-2">
               <div className="space-y-1">
                 <Label className="text-xs font-semibold text-foreground">Paid Date</Label>
                 <Input
@@ -652,6 +839,44 @@ export const PaymentDialog = ({
               </div>
             </div>
 
+            {isFlowV2 && (
+              <div className="rounded-md border border-border bg-muted/30 text-xs">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2">
+                  <span className="flex items-center gap-1.5 font-semibold text-foreground">
+                    <Clock className="w-3.5 h-3.5 text-red-600" /> Late Fee Fine
+                  </span>
+                  <span className="text-muted-foreground">
+                    Due <span className="text-foreground font-medium">{challan.dueDate ? format(new Date(challan.dueDate), "dd MMM yyyy") : "—"}</span>
+                  </span>
+                  <span className="text-muted-foreground">
+                    Paid <span className="text-foreground font-medium">{challanForm.paidDate ? format(new Date(`${challanForm.paidDate}T00:00:00`), "dd MMM yyyy") : "—"}</span>
+                  </span>
+                  {lateFeeFrozen ? (
+                    <span className="text-muted-foreground">Fixed after the first payment</span>
+                  ) : (
+                    <span className="text-muted-foreground">
+                      {daysLate} {daysLate === 1 ? "day" : "days"} late × PKR {v2Rate.toLocaleString()}
+                    </span>
+                  )}
+                  <span className="ml-auto font-bold text-red-600">PKR {lateFee.toLocaleString()}</span>
+                </div>
+                {paidDateProblem && (
+                  <div className="flex items-center gap-1.5 px-3 py-1.5 border-t border-border text-destructive">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {paidDateProblem}
+                  </div>
+                )}
+                <div className="flex gap-2 px-3 py-2 border-t border-border text-[11px] text-muted-foreground leading-relaxed">
+                  <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-primary" />
+                  <ul className="space-y-0.5 list-disc pl-3.5">
+                    <li>Set the paid date to the day the money was actually received.</li>
+                    <li>The fine counts each day from the due date to the paid date. Paid on or before the due date: no fine.</li>
+                    <li>The first payment fixes the fine. Later payments on this challan do not change it.</li>
+                    <li>The paid date cannot be in the future or before the challan was made.</li>
+                  </ul>
+                </div>
+              </div>
+            )}
+
             <div className="space-y-1">
               <Label className="text-xs font-semibold text-foreground">Remarks</Label>
               <Textarea
@@ -663,7 +888,7 @@ export const PaymentDialog = ({
               />
             </div>
 
-            <div className="flex justify-end items-center gap-2 pt-2 border-t border-border">
+            <div className="flex justify-end items-center gap-2 pt-1.5 border-t border-border">
               <Button
                 variant="outline"
                 size="sm"

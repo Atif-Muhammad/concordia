@@ -794,6 +794,8 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
                                                                                     {!isReadOnlySubmodule(modName, subKey) && !isFinanceClosingSubmodule(modName, subKey) && act.update && <Badge className="h-4 px-1 text-[10px] bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950 dark:text-amber-300">U</Badge>}
                                                                                     {!isReadOnlySubmodule(modName, subKey) && !isFinanceClosingSubmodule(modName, subKey) && act.delete && <Badge className="h-4 px-1 text-[10px] bg-rose-100 text-rose-800 border-rose-200 dark:bg-rose-950 dark:text-rose-300">D</Badge>}
                                                                                     {Boolean(act.payFee || act.pay) && <Badge className="h-4 px-1 text-[10px] bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-950 dark:text-purple-300">Pay Fee</Badge>}
+                                                                                    {Boolean(act.discount) && <Badge className="h-4 px-1 text-[10px] bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-950 dark:text-purple-300">Discount</Badge>}
+                                                                                    {Boolean(act.reversePayment) && <Badge className="h-4 px-1 text-[10px] bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-950 dark:text-purple-300">Reverse</Badge>}
                                                                                     {Boolean(act.approvals || act.approve) && <Badge className="h-4 px-1 text-[10px] bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-950 dark:text-indigo-300">Approvals</Badge>}
                                                                                     {Boolean(act.closing || act.close) && <Badge className="h-4 px-1 text-[10px] bg-teal-100 text-teal-800 border-teal-200 dark:bg-teal-950 dark:text-teal-300">Closing</Badge>}
                                                                                 </div>
@@ -1597,6 +1599,10 @@ export default function StaffDirectoryTab() {
                                     payFee: Boolean(modSavedActions[subId].payFee ?? modSavedActions[subId].pay),
                                     pay: Boolean(modSavedActions[subId].payFee ?? modSavedActions[subId].pay),
                                 } : {}),
+                                ...(isFeeChallan && subId === "challans" ? {
+                                    discount: Boolean(modSavedActions[subId].discount),
+                                    reversePayment: Boolean(modSavedActions[subId].reversePayment),
+                                } : {}),
                                 ...(isApprovalAction ? {
                                     approvals: Boolean(modSavedActions[subId].approvals ?? modSavedActions[subId].approve),
                                     approve: Boolean(modSavedActions[subId].approvals ?? modSavedActions[subId].approve),
@@ -1621,6 +1627,7 @@ export default function StaffDirectoryTab() {
                                     update: false,
                                     delete: false,
                                     ...(isFeeChallan ? { payFee: false, pay: false } : {}),
+                                    ...(isFeeChallan && subId === "challans" ? { discount: false, reversePayment: false } : {}),
                                     ...(isApprovalAction ? { approvals: false, approve: false } : {}),
                                     ...(isFinanceClosing ? { closing: false, close: false } : {}),
                                 };
@@ -1808,6 +1815,10 @@ export default function StaffDirectoryTab() {
                 payFee: Boolean(current.payFee ?? current.pay),
                 pay: Boolean(current.payFee ?? current.pay),
             } : {}),
+            ...(isFeeChallan && subModuleKey === "challans" ? {
+                discount: Boolean(current.discount),
+                reversePayment: Boolean(current.reversePayment),
+            } : {}),
             ...(isApprovalAction ? {
                 approvals: Boolean(current.approvals ?? current.approve),
                 approve: Boolean(current.approvals ?? current.approve),
@@ -1915,6 +1926,7 @@ export default function StaffDirectoryTab() {
             ? Boolean(cur.read && (cur.closing || cur.close))
             : (cur.read && cur.create && cur.update && cur.delete
                 && (!isFeeChallan || (cur.payFee && cur.pay))
+                && (!(isFeeChallan && subModuleKey === "challans") || (cur.discount && cur.reversePayment))
                 && (!isApprovalAction || (cur.approvals && cur.approve)));
         const target = !allChecked;
 
@@ -1924,6 +1936,7 @@ export default function StaffDirectoryTab() {
             update: (isReadOnly || isFinanceClosing) ? false : target,
             delete: (isReadOnly || isFinanceClosing) ? false : target,
             ...(isFeeChallan ? { payFee: target, pay: target } : {}),
+            ...(isFeeChallan && subModuleKey === "challans" ? { discount: target, reversePayment: target } : {}),
             ...(isApprovalAction ? { approvals: target, approve: target } : {}),
             ...(isFinanceClosing ? { closing: target, close: target } : {}),
         };
@@ -1997,6 +2010,7 @@ export default function StaffDirectoryTab() {
                     update: (!isReadOnly && !isFinanceClosing),
                     delete: (!isReadOnly && !isFinanceClosing),
                     ...(isFeeChallan ? { payFee: true, pay: true } : {}),
+                    ...(isFeeChallan && key === "challans" ? { discount: true, reversePayment: true } : {}),
                     ...(isApprovalAction ? { approvals: true, approve: true } : {}),
                     ...(isFinanceClosing ? { closing: true, close: true } : {}),
                 };
@@ -2007,6 +2021,7 @@ export default function StaffDirectoryTab() {
                     update: false,
                     delete: false,
                     ...(isFeeChallan ? { payFee: false, pay: false } : {}),
+                    ...(isFeeChallan && key === "challans" ? { discount: false, reversePayment: false } : {}),
                     ...(isApprovalAction ? { approvals: false, approve: false } : {}),
                     ...(isFinanceClosing ? { closing: false, close: false } : {}),
                 };
@@ -2017,6 +2032,7 @@ export default function StaffDirectoryTab() {
                     update: false,
                     delete: false,
                     ...(isFeeChallan ? { payFee: false, pay: false } : {}),
+                    ...(isFeeChallan && key === "challans" ? { discount: false, reversePayment: false } : {}),
                     ...(isApprovalAction ? { approvals: false, approve: false } : {}),
                     ...(isFinanceClosing ? { closing: false, close: false } : {}),
                 };
@@ -2075,6 +2091,7 @@ export default function StaffDirectoryTab() {
                         update: (!isReadOnly && !isFinanceClosing),
                         delete: (!isReadOnly && !isFinanceClosing),
                         ...(isFeeChallan ? { payFee: true, pay: true } : {}),
+                        ...(isFeeChallan && subId === "challans" ? { discount: true, reversePayment: true } : {}),
                         ...(isApprovalAction ? { approvals: true, approve: true } : {}),
                         ...(isFinanceClosing ? { closing: true, close: true } : {}),
                     };
@@ -3519,6 +3536,7 @@ export default function StaffDirectoryTab() {
                                                         const isApprovalAction = isApprovalSubmodule(module.label, cid);
                                                         return a && a.read && a.create && a.update && a.delete
                                                             && (!isFeeChallan || (a.payFee || a.pay))
+                                                            && (!(isFeeChallan && cid === "challans") || (a.discount && a.reversePayment))
                                                             && (!isApprovalAction || (a.approvals || a.approve));
                                                     }));
                                                 const isModuleActive = activeSubs > 0;
@@ -3685,6 +3703,7 @@ export default function StaffDirectoryTab() {
                                                                             ? Boolean(actions.read && (actions.closing || actions.close))
                                                                             : (actions.read && actions.create && actions.update && actions.delete
                                                                                 && (!isFeeChallan || (actions.payFee || actions.pay))
+                                                                                && (!(isFeeChallan && subKey === "challans") || (actions.discount && actions.reversePayment))
                                                                                 && (!isApprovalAction || (actions.approvals || actions.approve)));
 
                                                                         return (
@@ -3758,6 +3777,30 @@ export default function StaffDirectoryTab() {
                                                                                                 className="data-[state=checked]:bg-purple-600 data-[state=checked]:border-purple-600"
                                                                                             />
                                                                                             <span>Pay Fee</span>
+                                                                                        </label>
+                                                                                    )}
+                                                                                    {isFeeChallan && subKey === "challans" && (
+                                                                                        <label className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs cursor-pointer select-none transition-colors border ${
+                                                                                            Boolean(actions.discount) ? "bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/40 dark:text-purple-300 dark:border-purple-800" : "bg-background text-muted-foreground border-border hover:bg-muted/50"
+                                                                                        }`}>
+                                                                                            <Checkbox
+                                                                                                checked={Boolean(actions.discount)}
+                                                                                                onCheckedChange={(checked) => handleActionToggle(module.label, subKey, "discount", Boolean(checked))}
+                                                                                                className="data-[state=checked]:bg-purple-600 data-[state=checked]:border-purple-600"
+                                                                                            />
+                                                                                            <span>Give Discount</span>
+                                                                                        </label>
+                                                                                    )}
+                                                                                    {isFeeChallan && subKey === "challans" && (
+                                                                                        <label className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs cursor-pointer select-none transition-colors border ${
+                                                                                            Boolean(actions.reversePayment) ? "bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/40 dark:text-purple-300 dark:border-purple-800" : "bg-background text-muted-foreground border-border hover:bg-muted/50"
+                                                                                        }`}>
+                                                                                            <Checkbox
+                                                                                                checked={Boolean(actions.reversePayment)}
+                                                                                                onCheckedChange={(checked) => handleActionToggle(module.label, subKey, "reversePayment", Boolean(checked))}
+                                                                                                className="data-[state=checked]:bg-purple-600 data-[state=checked]:border-purple-600"
+                                                                                            />
+                                                                                            <span>Reverse Payment</span>
                                                                                         </label>
                                                                                     )}
                                                                                     {isApprovalSubmodule(module.label, subKey) && (

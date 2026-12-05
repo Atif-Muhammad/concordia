@@ -557,7 +557,7 @@ export async function printOrExportPdfReport(payload, { format = "PRINT", toast 
   const html = buildReportPrintHtml(payload, {
     logoUrl: origin ? `${origin}/logo.png` : "/logo.png",
   });
-  const ok = await openManagedPrintWindow({
+  const ok = await openManagedPrintWindow({ report: true,
     html,
     title: payload?.report?.title || "Concordia ERP Report",
     toast,
@@ -595,12 +595,22 @@ export async function exportReportWorkbook(payload, { extraSheets = [], toast } 
       });
     };
 
-    // Sanitize cell values for spreadsheet export
+    // Sanitize cell values for spreadsheet export. Amounts shown as "Rs 1,234" (or "1,234") become real numbers so
+    // Excel can sum / sort them; other text (roll numbers, phone numbers, percentages) stays text.
+    const MONEY_RE = /^(-)?\s*Rs\.?\s*(-)?\s*(\d[\d,]*(?:\.\d+)?)$/i;
+    const GROUPED_RE = /^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/;
     const sanitizeValue = (val) => {
       if (val === null || val === undefined) return "";
       if (typeof val === "boolean") return val ? "Yes" : "No";
       if (typeof val === "string") {
-        return val.replace(/<[^>]+>/g, "").trim();
+        const text = val.replace(/<[^>]+>/g, "").trim();
+        const money = text.match(MONEY_RE);
+        if (money) {
+          const n = Number(money[3].replace(/,/g, ""));
+          return money[1] || money[2] ? -n : n;
+        }
+        if (GROUPED_RE.test(text)) return Number(text.replace(/,/g, ""));
+        return text;
       }
       return val;
     };

@@ -53,12 +53,13 @@ import {
   MoreVertical,
   DollarSign,
   Loader2,
+  RotateCcw,
 } from "lucide-react";
 import { isStudentActive } from "@/lib/studentStatus";
 import {
   getFeeChallans,
   getBulkChallans,
-  updateFeeChallan,
+  editFeeChallanV2,
   deleteFeeChallan,
   getInstallmentPlans,
   bulkGenerateChallans,
@@ -108,6 +109,7 @@ import {
 } from "./feeFinancialUtils";
 import { openManagedPrintWindow, renderAndPrintChallans } from "@/lib/managedPrint";
 import { PaymentDialog } from "./PaymentDialog";
+import { ReversePaymentsPane } from "./ReversePaymentsPane";
 import { ChallanDetailsDialog } from "./ChallanDetailsDialog";
 import usePermissions from "@/hooks/usePermissions";
 
@@ -176,7 +178,16 @@ export const ChallansTab = ({
 }) => {
   const { toast } = useToast();
   const queryClient = useQueryClient();
-  const { canCreate, canUpdate, canDelete, canPayFee } = usePermissions("Fee Management", "challans");
+  const { canCreate, canUpdate, canDelete, canPayFee, hasAction } = usePermissions("Fee Management", "challans");
+  const canReversePayment = hasAction("reversePayment");
+  const canGiveDiscount = hasAction("discount");
+  // Challans on payment flow v2 are corrected by reversing payments, not by editing or deleting
+  const isV2Challan = (c) => Number(c?.paymentFlowVersion) === 2;
+  // Open challans can be edited (heads, due date, remarks); paid, settled, superseded and void ones are locked
+  const isEditableChallan = (c) => ['PENDING', 'PARTIAL', 'OVERDUE'].includes(String(c?.status || '').toUpperCase());
+  // A v2 challan can be deleted only while it holds no money (the server also checks its payments)
+  const isDeletableV2Challan = (c) => isEditableChallan(c) && Number(c?.paidAmount || 0) === 0 && Number(c?.advanceApplied || 0) === 0;
+  const [reverseChallan, setReverseChallan] = useState(null);
 
   // Search & Filters
   const [challanSearch, setChallanSearch] = useState("");
@@ -811,17 +822,19 @@ export const ChallansTab = ({
 
   // Update Challan Mutation
   const updateChallanMutation = useMutation({
-    mutationFn: ({ id, data }) => updateFeeChallan(id, data),
+    mutationFn: ({ id, data }) => editFeeChallanV2(id, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['feeChallans'] });
       queryClient.invalidateQueries({ queryKey: ['extraChallans'] });
       queryClient.invalidateQueries({ queryKey: ['installmentPlans'] });
       queryClient.invalidateQueries({ queryKey: ['students'] });
       toast({ title: "Challan updated successfully" });
+      queryClient.invalidateQueries({ queryKey: ['studentFeeHistory'] });
+      queryClient.invalidateQueries({ queryKey: ['studentFees'] });
       setChallanOpen(false);
       setEditingChallan(null);
     },
-    onError: (error) => toast({ title: error.message || "Failed to update challan", variant: "destructive" }),
+    onError: (error) => toast({ title: "Challan not updated", description: error.message || "Failed to update challan", variant: "destructive" }),
   });
 
   // Delete Challan Mutation
@@ -1269,136 +1282,92 @@ export const ChallansTab = ({
       selectedHeads: selectedHeadIds,
       fineAmount: (challan.lateFeeAmount || challan.snapshotLateFee || challan.lateFeeFine || challan.fineAmount || 0).toString(),
       discount: Math.abs(challan.discountAmount || challan.discount || 0),
+      originalDiscount: Math.abs(challan.discountAmount || challan.discount || 0),
+      discountReason: "",
+      originalOther: foundOtherHead,
+      originalCustomHeads: customHeadsList,
     });
     setChallanOpen(true);
   };
 
-  const handleSubmitChallan = () => {
-    const isFullyPaid = editingChallan && (
-      ['PAID', 'SETTLED', 'VOID', 'SUPERSEDED'].includes((editingChallan.status || '').toUpperCase()) ||
-      (Number(editingChallan.netPayable || 0) === 0 && Number(editingChallan.advanceApplied || 0) > 0) ||
-      (Number(editingChallan.paidAmount || 0) >= Number(editingChallan.netPayable || editingChallan.totalAmount || 0) && Number(editingChallan.totalAmount || editingChallan.netPayable || 0) > 0)
-    );
-    if (isFullyPaid) {
-      toast({ title: "Challan is locked (PAID or SETTLED) and cannot be modified", variant: "destructive" });
-      return;
-    }
-
-    if (!challanForm.studentId || !challanForm.amount) {
-      toast({ title: "Please fill required fields", variant: "destructive" });
-      return;
-    }
-
-    const tuitionToStore = Math.round(parseFloat(challanForm.amount) || 0);
-    const additionalToStore = Math.round(Number(challanForm.fineAmount) || 0);
-    const discountToStore = Math.round(parseFloat(challanForm.discount) || 0);
+  // Heads the edit form stands for. Heads already on the challan keep the amount they were billed at;
+  // custom heads the form shows merged as "Other" are sent back one by one when "Other" was not changed.
+  const buildEditHeads = () => {
     const selectedHeadIds = (challanForm.selectedHeads || []).map(extractId);
-
-    if (editingChallan) {
-      const isEditingScholarship = Boolean(
-        editingChallan.isScholarship100 ||
-        editingChallan.paidBy === '100% Scholarship' ||
-        editingChallan.paymentMode === 'Scholarship' ||
-        editingChallan.studentId?.isScholarship100 ||
-        editingChallan.student?.isScholarship100
-      );
-      if (isEditingScholarship) {
-        const currentDisc = Math.round(Number(editingChallan.discountAmount || editingChallan.discount || 0));
-        if (discountToStore !== currentDisc) {
-          toast({ title: "Discount originating from 100% scholarship is locked and cannot be modified", variant: "destructive" });
-          return;
-        }
-      }
-      if (Number(editingChallan.paidAmount || 0) > 0) {
-        const currentDisc = Math.round(Number(editingChallan.discountAmount || editingChallan.discount || 0));
-        if (discountToStore !== currentDisc) {
-          toast({ title: "Cannot add or modify discount on a challan that has already received direct payment", variant: "destructive" });
-          return;
-        }
-      }
-    }
-
-    const allFeeHeadDetails = (feeHeads || [])
-      .filter(h => selectedHeadIds.includes(extractId(h.id || h._id)))
-      .map(h => ({
-        id: extractId(h.id || h._id),
-        headId: extractId(h.id || h._id),
-        name: h.name,
-        amount: Math.round(Number(h.amount) || 0),
-        category: h.type || 'monthly',
-        type: h.isTuition ? 'tuition' : 'additional',
-        isCustom: false,
-        isSelected: true,
-      }));
-
-    if (challanForm.isOtherEnabled && parseFloat(challanForm.otherAmount) > 0) {
-      allFeeHeadDetails.push({
-        id: -1,
-        name: challanForm.otherName?.trim() || 'Other',
-        amount: Math.round(parseFloat(challanForm.otherAmount)),
-        category: 'custom',
-        type: 'additional',
-        isCustom: true,
-        isSelected: true,
+    const onChallan = Array.isArray(editingChallan?.challanHeads) ? editingChallan.challanHeads.filter(Boolean) : [];
+    const sameName = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+    const heads = (feeHeads || [])
+      .filter(h => !h.isTuition && selectedHeadIds.includes(extractId(h.id || h._id)))
+      .map(h => {
+        const hid = extractId(h.id || h._id);
+        const byId = onChallan.find(x => x.headId && extractId(x.headId) === hid);
+        const byName = !byId ? onChallan.find(x => !x.headId && sameName(x.name, h.name)) : null;
+        const existing = byId || byName;
+        return {
+          ...(byName ? {} : { headId: hid }),
+          name: h.name,
+          amount: Math.round(Number(existing ? existing.amount : h.amount) || 0),
+          category: byName ? 'custom' : (h.type || 'monthly'),
+          isCustom: Boolean(byName),
+        };
       });
+
+    if (challanForm.isOtherEnabled && Math.round(parseFloat(challanForm.otherAmount) || 0) > 0) {
+      const orig = challanForm.originalOther;
+      const otherAmount = Math.round(parseFloat(challanForm.otherAmount) || 0);
+      const unchanged = orig && sameName(challanForm.otherName, orig.name) && otherAmount === Math.round(Number(orig.amount) || 0);
+      if (unchanged && (challanForm.originalCustomHeads || []).length > 0) {
+        challanForm.originalCustomHeads.forEach(h => heads.push({ name: h.name, amount: Math.round(Number(h.amount) || 0), category: 'custom', isCustom: true }));
+      } else {
+        heads.push({ name: challanForm.otherName?.trim() || 'Other', amount: otherAmount, category: 'custom', isCustom: true });
+      }
     }
 
-    // Preserve automated daily absentee fine if not already present
-    const existingAbsenteeHead = (editingChallan?.challanHeads || []).find(h => /^absentee fine/i.test(h.name || ''));
-    if (existingAbsenteeHead && !allFeeHeadDetails.some(h => /^absentee fine/i.test(h.name || ''))) {
-      allFeeHeadDetails.push({
-        name: existingAbsenteeHead.name,
-        amount: Math.round(Number(existingAbsenteeHead.amount) || 0),
-        category: 'custom',
-        type: 'additional',
-        isCustom: true,
-        isSelected: true,
-      });
+    // The automatic absentee fine is not shown in the form; keep it
+    onChallan.filter(h => /^absentee fine/i.test(h.name || '')).forEach(h => {
+      heads.push({ name: h.name, amount: Math.round(Number(h.amount) || 0), category: 'custom', isCustom: true });
+    });
+    return heads;
+  };
+
+  const handleSubmitChallan = () => {
+    if (!editingChallan) return;
+    if (!isEditableChallan(editingChallan)) {
+      toast({ title: "Paid, settled, superseded and void challans cannot be edited", variant: "destructive" });
+      return;
     }
-
-    const effectiveRate = Number(
-      editingChallan?.installment?.lateFeeRatePerDay ??
-      editingChallan?.lateFeeRatePerDay ??
-      lateFeeRatePerDay ??
-      0
-    );
-    const hasDirectPayment = Number(editingChallan?.paidAmount || 0) > 0;
-    const existingFine = Math.round(Number(editingChallan?.lateFeeAmount ?? editingChallan?.fineAmount ?? editingChallan?.snapshotLateFee ?? additionalToStore ?? 0));
-    const computedFine = (!hasDirectPayment && challanForm.dueDate && effectiveRate > 0)
-      ? calculateLateFee(challanForm.dueDate, effectiveRate)
-      : existingFine;
-
-    if (editingChallan) {
-      const headsTotal = allFeeHeadDetails.reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
-      const arrearsVal = Math.round(parseFloat(challanForm.arrearsAmount) || 0);
-      const advApplied = Number(editingChallan?.advanceApplied || 0);
-      const calculatedGross = tuitionToStore + headsTotal + arrearsVal + computedFine;
-      const calculatedNet = Math.max(0, calculatedGross - discountToStore - advApplied);
-      const directPaid = Number(editingChallan?.paidAmount || 0);
-
-      if (directPaid > 0 && calculatedNet < directPaid) {
-        toast({
-          title: "Invalid Amount",
-          description: `Total amount (PKR ${calculatedNet.toLocaleString()}) cannot be less than already paid amount (PKR ${directPaid.toLocaleString()})`,
-          variant: "destructive",
-        });
+    if (!challanForm.dueDate) {
+      toast({ title: "Pick a due date", variant: "destructive" });
+      return;
+    }
+    const discountValue = Math.round(Number(challanForm.discount) || 0);
+    const discountChanged = discountValue !== Math.round(Number(challanForm.originalDiscount) || 0);
+    if (discountChanged) {
+      if (discountValue < 0 || !Number.isFinite(Number(challanForm.discount))) {
+        toast({ title: "Enter a valid discount", variant: "destructive" });
         return;
       }
-
-      updateChallanMutation.mutate({
-        id: editingChallan.id || editingChallan._id,
-        data: {
-          dueDate: challanForm.dueDate ? format(challanForm.dueDate, "yyyy-MM-dd") : undefined,
-          amount: tuitionToStore,
-          fineAmount: computedFine,
-          discount: discountToStore,
-          discountAmount: discountToStore,
-          remarks: challanForm.remarks,
-          selectedHeads: allFeeHeadDetails,
-          challanHeads: allFeeHeadDetails,
-        },
-      });
+      if (discountValue > Math.round(parseFloat(challanForm.amount) || 0)) {
+        toast({ title: "Discount cannot be more than the tuition fee", variant: "destructive" });
+        return;
+      }
+      if (!String(challanForm.discountReason || '').trim()) {
+        toast({ title: "Enter a reason for the discount change", variant: "destructive" });
+        return;
+      }
     }
+    // Amounts are checked on the server: a head cannot go below what is already paid on it,
+    // and the discount cannot exceed the unpaid tuition
+    updateChallanMutation.mutate({
+      id: editingChallan.id || editingChallan._id,
+      data: {
+        challanHeads: buildEditHeads(),
+        dueDate: format(challanForm.dueDate, "yyyy-MM-dd"),
+        remarks: challanForm.remarks,
+        updatedAt: editingChallan.updatedAt,
+        ...(discountChanged ? { discountAmount: discountValue, discountReason: challanForm.discountReason.trim() } : {}),
+      },
+    });
   };
 
   return (
@@ -2443,10 +2412,17 @@ export const ChallansTab = ({
                                 </DropdownMenuItem>
                               )}
 
-                              {canUpdate &&
-                                !['PAID', 'SETTLED', 'VOID', 'SUPERSEDED'].includes((challan.status || '').toUpperCase()) &&
-                                !(Number(challan.netPayable || 0) === 0 && Number(challan.advanceApplied || 0) > 0) &&
-                                !(Number(challan.paidAmount || 0) >= Number(challan.netPayable || challan.totalAmount || 0) && Number(challan.totalAmount || challan.netPayable || 0) > 0) && (
+                              {canReversePayment && isV2Challan(challan) && (
+                                <DropdownMenuItem
+                                  className="cursor-pointer gap-2 text-rose-700 focus:text-rose-800 focus:bg-rose-50"
+                                  onClick={() => setReverseChallan(challan)}
+                                >
+                                  <RotateCcw className="w-4 h-4 text-rose-600" />
+                                  <span>Reverse Payments</span>
+                                </DropdownMenuItem>
+                              )}
+
+                              {canUpdate && isEditableChallan(challan) && (
                                 <DropdownMenuItem
                                   className="cursor-pointer gap-2"
                                   onClick={() => handleEditChallan(challan)}
@@ -2469,7 +2445,7 @@ export const ChallansTab = ({
                                 </DropdownMenuItem>
                               )}
 
-                              {canDelete && (
+                              {canDelete && (!isV2Challan(challan) || isDeletableV2Challan(challan)) && (
                                 <>
                                   <DropdownMenuSeparator />
                                   <DropdownMenuItem
@@ -3145,37 +3121,44 @@ export const ChallansTab = ({
               </div>
               <div className="space-y-1">
                 <Label className="text-xs">Discount / Scholarship</Label>
-                <Input
-                  type="number"
-                  value={challanForm.discount}
-                  onChange={(e) => setChallanForm({ ...challanForm, discount: e.target.value })}
-                  className="h-8 text-sm"
-                  disabled={Boolean(
-                    (editingChallan && Number(editingChallan.paidAmount || 0) > 0) ||
-                    (editingChallan && (
-                      editingChallan.isScholarship100 ||
-                      editingChallan.paidBy === '100% Scholarship' ||
-                      editingChallan.paymentMode === 'Scholarship' ||
-                      editingChallan.studentId?.isScholarship100 ||
-                      editingChallan.student?.isScholarship100
-                    ))
-                  )}
-                />
-                {editingChallan && (
-                  editingChallan.isScholarship100 ||
-                  editingChallan.paidBy === '100% Scholarship' ||
-                  editingChallan.paymentMode === 'Scholarship' ||
-                  editingChallan.studentId?.isScholarship100 ||
-                  editingChallan.student?.isScholarship100
-                ) ? (
-                  <p className="text-[10px] text-emerald-600 font-medium leading-tight">
-                    Locked: 100% Scholarship concession cannot be modified
-                  </p>
-                ) : Boolean(editingChallan && Number(editingChallan.paidAmount || 0) > 0) ? (
-                  <p className="text-[10px] text-amber-600 font-medium leading-tight">
-                    Locked: Direct payment already recorded
-                  </p>
-                ) : null}
+                {(() => {
+                  const isScholarship = Boolean(editingChallan && (
+                    editingChallan.isScholarship100 ||
+                    editingChallan.paidBy === '100% Scholarship' ||
+                    editingChallan.paymentMode === 'Scholarship' ||
+                    editingChallan.studentId?.isScholarship100 ||
+                    editingChallan.student?.isScholarship100
+                  ));
+                  const editable = canGiveDiscount && !isScholarship;
+                  const changed = Math.round(Number(challanForm.discount) || 0) !== Math.round(Number(challanForm.originalDiscount) || 0);
+                  return (
+                    <>
+                      <Input
+                        type="number"
+                        min={0}
+                        value={challanForm.discount}
+                        onChange={(e) => setChallanForm({ ...challanForm, discount: e.target.value })}
+                        disabled={!editable}
+                        className={cn("h-8 text-sm", !editable && "bg-muted/50")}
+                      />
+                      {isScholarship ? (
+                        <p className="text-[10px] text-emerald-600 font-medium leading-tight">Locked: 100% Scholarship concession cannot be modified</p>
+                      ) : !canGiveDiscount ? (
+                        <p className="text-[10px] text-muted-foreground leading-tight">You do not have permission to give discounts</p>
+                      ) : (
+                        <p className="text-[10px] text-muted-foreground leading-tight">Tuition only; cannot exceed the unpaid tuition</p>
+                      )}
+                      {editable && changed && (
+                        <Input
+                          value={challanForm.discountReason || ""}
+                          onChange={(e) => setChallanForm({ ...challanForm, discountReason: e.target.value })}
+                          placeholder="Reason for discount (required)"
+                          className="h-8 text-xs mt-1"
+                        />
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
 
@@ -3253,12 +3236,7 @@ export const ChallansTab = ({
             {/* Live Financial Calculation Summary */}
             {(() => {
               const baseVal = Math.round(parseFloat(challanForm.amount) || 0);
-              const selectedHeadIds = (challanForm.selectedHeads || []).map(extractId);
-              const catHeadsTotal = (feeHeads || [])
-                .filter(h => selectedHeadIds.includes(extractId(h.id || h._id)))
-                .reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
-              const otherVal = challanForm.isOtherEnabled ? Math.round(parseFloat(challanForm.otherAmount) || 0) : 0;
-              const headsTotal = catHeadsTotal + otherVal;
+              const headsTotal = buildEditHeads().reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
               const arrearsVal = Math.round(parseFloat(challanForm.arrearsAmount) || 0);
               const discVal = Math.round(parseFloat(challanForm.discount) || 0);
               const effectiveRate = Number(
@@ -3269,8 +3247,10 @@ export const ChallansTab = ({
               );
               const hasDirectPayment = Number(editingChallan?.paidAmount || 0) > 0;
               const existingFine = Math.round(Number(editingChallan?.lateFeeAmount ?? editingChallan?.fineAmount ?? editingChallan?.snapshotLateFee ?? challanForm.fineAmount ?? 0));
-              const lateVal = (!hasDirectPayment && challanForm.dueDate && effectiveRate > 0)
-                ? calculateLateFee(challanForm.dueDate, effectiveRate)
+              const dueChanged = challanForm.dueDate && (!editingChallan?.dueDate ||
+                format(new Date(challanForm.dueDate), "yyyy-MM-dd") !== format(new Date(editingChallan.dueDate), "yyyy-MM-dd"));
+              const lateVal = (!hasDirectPayment && dueChanged)
+                ? (effectiveRate > 0 ? calculateLateFee(challanForm.dueDate, effectiveRate) : 0)
                 : existingFine;
               const advApplied = Number(editingChallan?.advanceApplied || 0);
               const grossVal = baseVal + headsTotal + arrearsVal + lateVal;
@@ -3284,7 +3264,7 @@ export const ChallansTab = ({
                   </div>
                   {headsTotal > 0 && (
                     <div className="flex justify-between text-muted-foreground">
-                      <span>Additional Heads {otherVal > 0 ? `(incl. ${challanForm.otherName || 'Other'})` : ''}:</span>
+                      <span>Additional Heads {challanForm.isOtherEnabled && Number(challanForm.otherAmount) > 0 ? `(incl. ${challanForm.otherName || 'Other'})` : ''}:</span>
                       <span className="font-medium text-foreground">+PKR {headsTotal.toLocaleString()}</span>
                     </div>
                   )}
@@ -3608,6 +3588,18 @@ export const ChallansTab = ({
           queryClient.invalidateQueries({ queryKey: ['students'] });
           queryClient.invalidateQueries({ queryKey: ['wallets'] });
           queryClient.invalidateQueries({ queryKey: ['walletHistory'] });
+        }}
+      />
+
+      {/* Payment reversal pane (payment flow v2) */}
+      <ReversePaymentsPane
+        open={Boolean(reverseChallan)}
+        onOpenChange={(o) => { if (!o) setReverseChallan(null); }}
+        challan={reverseChallan}
+        onReversed={() => {
+          queryClient.invalidateQueries({ queryKey: ['feeChallans'] });
+          queryClient.invalidateQueries({ queryKey: ['installmentSummary'] });
+          queryClient.invalidateQueries({ queryKey: ['installmentPlans'] });
         }}
       />
 

@@ -702,12 +702,18 @@ class StudentService {
 
     // Delete fee challans for the class we are LEAVING (strictly unpaid for this specific class)
     const leavingClassId = student.classId?._id || student.classId;
-    await FeeChallan.deleteMany({
+    const unpaidLeavingFilter = {
       studentId: student._id,
       classId: leavingClassId,
       status: { $in: ['PENDING', 'OVERDUE'] },
       $or: [{ paidAmount: 0 }, { paidAmount: { $exists: false } }, { paidAmount: null }]
-    });
+    };
+    // Payment flow v2 challans carry item rows: remove those with the challan (never paid, so no payments exist)
+    const unpaidV2 = await FeeChallan.find({ ...unpaidLeavingFilter, paymentFlowVersion: 2 }).select('_id').lean();
+    if (unpaidV2.length > 0) {
+      await require('../models').FeeChallanLine.deleteMany({ challanId: { $in: unpaidV2.map(c => c._id) } });
+    }
+    await FeeChallan.deleteMany(unpaidLeavingFilter);
 
     // Remove installments for the current class from student document
     student.installments = (student.installments || []).filter((inst) => {

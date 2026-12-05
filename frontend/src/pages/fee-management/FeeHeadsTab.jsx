@@ -37,6 +37,7 @@ export const FeeHeadsTab = () => {
     name: "",
     description: "",
     amount: "",
+    priority: "100",
     type: "monthly",
     isTuition: false,
     isFine: false,
@@ -61,6 +62,7 @@ export const FeeHeadsTab = () => {
       name: "",
       description: "",
       amount: "",
+      priority: "100",
       type: "monthly",
       isTuition: false,
       isFine: false,
@@ -114,10 +116,16 @@ export const FeeHeadsTab = () => {
       toast({ title: "Please fill required fields", variant: "destructive" });
       return;
     }
+    const priority = Number(feeHeadForm.priority);
+    if (!Number.isInteger(priority) || priority < 1 || priority > 9999) {
+      toast({ title: "Priority must be a whole number from 1 to 9999", variant: "destructive" });
+      return;
+    }
 
     const payload = {
       name: feeHeadForm.name,
       amount: parseFloat(feeHeadForm.amount),
+      priority,
       description: feeHeadForm.description,
       type: feeHeadForm.type,
       isTuition: feeHeadForm.isTuition,
@@ -167,6 +175,7 @@ export const FeeHeadsTab = () => {
             <Table>
               <TableHeader>
                 <TableRow>
+                  <TableHead className="py-2 px-3 text-sm w-20">Priority</TableHead>
                   <TableHead className="py-2 px-3 text-sm">Name</TableHead>
                   <TableHead className="py-2 px-3 text-sm">Description</TableHead>
                   <TableHead className="py-2 px-3 text-sm">Amount</TableHead>
@@ -175,8 +184,11 @@ export const FeeHeadsTab = () => {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {feeHeads.map(head => (
+                {[...feeHeads]
+                  .sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100) || String(a.name).localeCompare(String(b.name)))
+                  .map(head => (
                   <TableRow key={head.id}>
+                    <TableCell className="py-2 px-3 text-sm font-mono">{head.priority ?? 100}</TableCell>
                     <TableCell className="text-sm px-3 py-2 font-medium">{head.name}</TableCell>
                     <TableCell className="py-2 px-3 text-sm">{head.description}</TableCell>
                     <TableCell className="py-2 px-3 text-sm">PKR {(head.amount || 0).toLocaleString()}</TableCell>
@@ -194,6 +206,7 @@ export const FeeHeadsTab = () => {
                                   name: head.name,
                                   description: head.description,
                                   amount: head.amount.toString(),
+                                  priority: String(head.priority ?? 100),
                                   type: head.type || "monthly",
                                   isTuition: head.isTuition || false,
                                   isFine: head.isFine || false,
@@ -268,6 +281,16 @@ export const FeeHeadsTab = () => {
                 ...feeHeadForm,
                 amount: e.target.value,
               })} />
+            </div>
+            <div className="space-y-2">
+              <Label>Payment Priority</Label>
+              <Input type="number" min={1} max={9999} step={1} value={feeHeadForm.priority} onChange={e => setFeeHeadForm({
+                ...feeHeadForm,
+                priority: e.target.value,
+              })} />
+              <p className="text-xs text-muted-foreground">
+                When a payment reaches fee heads, lower numbers are paid first (1 = first). Changing it only affects challans generated afterwards.
+              </p>
             </div>
             <div className="grid grid-cols-3 gap-2">
               <div className="flex items-center space-x-2">

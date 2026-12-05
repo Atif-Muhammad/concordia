@@ -18,7 +18,38 @@ class AcademicsService {
     return AcademicSession.find().sort({ startDate: -1 });
   }
 
+  /**
+   * A session's dates must be valid (start on or before end) and must not overlap another session's dates:
+   * fee, finance and hostel figures pick records by session dates, so overlapping sessions would count the
+   * same record in both. Days are compared by calendar date (an end of 30 Jun and a start of 1 Jul are fine).
+   */
+  async assertSessionDates({ startDate, endDate }, excludeId = null) {
+    const fail = (message) => {
+      const err = new Error(message);
+      err.status = 400;
+      throw err;
+    };
+    if (!startDate && !endDate) return;
+    if (!startDate || !endDate) fail('A session needs both a start date and an end date.');
+    const start = new Date(startDate);
+    const end = new Date(endDate);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) fail('Session start or end date is not a valid date.');
+    const day = (d) => d.toISOString().slice(0, 10);
+    if (day(start) > day(end)) fail('Session start date must be on or before its end date.');
+
+    const others = await AcademicSession.find({
+      ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+      startDate: { $ne: null },
+      endDate: { $ne: null },
+    }).select('name startDate endDate').lean();
+    const clash = others.find(o => day(new Date(o.startDate)) <= day(end) && day(new Date(o.endDate)) >= day(start));
+    if (clash) {
+      fail(`These dates overlap session "${clash.name}" (${day(new Date(clash.startDate))} to ${day(new Date(clash.endDate))}). Sessions cannot share any day.`);
+    }
+  }
+
   async createSession(data) {
+    await this.assertSessionDates(data);
     if (data.isActive) {
       await AcademicSession.updateMany({}, { isActive: false });
     }
@@ -26,6 +57,16 @@ class AcademicsService {
   }
 
   async updateSession(id, data) {
+    // Check the dates the session will have after this update (a partial update keeps its other date)
+    if ('startDate' in data || 'endDate' in data) {
+      const current = await AcademicSession.findById(id).select('startDate endDate').lean();
+      if (current) {
+        await this.assertSessionDates({
+          startDate: 'startDate' in data ? data.startDate : current.startDate,
+          endDate: 'endDate' in data ? data.endDate : current.endDate,
+        }, id);
+      }
+    }
     if (data.isActive) {
       await AcademicSession.updateMany({ _id: { $ne: id } }, { isActive: false });
     }

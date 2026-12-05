@@ -373,7 +373,7 @@ export default function AnnualProfitLossReport({ onBack }) {
       </html>
     `;
 
-    await openManagedPrintWindow({
+    await openManagedPrintWindow({ report: true,
       html: htmlContent,
       title: `Annual Profit & Loss Report ${selectedYear} - Concordia College`,
       toast,

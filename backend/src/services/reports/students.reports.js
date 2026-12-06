@@ -14,7 +14,16 @@ const {
   HostelChallan,
   Staff,
   User,
+  FeeHead,
+  FeeChallanLine,
+  ExtraChallanLine,
+  HostelChallanLine,
+  StudentCreditLedger,
 } = require('../../models');
+const { loadChallanLines } = require('./feeCalculations');
+const { loadExtraChallanLines } = require('../extra.payment.service');
+const { loadHostelChallanLines } = require('../hostel.payment.service');
+const { computeInstallmentMoney, installmentForChallan } = require('../fee.installments.sync');
 const {
   ACTIVE_STUDENT_FILTER,
   buildStudentStatusCondition,
@@ -644,10 +653,10 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
     Attendance.find({ studentId: student._id, role: { $regex: /^student$/i } })
       .sort({ date: 1 })
       .lean(),
-    FeeChallan.find({ studentId: student._id, status: { $nin: ['VOID', 'SUPERSEDED'] } })
+    FeeChallan.find({ studentId: student._id, status: { $ne: 'VOID' } })
       .sort({ dueDate: 1 })
       .lean(),
-    ExtraChallan.find({ studentId: student._id, status: { $nin: ['VOID', 'SUPERSEDED'] } })
+    ExtraChallan.find({ studentId: student._id, status: { $ne: 'VOID' } })
       .sort({ dueDate: 1 })
       .lean(),
     ExamResult.find({ studentId: student._id })
@@ -663,7 +672,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
       const regDocs = await HostelRegistration.find({ studentId: student._id }).select('_id').lean();
       const regIds = (regDocs || []).map((r) => r._id);
       if (regIds.length > 0) {
-        hostelChallans = await HostelChallan.find({ registrationId: { $in: regIds }, status: { $nin: ['VOID', 'SUPERSEDED'] } })
+        hostelChallans = await HostelChallan.find({ registrationId: { $in: regIds }, status: { $ne: 'VOID' } })
           .sort({ dueDate: 1 })
           .lean();
       }
@@ -724,151 +733,80 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
       };
     });
 
-  // Fee calculation (consistent with dashboard.service.js)
+  // Fee: every amount comes from the challan items (the same numbers as the fee reports and the dashboard).
+  // Each challan shows its OWN charges only; arrears carried to a newer challan stay on the older challan they
+  // belong to, so carried-forward challans are listed too and every rupee is counted once.
+  const [feeLines, extraLines, hostelLines, creditRows] = await Promise.all([
+    loadChallanLines(feeChallans, { FeeChallanLine, FeeHead }),
+    loadExtraChallanLines(extraChallans, { ExtraChallanLine, FeeHead }),
+    loadHostelChallanLines(hostelChallans, { HostelChallanLine, FeeHead }),
+    mongoose.connection.readyState === 1
+      ? StudentCreditLedger.aggregate([
+          { $match: { studentId: student._id, status: 'AVAILABLE', remainingAmount: { $gt: 0 } } },
+          { $group: { _id: null, total: { $sum: '$remainingAmount' } } },
+        ]).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+  const advanceCreditHeld = Number(creditRows?.[0]?.total || 0);
+  const CLOSED_FEE = new Set(['PAID', 'SETTLED']);
+  const today = new Date();
   let feePaid = 0;
   let feeBalance = 0;
   let overdueCount = 0;
+  const unreadable = [];
 
-  const allChallans = [
-    ...feeChallans.map((c) => ({ ...c, _type: 'Fee Challan' })),
-    ...extraChallans.map((c) => ({ ...c, _type: 'Extra Challan' })),
-    ...hostelChallans.map((c) => ({ ...c, _type: 'Boarding Challan' })),
-  ];
-
-  if (allChallans.length > 0) {
-    for (const c of allChallans) {
-      const paid = Number(c.paidAmount || 0);
-      const total = Number(c.totalAmount ?? c.netPayable ?? c.amount ?? 0);
-      const st = String(c.status || '').toUpperCase();
-      feePaid += paid;
-      if (!['PAID', 'SETTLED'].includes(st)) {
-        feeBalance += Math.max(0, total - paid);
-        if (st === 'OVERDUE') overdueCount += 1;
-      }
+  const challanRow = (c, type, linesById, isBase) => {
+    const entry = linesById.get(String(c._id));
+    if (!entry || entry.origin === 'error') {
+      unreadable.push(c.challanNo || c.challanNumber || String(c._id));
+      return null;
     }
-  } else if (Array.isArray(student.installments) && student.installments.length > 0) {
-    for (const inst of student.installments) {
-      const st = String(inst.status || '').toUpperCase();
-      if (['VOID', 'SUPERSEDED'].includes(st)) continue;
-      const paid = Number(inst.paidAmount || 0);
-      const total = Number(inst.totalAmount ?? inst.amount ?? inst.basePayable ?? 0);
-      feePaid += paid;
-      if (!['PAID', 'SETTLED'].includes(st)) {
-        feeBalance += Math.max(0, total - paid);
-        if (st === 'OVERDUE') overdueCount += 1;
-      }
+    const st = String(c.status || 'PENDING').toUpperCase();
+    const closed = CLOSED_FEE.has(st);
+    let base = 0;
+    let extra = 0;
+    let disc = 0;
+    let paid = 0;
+    let owed = 0;
+    for (const l of entry.lines) {
+      const billed = Number(l.billed) || 0;
+      if (isBase(l)) base += billed; else extra += billed;
+      disc += Number(l.discount) || 0;
+      paid += Number(l.paid) || 0;
+      if (!closed) owed += Math.max(0, billed - (Number(l.discount) || 0) - (Number(l.paid) || 0));
     }
-  }
-
-  // Itemized Fee History rows (Fee Challans first, then Extra, then Boarding, sorted asc by month/due date)
-  const feeChallanRows = (feeChallans || [])
-    .map((c) => {
-      const base = Number(c.basePayable ?? c.amount ?? 0);
-      const total = Number(c.totalAmount ?? c.netPayable ?? c.amount ?? 0);
-      const disc = Number(c.discountAmount ?? c.discount ?? 0);
-      const itemizedExtra =
-        Number(c.headsAmount || 0) +
-        Number(c.lateFeeAmount || c.fineAmount || 0) +
-        Number(c.arrearsAmount || 0) +
-        Number(c.absenteeFineAmount || 0);
-      const extra = itemizedExtra > 0 ? itemizedExtra : Math.max(0, total + disc - base);
-      const paid = Number(c.paidAmount || 0);
-      const remaining = Math.max(0, total - paid);
-      const dueStr = c.dueDate ? formatDate(c.dueDate) : '';
-      const mStr = c.month || '';
-      const monthDueDate = mStr && dueStr ? `${mStr} (${dueStr})` : mStr || dueStr || '—';
-      return {
-        _date: c.dueDate ? new Date(c.dueDate).getTime() : 0,
-        type: 'Fee Challan',
-        challanNo: c.challanNo || '—',
-        monthDueDate,
-        baseAmountNum: base,
-        extraAmountNum: extra,
-        discountAmountNum: disc,
-        totalAmountNum: total,
-        paidAmountNum: paid,
-        remainingNum: remaining,
-        baseAmount: formatRs(base),
-        extraAmount: formatRs(extra),
-        discountAmount: formatRs(disc),
-        totalAmount: formatRs(total),
-        paidAmount: formatRs(paid),
-        remaining: formatRs(remaining),
-        remainingAmount: formatRs(remaining),
-        status: c.status || 'PENDING',
-      };
-    })
-    .sort((a, b) => a._date - b._date);
-
-  const extraChallanRows = (extraChallans || [])
-    .map((c) => {
-      const base = Number(c.amount || 0);
-      const headsTotal = (c.heads || []).reduce((sum, h) => sum + Number(h.amount || 0), 0);
-      const extra = headsTotal + Number(c.lateFeeFine || c.fineAmount || 0) + Number(c.arrearsAmount || 0);
-      const disc = Number(c.discount || 0);
-      const total = Number(c.totalAmount ?? (base + extra - disc));
-      const paid = Number(c.paidAmount || 0);
-      const remaining = Math.max(0, total - paid);
-      const dueStr = c.dueDate ? formatDate(c.dueDate) : '';
-      const mStr = c.month || '';
-      const monthDueDate = mStr && dueStr ? `${mStr} (${dueStr})` : mStr || dueStr || '—';
-      return {
-        _date: c.dueDate ? new Date(c.dueDate).getTime() : 0,
-        type: 'Extra Challan',
-        challanNo: c.challanNo || '—',
-        monthDueDate,
-        baseAmountNum: base,
-        extraAmountNum: extra,
-        discountAmountNum: disc,
-        totalAmountNum: total,
-        paidAmountNum: paid,
-        remainingNum: remaining,
-        baseAmount: formatRs(base),
-        extraAmount: formatRs(extra),
-        discountAmount: formatRs(disc),
-        totalAmount: formatRs(total),
-        paidAmount: formatRs(paid),
-        remaining: formatRs(remaining),
-        remainingAmount: formatRs(remaining),
-        status: c.status || 'PENDING',
-      };
-    })
-    .sort((a, b) => a._date - b._date);
-
-  const boardingChallanRows = (hostelChallans || [])
-    .map((c) => {
-      const base = Number(c.hostelFee ?? c.amount ?? 0);
-      const headsTotal = (c.heads || []).reduce((sum, h) => sum + Number(h.amount || 0), 0);
-      const extra = headsTotal + Number(c.lateFeeFine || c.fineAmount || 0) + Number(c.arrearsAmount || 0);
-      const disc = Number(c.discount || 0);
-      const total = Number(c.totalAmount ?? (base + extra - disc));
-      const paid = Number(c.paidAmount || 0);
-      const remaining = Math.max(0, total - paid);
-      const dueStr = c.dueDate ? formatDate(c.dueDate) : '';
-      const mStr = c.month || '';
-      const monthDueDate = mStr && dueStr ? `${mStr} (${dueStr})` : mStr || dueStr || '—';
-      return {
-        _date: c.dueDate ? new Date(c.dueDate).getTime() : 0,
-        type: 'Boarding Challan',
-        challanNo: c.challanNo || c.challanNumber || '—',
-        monthDueDate,
-        baseAmountNum: base,
-        extraAmountNum: extra,
-        discountAmountNum: disc,
-        totalAmountNum: total,
-        paidAmountNum: paid,
-        remainingNum: remaining,
-        baseAmount: formatRs(base),
-        extraAmount: formatRs(extra),
-        discountAmount: formatRs(disc),
-        totalAmount: formatRs(total),
-        paidAmount: formatRs(paid),
-        remaining: formatRs(remaining),
-        remainingAmount: formatRs(remaining),
-        status: c.status || 'PENDING',
-      };
-    })
-    .sort((a, b) => a._date - b._date);
+    const total = Math.max(0, base + extra - disc);
+    feePaid += paid;
+    feeBalance += owed;
+    if (owed > 0 && st !== 'SUPERSEDED' && (st === 'OVERDUE' || (c.dueDate && new Date(c.dueDate) < today))) overdueCount += 1;
+    const dueStr = c.dueDate ? formatDate(c.dueDate) : '';
+    const mStr = c.month || '';
+    return {
+      _date: c.dueDate ? new Date(c.dueDate).getTime() : 0,
+      type,
+      challanNo: c.challanNo || c.challanNumber || '—',
+      monthDueDate: mStr && dueStr ? `${mStr} (${dueStr})` : mStr || dueStr || '—',
+      baseAmountNum: base,
+      extraAmountNum: extra,
+      discountAmountNum: disc,
+      totalAmountNum: total,
+      paidAmountNum: paid,
+      remainingNum: owed,
+      baseAmount: formatRs(base),
+      extraAmount: formatRs(extra),
+      discountAmount: formatRs(disc),
+      totalAmount: formatRs(total),
+      paidAmount: formatRs(paid),
+      remaining: formatRs(owed),
+      remainingAmount: formatRs(owed),
+      status: st === 'SUPERSEDED' ? 'CARRIED FORWARD' : st,
+    };
+  };
+  const byDue = (a, b) => a._date - b._date;
+  // Base = the challan's main charge (tuition / hostel fee; an extra challan's own heads); Extra = heads, fines, late fee
+  const feeChallanRows = feeChallans.map(c => challanRow(c, 'Fee Challan', feeLines, l => l.kind === 'TUITION')).filter(Boolean).sort(byDue);
+  const extraChallanRows = extraChallans.map(c => challanRow(c, 'Extra Challan', extraLines, l => l.kind !== 'LATE_FEE')).filter(Boolean).sort(byDue);
+  const boardingChallanRows = hostelChallans.map(c => challanRow(c, 'Boarding Challan', hostelLines, l => l.kind === 'HOSTEL_FEE')).filter(Boolean).sort(byDue);
 
   const combinedFeeRows = [...feeChallanRows, ...extraChallanRows, ...boardingChallanRows];
   const totalBase = combinedFeeRows.reduce((sum, r) => sum + r.baseAmountNum, 0);
@@ -878,76 +816,63 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
   const totalPaid = combinedFeeRows.reduce((sum, r) => sum + r.paidAmountNum, 0);
   const totalRemaining = combinedFeeRows.reduce((sum, r) => sum + r.remainingNum, 0);
 
-  // Student Installment Report rows (student decided fee schedule)
+  // Student Installment Report rows: the decided plan, with each generated instalment's own challan money
+  // (from the items, so arrears are never counted twice)
+  const instMoney = computeInstallmentMoney(student.installments || [], feeChallans, feeLines);
   let rawInstallments = Array.isArray(student.installments) && student.installments.length > 0 ? student.installments : [];
-  if (rawInstallments.length === 0 && Array.isArray(feeChallans) && feeChallans.length > 0) {
-    rawInstallments = feeChallans.map((c, idx) => ({
-      installmentNumber: c.installmentNumber || (idx + 1),
-      month: c.month || '—',
-      dueDate: c.dueDate,
-      amount: Number(c.basePayable ?? c.amount ?? 0),
-      paidAmount: Number(c.paidAmount || 0),
-      status: c.status || 'PENDING',
-      challanGenerated: true,
-      _matchedChallan: c,
-    }));
+  if (rawInstallments.length === 0 && feeChallanRows.length > 0) {
+    // No plan stored: one row per fee challan
+    rawInstallments = feeChallans
+      .filter(c => feeLines.get(String(c._id))?.origin !== 'error')
+      .map((c, idx) => {
+        const row = feeChallanRows.find(r => r.challanNo === (c.challanNo || '—'));
+        return {
+          installmentNumber: c.installmentNumber || (idx + 1),
+          month: c.month || '—',
+          dueDate: c.dueDate,
+          amount: Number(row?.baseAmountNum || 0),
+          _money: row ? { totalAmount: row.totalAmountNum, discount: row.discountAmountNum, paidAmount: row.paidAmountNum, pendingAmount: row.remainingNum, status: String(c.status || 'PENDING').toUpperCase() } : null,
+          _challanNo: c.challanNo,
+        };
+      });
   } else if (rawInstallments.length === 0 && Number(student.tuitionFee || 0) > 0) {
-    rawInstallments = [
-      {
-        installmentNumber: 1,
-        month: 'Admission Term',
-        dueDate: student.admissionDate || student.createdAt,
-        amount: Number(student.tuitionFee),
-        paidAmount: feePaid,
-        status: feePaid >= Number(student.tuitionFee) ? 'PAID' : feePaid > 0 ? 'PARTIAL' : 'PENDING',
-        challanGenerated: feeChallans.length > 0,
-      },
-    ];
+    rawInstallments = [{
+      installmentNumber: 1,
+      month: 'Admission Term',
+      dueDate: student.admissionDate || student.createdAt,
+      amount: Number(student.tuitionFee),
+    }];
   }
 
   const installmentRows = rawInstallments.map((inst, idx) => {
     const instNoNum = inst.installmentNumber || (idx + 1);
-    const tuitionFeeNum = Number(inst.amount ?? inst.basePayable ?? inst.totalAmount ?? 0);
-
-    const matchedChallan =
-      inst._matchedChallan ||
-      (feeChallans || []).find((c) => {
-        if (inst._id && c.installmentId && String(c.installmentId) === String(inst._id)) return true;
-        if (inst.installmentNumber != null && c.installmentNumber != null && Number(c.installmentNumber) === Number(inst.installmentNumber)) return true;
-        if (inst.month && c.month && String(inst.month).trim().toLowerCase() === String(c.month).trim().toLowerCase()) return true;
-        return false;
-      });
-
-    const isGen = Boolean(matchedChallan || inst.challanGenerated === true || inst.challanGenerated === 'true');
+    const tuitionFeeNum = Number(inst.amount ?? inst.basePayable ?? 0);
+    const money = inst._money || (inst._id ? instMoney.get(String(inst._id)) : null);
+    const matchedChallan = inst._challanNo
+      ? { challanNo: inst._challanNo }
+      : feeChallans.find(c => inst._id && installmentForChallan(student.installments || [], c)?._id && String(installmentForChallan(student.installments || [], c)._id) === String(inst._id) && String(c.status).toUpperCase() !== 'VOID');
+    const isGen = Boolean(money || matchedChallan || inst.challanGenerated === true || inst.challanGenerated === 'true');
     const challanStatus = matchedChallan?.challanNo
       ? `Generated (#${matchedChallan.challanNo})`
-      : isGen
-      ? 'Generated'
-      : 'Ungenerated';
+      : isGen ? 'Generated' : 'Ungenerated';
 
-    const paidNum = Number(matchedChallan ? matchedChallan.paidAmount : inst.paidAmount) || 0;
-    const rawDiscount = Number(matchedChallan ? (matchedChallan.discountAmount ?? matchedChallan.discount) : (inst.discountAmount ?? inst.discount)) || 0;
-    const rawStatus = (matchedChallan ? matchedChallan.status : inst.status) || 'PENDING';
-    const statusStr = String(rawStatus).toUpperCase();
-
-    let discountNum = 0;
-    if (student.isScholarship100 || inst.isScholarship100 || matchedChallan?.isScholarship100) {
-      discountNum = tuitionFeeNum;
-    } else if (rawDiscount > 0) {
-      discountNum = Math.min(tuitionFeeNum, rawDiscount);
-    } else if (['PAID', 'SETTLED'].includes(statusStr) && paidNum === 0 && tuitionFeeNum > 0) {
-      discountNum = tuitionFeeNum;
+    let discountNum;
+    let paidNum;
+    let remainingNum;
+    let st;
+    if (money) {
+      discountNum = Number(money.discount || 0);
+      paidNum = Number(money.paidAmount || 0);
+      remainingNum = Number(money.pendingAmount || 0);
+      st = money.status === 'SUPERSEDED' ? 'CARRIED FORWARD' : money.status;
+    } else {
+      // Not generated yet: the planned amount is still to come
+      const scholarship = Boolean(student.isScholarship100 || inst.isScholarship100);
+      discountNum = scholarship ? tuitionFeeNum : 0;
+      paidNum = 0;
+      remainingNum = Math.max(0, tuitionFeeNum - discountNum);
+      st = scholarship ? 'PAID' : 'PENDING';
     }
-
-    const remainingNum = Math.max(0, tuitionFeeNum - discountNum - paidNum);
-
-    const st = ['PAID', 'SETTLED'].includes(statusStr)
-      ? statusStr
-      : remainingNum === 0 && tuitionFeeNum > 0
-      ? 'PAID'
-      : paidNum > 0
-      ? 'PARTIAL'
-      : statusStr;
 
     return {
       installmentNo: `Inst #${instNoNum}`,
@@ -1036,7 +961,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
     {
       id: 'fee',
       area: 'Fee',
-      details: `Paid: ${formatRs(feePaid)} • Balance: ${formatRs(feeBalance)}${student.isScholarship100 ? ' • 100% Scholarship' : ''}`,
+      details: `Paid: ${formatRs(feePaid)} • Balance: ${formatRs(feeBalance)}${advanceCreditHeld > 0 ? ` • Advance credit (unused): ${formatRs(advanceCreditHeld)}` : ''}${unreadable.length > 0 ? ` • ${unreadable.length} challan(s) could not be read: ${unreadable.slice(0, 3).join(', ')}` : ''}${student.isScholarship100 ? ' • 100% Scholarship' : ''}`,
       statusUpdate: feeBalance > 0 ? (overdueCount > 0 ? `${overdueCount} overdue challan(s)` : 'Balance pending') : 'Cleared',
     },
     {

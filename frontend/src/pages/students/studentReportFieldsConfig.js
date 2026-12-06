@@ -179,7 +179,7 @@ export const REPORT_SECTIONS = [
         key: "feeSummary",
         label: "Financial Summary Totals",
         getValue: (d) =>
-          `Plan: PKR ${formatAmountSafe(d.totalPlanAmount)} | Paid: PKR ${formatAmountSafe(
+          `Plan: PKR ${formatAmountSafe(d.totalPlanAmount)} | Total: PKR ${formatAmountSafe(d.totalChallanAmount)} | Paid: PKR ${formatAmountSafe(
             d.totalPaidAmount
           )} | Dues: PKR ${formatAmountSafe(d.totalBalance)}`,
       },
@@ -338,6 +338,7 @@ export const exportStudentReportToExcel = ({
         "Billing Period / Month",
         "Due Date",
         "Plan Amount (PKR)",
+        "Total Amount (PKR)",
         "Paid Amount (PKR)",
         "Balance (PKR)",
         "Status",
@@ -348,6 +349,7 @@ export const exportStudentReportToExcel = ({
           inst.month,
           inst.dueDate,
           inst.planAmount,
+          inst.totalAmount,
           inst.paidAmount,
           inst.balance,
           inst.status,
@@ -358,12 +360,14 @@ export const exportStudentReportToExcel = ({
         "",
         "",
         data.totalPlanAmount,
+        data.totalChallanAmount,
         data.totalPaidAmount,
         data.totalBalance,
-        data.totalBalance === 0 && data.totalPlanAmount > 0 ? "ALL CLEARED" : "OUTSTANDING",
+        data.totalBalance === 0 && (data.totalPlanAmount > 0 || data.totalChallanAmount > 0) ? "ALL CLEARED" : "OUTSTANDING",
       ]);
     } else if (feeFields.feeSummary) {
       rows.push(["Total Plan Amount (PKR)", data.totalPlanAmount]);
+      rows.push(["Total Amount (PKR)", data.totalChallanAmount]);
       rows.push(["Total Paid Amount (PKR)", data.totalPaidAmount]);
       rows.push(["Total Balance (PKR)", data.totalBalance]);
     }

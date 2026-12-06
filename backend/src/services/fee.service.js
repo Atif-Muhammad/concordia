@@ -42,6 +42,7 @@ const {
 } = require('./reports/feeCalculations');
 const { toObjectIds, applyMultiIdFilter, applyMultiStringFilter } = require('../utils/filterHelpers');
 const feePayment = require('./fee.payment.service');
+const { syncStudentInstallments, syncStudentInstallmentsLater } = require('./fee.installments.sync');
 const extraPayment = require('./extra.payment.service');
 
 const getPreviousMonthInfo = (monthInput) => {
@@ -584,19 +585,7 @@ class FeeService {
             }
           }
         ).exec();
-        if (c.studentId) {
-          const sid = c.studentId._id || c.studentId;
-          Student.updateOne(
-            { _id: sid, 'installments.installmentNumber': c.installmentNumber },
-            {
-              $set: {
-                'installments.$.status': c.status,
-                'installments.$.pendingAmount': Math.max(0, netPayable - Number(c.paidAmount || 0)),
-                'installments.$.totalAmount': netPayable
-              }
-            }
-          ).exec();
-        }
+        if (c.studentId) syncStudentInstallmentsLater([c.studentId._id || c.studentId]);
       }
 
       if (!isPaymentFlowV2(c) && advanceApplied > 0 && (!c.status || c.status === 'PENDING')) {
@@ -605,13 +594,7 @@ class FeeService {
           { _id: c._id },
           { $set: { status: c.status } }
         ).exec();
-        if (c.studentId) {
-          const sid = c.studentId._id || c.studentId;
-          Student.updateOne(
-            { _id: sid, 'installments.installmentNumber': c.installmentNumber },
-            { $set: { 'installments.$.status': c.status, 'installments.$.paidAmount': advanceApplied } }
-          ).exec();
-        }
+        if (c.studentId) syncStudentInstallmentsLater([c.studentId._id || c.studentId]);
       }
 
       const directPaidAmount = Number(c.paidAmount || 0);
@@ -641,10 +624,7 @@ class FeeService {
             ).exec();
             if (c.studentId) {
               const sid = c.studentId._id || c.studentId;
-              Student.updateOne(
-                { _id: sid, 'installments.installmentNumber': c.installmentNumber },
-                { $set: { 'installments.$.status': 'SETTLED', 'installments.$.pendingAmount': 0 } }
-              ).exec();
+              syncStudentInstallmentsLater([sid]);
             }
             break;
           }
@@ -868,16 +848,7 @@ class FeeService {
       ).exec();
       if (c.studentId) {
         const sid = c.studentId._id || c.studentId;
-        Student.updateOne(
-          { _id: sid, 'installments.installmentNumber': c.installmentNumber },
-          {
-            $set: {
-              'installments.$.status': c.status,
-              'installments.$.pendingAmount': Math.max(0, netPayable - Number(c.paidAmount || 0)),
-              'installments.$.totalAmount': netPayable
-            }
-          }
-        ).exec();
+        syncStudentInstallmentsLater([sid]);
       }
     }
 
@@ -1267,17 +1238,7 @@ class FeeService {
     // Sync student installment if exists
     if (challan.studentId && challan.installmentNumber) {
       const sid = challan.studentId._id || challan.studentId;
-      await Student.updateOne(
-        { _id: sid, 'installments.installmentNumber': challan.installmentNumber },
-        {
-          $set: {
-            'installments.$.dueDate': challan.dueDate,
-            'installments.$.basePayable': challan.basePayable,
-            'installments.$.pendingAmount': Math.max(0, challan.netPayable - Number(challan.paidAmount || 0)),
-            'installments.$.totalAmount': challan.netPayable
-          }
-        }
-      ).exec();
+      await syncStudentInstallments([sid]);
     }
 
     // Cascade any changes to leading challans (arrears carried forward)
@@ -1372,15 +1333,7 @@ class FeeService {
 
         if (leader.studentId && leader.installmentNumber) {
           const sid = leader.studentId._id || leader.studentId;
-          await Student.updateOne(
-            { _id: sid, 'installments.installmentNumber': leader.installmentNumber },
-            {
-              $set: {
-                'installments.$.pendingAmount': Math.max(0, leader.netPayable - Number(leader.paidAmount || 0)),
-                'installments.$.totalAmount': leader.netPayable
-              }
-            }
-          ).exec();
+          await syncStudentInstallments([sid]);
         }
 
         nextLeader = leader;
@@ -1467,16 +1420,7 @@ class FeeService {
 
           if (c.studentId && c.installmentNumber) {
             const sid = c.studentId._id || c.studentId;
-            await Student.updateOne(
-              { _id: sid, 'installments.installmentNumber': c.installmentNumber },
-              {
-                $set: {
-                  'installments.$.status': c.status,
-                  'installments.$.pendingAmount': Math.max(0, c.netPayable - Number(c.paidAmount || 0)),
-                  'installments.$.totalAmount': c.netPayable
-                }
-              }
-            ).exec();
+            await syncStudentInstallments([sid]);
           }
 
           await this.cascadeArrearUpdatesToLeadingChallans(c);
@@ -1981,7 +1925,10 @@ class FeeService {
     // 4. Clean up any receipts created for this challan
     await FeePaymentReceipt.deleteMany({ challanId: id });
 
-    return FeeChallan.findByIdAndDelete(id);
+    const deleted = await FeeChallan.findByIdAndDelete(id);
+    // Instalments still backed by other challans take their money from those challans' items
+    if (challan.studentId) await syncStudentInstallments([challan.studentId]);
+    return deleted;
   }
 
   async recordPayment({ challanId, id, amount, paidDate, paidBy, paymentMode, remarks, walletId, useAdvanceCredit, receivedByName }, userId) {
@@ -3209,15 +3156,7 @@ class FeeService {
       );
 
       if (c.studentId && c.installmentNumber) {
-        await Student.updateOne(
-          { _id: c.studentId, 'installments.installmentNumber': c.installmentNumber },
-          {
-            $set: {
-              'installments.$.pendingAmount': Math.max(0, netPayable - paidAmount),
-              'installments.$.totalAmount': netPayable
-            }
-          }
-        );
+        await syncStudentInstallments([c.studentId]);
       }
 
       if (c.status === 'SUPERSEDED' && c.supersededBy) {
@@ -3256,15 +3195,7 @@ class FeeService {
             );
 
             if (downCh.studentId && downCh.installmentNumber) {
-              await Student.updateOne(
-                { _id: downCh.studentId, 'installments.installmentNumber': downCh.installmentNumber },
-                {
-                  $set: {
-                    'installments.$.pendingAmount': Math.max(0, newDownNetPayable - (Number(downCh.paidAmount) || 0)),
-                    'installments.$.totalAmount': newDownNetPayable
-                  }
-                }
-              );
+              await syncStudentInstallments([downCh.studentId]);
             }
           }
         }
@@ -3386,15 +3317,7 @@ class FeeService {
       );
 
       if (challan.installmentNumber) {
-        await Student.updateOne(
-          { _id: studentId, 'installments.installmentNumber': challan.installmentNumber },
-          {
-            $set: {
-              'installments.$.pendingAmount': Math.max(0, netPayable - paidAmount),
-              'installments.$.totalAmount': netPayable
-            }
-          }
-        );
+        await syncStudentInstallments([studentId]);
       }
 
       if (challan.status === 'SUPERSEDED' && challan.supersededBy && Math.abs(diff) > 0.01) {
@@ -3431,15 +3354,7 @@ class FeeService {
           );
 
           if (downCh.studentId && downCh.installmentNumber) {
-            await Student.updateOne(
-              { _id: downCh.studentId, 'installments.installmentNumber': downCh.installmentNumber },
-              {
-                $set: {
-                  'installments.$.pendingAmount': Math.max(0, newDownNetPayable - (Number(downCh.paidAmount) || 0)),
-                  'installments.$.totalAmount': newDownNetPayable
-                }
-              }
-            );
+            await syncStudentInstallments([downCh.studentId]);
           }
         }
       }
@@ -4663,6 +4578,7 @@ class FeeService {
           }
           await student.save({ session });
           await feePayment.initializeChallanV2(created._id, { session });
+          await syncStudentInstallments([student._id], { session });
           createdChallan = await FeeChallan.findById(created._id).session(session);
         });
         await this.syncStudentAdvanceBalance(student._id);
@@ -4982,16 +4898,7 @@ class FeeService {
         ).exec();
         if (c.studentId) {
           const sid = c.studentId._id || c.studentId;
-          Student.updateOne(
-            { _id: sid, 'installments.installmentNumber': c.installmentNumber },
-            {
-              $set: {
-                'installments.$.status': c.status,
-                'installments.$.pendingAmount': Math.max(0, netPayable - Number(c.paidAmount || 0)),
-                'installments.$.totalAmount': netPayable
-              }
-            }
-          ).exec();
+          syncStudentInstallmentsLater([sid]);
         }
       }
       const paidAmount = Number(c.paidAmount ?? 0);
@@ -5024,10 +4931,7 @@ class FeeService {
             ).exec();
             if (c.studentId) {
               const sid = c.studentId._id || c.studentId;
-              Student.updateOne(
-                { _id: sid, 'installments.installmentNumber': c.installmentNumber },
-                { $set: { 'installments.$.status': 'SETTLED', 'installments.$.pendingAmount': 0 } }
-              ).exec();
+              syncStudentInstallmentsLater([sid]);
             }
             break;
           }

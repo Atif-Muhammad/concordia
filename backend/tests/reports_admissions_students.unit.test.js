@@ -53,7 +53,14 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
     stubMethod(models.Section, 'find', () => makeChain(sections));
     stubMethod(models.User, 'findById', () => makeChain(userDoc || { _id: restrictedUser.id, role: 'STAFF', permissions: {} }));
     stubMethod(models.ActivityLog, 'create', () => Promise.resolve({}));
+    // Challan items (the 360 profile reads fee money from them); tests that need items stub FeeChallanLine again
+    stubMethod(models.FeeChallanLine, 'find', () => makeChain([]));
+    stubMethod(models.ExtraChallanLine, 'find', () => makeChain([]));
+    stubMethod(models.HostelChallanLine, 'find', () => makeChain([]));
+    stubMethod(models.FeeHead, 'find', () => makeChain([]));
   }
+
+  const line = (challanId, kind, billed, discount, paid) => ({ challanId, kind, billed, discount, paid });
 
   it('registers active admissions report keys without any campus field', () => {
     const expectedAdmissions = [
@@ -417,11 +424,13 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
         { status: 'HD', date: '2026-10-04' }, // excluded from denominator
       ])
     );
+    const ch1 = new mongoose.Types.ObjectId();
     stubMethod(models.FeeChallan, 'find', () =>
       makeChain([
-        { challanNo: 'CH-1', totalAmount: 10000, paidAmount: 6000, status: 'PARTIAL', dueDate: new Date() },
+        { _id: ch1, challanNo: 'CH-1', totalAmount: 10000, paidAmount: 6000, status: 'PARTIAL', dueDate: new Date() },
       ])
     );
+    stubMethod(models.FeeChallanLine, 'find', () => makeChain([line(ch1, 'TUITION', 10000, 0, 6000)]));
     stubMethod(models.ExtraChallan, 'find', () => makeChain([]));
     stubMethod(models.ExamResult, 'find', () =>
       makeChain([
@@ -514,6 +523,8 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
     const inst1Id = new mongoose.Types.ObjectId();
     const inst2Id = new mongoose.Types.ObjectId();
     const inst3Id = new mongoose.Types.ObjectId();
+    const ch101 = new mongoose.Types.ObjectId();
+    const ch102 = new mongoose.Types.ObjectId();
 
     const studentDoc = {
       _id: stuId,
@@ -569,7 +580,7 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
     stubMethod(models.FeeChallan, 'find', () =>
       makeChain([
         {
-          _id: new mongoose.Types.ObjectId(),
+          _id: ch101,
           installmentId: inst1Id,
           installmentNumber: 1,
           challanNo: 'CH-101',
@@ -583,7 +594,7 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
           dueDate: new Date('2026-09-10'),
         },
         {
-          _id: new mongoose.Types.ObjectId(),
+          _id: ch102,
           installmentId: inst2Id,
           installmentNumber: 2,
           challanNo: 'CH-102',
@@ -597,6 +608,9 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
           dueDate: new Date('2026-10-10'),
         },
       ])
+    );
+    stubMethod(models.FeeChallanLine, 'find', () =>
+      makeChain([line(ch101, 'TUITION', 30000, 0, 30000), line(ch102, 'TUITION', 30000, 1000, 10000), line(ch102, 'HEAD', 2000, 0, 0)])
     );
     stubMethod(models.ExtraChallan, 'find', () => makeChain([]));
     stubMethod(models.ExamResult, 'find', () => makeChain([]));
@@ -633,7 +647,8 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
     assert.strictEqual(instTable.rows[1].tuitionFee, 'Rs 30,000');
     assert.strictEqual(instTable.rows[1].discountAmount, 'Rs 1,000');
     assert.strictEqual(instTable.rows[1].paidAmount, 'Rs 10,000');
-    assert.strictEqual(instTable.rows[1].remaining, 'Rs 19,000');
+    // Owed on its own challan: tuition 30,000 + head 2,000 - discount 1,000 - paid 10,000
+    assert.strictEqual(instTable.rows[1].remaining, 'Rs 21,000');
     assert.strictEqual(instTable.rows[1].status, 'PARTIAL');
     assert.strictEqual(instTable.rows[1].challanStatus, 'Generated (#CH-102)');
 
@@ -650,7 +665,7 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
     assert.strictEqual(instTable.totalsRow.tuitionFee, 'Rs 90,000');
     assert.strictEqual(instTable.totalsRow.discountAmount, 'Rs 1,000');
     assert.strictEqual(instTable.totalsRow.paidAmount, 'Rs 40,000');
-    assert.strictEqual(instTable.totalsRow.remaining, 'Rs 49,000');
+    assert.strictEqual(instTable.totalsRow.remaining, 'Rs 51,000');
     assert.strictEqual(instTable.totalsRow.challanStatus, '2 gen / 1 ungen');
 
     // 3. Verify Fee History columns: Remaining is before Status
@@ -688,6 +703,7 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
     const stuId = new mongoose.Types.ObjectId();
     const inst1Id = new mongoose.Types.ObjectId();
     const inst2Id = new mongoose.Types.ObjectId();
+    const chS = new mongoose.Types.ObjectId();
 
     const studentDoc = {
       _id: stuId,
@@ -733,7 +749,7 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
     stubMethod(models.FeeChallan, 'find', () =>
       makeChain([
         {
-          _id: new mongoose.Types.ObjectId(),
+          _id: chS,
           installmentId: inst1Id,
           installmentNumber: 1,
           challanNo: '64117378',
@@ -748,6 +764,7 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
         },
       ])
     );
+    stubMethod(models.FeeChallanLine, 'find', () => makeChain([line(chS, 'TUITION', 20000, 20000, 0)]));
     stubMethod(models.ExtraChallan, 'find', () => makeChain([]));
     stubMethod(models.ExamResult, 'find', () => makeChain([]));
 

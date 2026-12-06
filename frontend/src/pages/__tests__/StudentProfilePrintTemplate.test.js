@@ -22,6 +22,35 @@ describe("StudentProfilePrintTemplate", () => {
   ];
 
   describe("resolveStudentProfileData", () => {
+    it("takes each installment's Total Amount and Balance from its challan, heads and late fee included", () => {
+      const student = {
+        _id: "stu-heads",
+        fName: "Sara",
+        lName: "Ali",
+        installments: [
+          // Challan: tuition 30,000 + heads 2,000 + late fee 500 - discount 1,000 = 31,500; paid 10,000
+          { _id: "i1", installmentNumber: 1, month: "Sep 2026", amount: 30000, challanGenerated: true, totalAmount: 31500, discountAmount: 1000, paidAmount: 10000, pendingAmount: 21500, status: "PARTIAL" },
+          // Carried into a newer challan, still owed on its own items
+          { _id: "i2", installmentNumber: 2, month: "Oct 2026", amount: 30000, challanGenerated: true, totalAmount: 30000, paidAmount: 0, pendingAmount: 30000, status: "SUPERSEDED" },
+          // Not generated yet
+          { _id: "i3", installmentNumber: 3, month: "Nov 2026", amount: 30000, challanGenerated: false, paidAmount: 0, status: "PENDING" },
+        ],
+      };
+      const resolved = resolveStudentProfileData({ student, feeChallans: [] });
+      expect(resolved.installments.map((i) => i.totalAmount)).toEqual([31500, 30000, 30000]);
+      expect(resolved.installments.map((i) => i.balance)).toEqual([21500, 30000, 30000]);
+      expect(resolved.installments.map((i) => i.status)).toEqual(["PARTIAL", "CARRIED FORWARD", "PENDING"]);
+      expect(resolved.totalPlanAmount).toBe(90000);
+      expect(resolved.totalChallanAmount).toBe(91500);
+      expect(resolved.totalPaidAmount).toBe(10000);
+      expect(resolved.totalBalance).toBe(81500);
+
+      const html = generateStudentProfilePrintHtml({ student });
+      expect(html).toContain(">Total Amount<");
+      expect(html).toContain("PKR 31,500");
+      expect(html).toContain("PKR 21,500");
+    });
+
     it("correctly resolves names, academic hierarchy, documents, and installments", () => {
       const student = {
         _id: "stu-123",

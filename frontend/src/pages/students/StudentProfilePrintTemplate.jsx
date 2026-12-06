@@ -254,8 +254,29 @@ export const resolveStudentProfileData = ({
       const planAmount = Number(
         inst.basePayable ?? inst.amount ?? matchingChallan?.totalAmount ?? matchingChallan?.amount ?? 0
       );
-      const paidAmount = Number(inst.paidAmount ?? matchingChallan?.paidAmount ?? 0);
-      const balance = Math.max(0, planAmount - paidAmount);
+      // The installment's challan money. Installment records are kept in step with the challan items on the server:
+      // totalAmount = the challan's own charges (tuition + heads + late fee + fines - discount; never arrears),
+      // paidAmount = paid into those charges, pendingAmount = what they still owe.
+      const generated = Boolean(inst.challanGenerated) || Boolean(matchingChallan);
+      const fromItems = Boolean(inst.challanGenerated) && inst.totalAmount != null;
+      let totalAmount;
+      let paidAmount;
+      let balance;
+      if (fromItems) {
+        totalAmount = Number(inst.totalAmount) || 0;
+        paidAmount = Number(inst.paidAmount) || 0;
+        balance = inst.pendingAmount != null ? Number(inst.pendingAmount) || 0 : Math.max(0, totalAmount - paidAmount);
+      } else if (matchingChallan) {
+        // Older record: the challan's total without the arrears carried into it from earlier challans
+        totalAmount = Math.max(0, Number(matchingChallan.totalAmount ?? planAmount) - Number(matchingChallan.arrearsAmount || 0));
+        paidAmount = Number(inst.paidAmount ?? matchingChallan.paidAmount ?? 0);
+        balance = Math.max(0, totalAmount - paidAmount);
+      } else {
+        // No challan yet: the planned amount is still to come
+        totalAmount = Math.max(0, planAmount - Number(inst.discountAmount || 0));
+        paidAmount = Number(inst.paidAmount || 0);
+        balance = Math.max(0, totalAmount - paidAmount);
+      }
 
       const rawStatus = (
         inst.status ||
@@ -263,13 +284,22 @@ export const resolveStudentProfileData = ({
         "PENDING"
       ).toUpperCase();
 
-      const isScholarship = Boolean(student.isScholarship100 || inst.discountAmount === planAmount || matchingChallan?.isScholarship100);
+      const isScholarship = Boolean(student.isScholarship100 || (planAmount > 0 && inst.discountAmount === planAmount) || matchingChallan?.isScholarship100);
+      // A 100% scholarship installment with no challan yet owes nothing
+      if (isScholarship && !generated) {
+        totalAmount = 0;
+        balance = 0;
+      }
       let finalStatus = "PENDING";
-      if (isScholarship || rawStatus === "PAID" || (planAmount > 0 && paidAmount >= planAmount)) {
+      if (rawStatus === "SUPERSEDED") {
+        finalStatus = balance > 0 ? "CARRIED FORWARD" : "PAID";
+      } else if (balance === 0 && (isScholarship || rawStatus === "PAID" || (totalAmount > 0 && paidAmount >= totalAmount))) {
         finalStatus = isScholarship ? "100% SCHOLARSHIP" : "PAID";
       } else if (rawStatus === "SETTLED") {
         finalStatus = "SETTLED";
-      } else if (rawStatus === "PARTIAL" || (paidAmount > 0 && paidAmount < planAmount)) {
+      } else if (paidAmount > 0 && balance > 0) {
+        finalStatus = "PARTIAL";
+      } else if (rawStatus === "PARTIAL") {
         finalStatus = "PARTIAL";
       } else {
         finalStatus = "PENDING";
@@ -290,17 +320,18 @@ export const resolveStudentProfileData = ({
         month: monthLabel || `Installment #${instNumber}`,
         dueDate: formatDateSafe(inst.dueDate),
         planAmount,
-        paidAmount: isScholarship ? planAmount : paidAmount,
-        balance: isScholarship ? 0 : balance,
+        totalAmount,
+        paidAmount,
+        balance,
         status: finalStatus,
       };
     })
     .sort((a, b) => a.installmentNumber - b.installmentNumber);
 
-  const isScholarshipStudent = Boolean(student.isScholarship100);
   const totalPlanAmount = installments.reduce((sum, i) => sum + i.planAmount, 0);
-  const totalPaidAmount = isScholarshipStudent ? totalPlanAmount : installments.reduce((sum, i) => sum + i.paidAmount, 0);
-  const totalBalance = isScholarshipStudent ? 0 : Math.max(0, totalPlanAmount - totalPaidAmount);
+  const totalChallanAmount = installments.reduce((sum, i) => sum + i.totalAmount, 0);
+  const totalPaidAmount = installments.reduce((sum, i) => sum + i.paidAmount, 0);
+  const totalBalance = installments.reduce((sum, i) => sum + i.balance, 0);
 
   return {
     studentId,
@@ -330,6 +361,7 @@ export const resolveStudentProfileData = ({
     docsList,
     installments,
     totalPlanAmount,
+    totalChallanAmount,
     totalPaidAmount,
     totalBalance,
   };
@@ -917,6 +949,10 @@ export const generateStudentProfileFormBodyHtml = ({
                     statusBadge = `<span class="status-badge status-paid">PAID</span>`;
                   } else if (inst.status === "SETTLED") {
                     statusBadge = `<span class="status-badge status-settled">SETTLED</span>`;
+                  } else if (inst.status === "100% SCHOLARSHIP") {
+                    statusBadge = `<span class="status-badge status-paid">100% SCHOLARSHIP</span>`;
+                  } else if (inst.status === "CARRIED FORWARD") {
+                    statusBadge = `<span class="status-badge status-partial">CARRIED FWD</span>`;
                   } else if (inst.status === "PARTIAL") {
                     statusBadge = `<span class="status-badge status-partial">PARTIAL</span>`;
                   } else {
@@ -928,6 +964,7 @@ export const generateStudentProfileFormBodyHtml = ({
                     <td style="font-weight: 600;">${inst.month}</td>
                     <td style="text-align: center; width: 95px; color: #334155;">${inst.dueDate}</td>
                     <td style="text-align: right; font-family: monospace; font-weight: 700;">PKR ${formatAmountSafe(inst.planAmount)}</td>
+                    <td style="text-align: right; font-family: monospace; font-weight: 700;">PKR ${formatAmountSafe(inst.totalAmount)}</td>
                     <td style="text-align: right; font-family: monospace; font-weight: 600;">PKR ${formatAmountSafe(inst.paidAmount)}</td>
                     <td style="text-align: right; font-family: monospace; font-weight: 600;">PKR ${formatAmountSafe(inst.balance)}</td>
                     <td style="text-align: center; width: 90px;">${statusBadge}</td>
@@ -937,7 +974,7 @@ export const generateStudentProfileFormBodyHtml = ({
                 .join("")
             : `
               <tr>
-                <td colspan="7" style="text-align: center; padding: 14px; color: #64748b;">
+                <td colspan="8" style="text-align: center; padding: 14px; color: #64748b;">
                   No structured fee installment plan configured for this student.
                 </td>
               </tr>
@@ -956,13 +993,16 @@ export const generateStudentProfileFormBodyHtml = ({
                 PKR ${formatAmountSafe(data.totalPlanAmount)}
               </td>
               <td style="text-align: right; font-family: monospace; font-weight: 800;">
+                PKR ${formatAmountSafe(data.totalChallanAmount)}
+              </td>
+              <td style="text-align: right; font-family: monospace; font-weight: 800;">
                 PKR ${formatAmountSafe(data.totalPaidAmount)}
               </td>
               <td style="text-align: right; font-family: monospace; font-weight: 800;">
                 PKR ${formatAmountSafe(data.totalBalance)}
               </td>
               <td style="text-align: center; font-size: 8.5px; font-weight: 700;">
-                ${data.totalBalance === 0 && data.totalPlanAmount > 0 ? "ALL CLEARED" : "OUTSTANDING"}
+                ${data.totalBalance === 0 && (data.totalPlanAmount > 0 || data.totalChallanAmount > 0) ? "ALL CLEARED" : "OUTSTANDING"}
               </td>
             </tr>
           </tfoot>
@@ -978,6 +1018,7 @@ export const generateStudentProfileFormBodyHtml = ({
               <th>Billing Period / Month</th>
               <th style="width: 95px; text-align: center;">Due Date</th>
               <th style="text-align: right; width: 100px;">Plan Amount</th>
+              <th style="text-align: right; width: 100px;" title="The installment challan total: tuition, heads, late fee and fines, less discount (arrears from earlier challans not included)">Total Amount</th>
               <th style="text-align: right; width: 100px;">Paid Amount</th>
               <th style="text-align: right; width: 100px;">Balance</th>
               <th style="width: 90px; text-align: center;">Status</th>

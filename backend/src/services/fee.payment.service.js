@@ -583,6 +583,7 @@ const mongoose = require('mongoose');
 // Lazy model access: models/index.js is only required when the writer runs, so the
 // pure planner above stays importable without a database (unit tests).
 const models = () => require('../models');
+const { syncStudentInstallments } = require('./fee.installments.sync');
 
 let transactionsSupported; // cached: true / false once checked
 
@@ -889,47 +890,14 @@ async function writePayment({ request, settings, now, permitted, reqUser, userNa
     if (res.matchedCount !== 1) throw new PaymentError('CONFLICT', `Challan ${oc.challanNo} was changed while saving. Please reload and try again.`, 409);
   }
 
-  // 7. Student: instalment records (for existing screens) and advance balance
+  // 7. Student: instalment records (from the challan items, each rupee on one instalment) and advance balance
   if (student) {
-    const set = {};
-    const arrayFilters = [];
-    const instFor = (c) => (student.installments || []).find(i =>
-      (c.installmentId && String(i._id) === String(c.installmentId)) ||
-      (!c.installmentId && c.installmentNumber && i.installmentNumber === c.installmentNumber));
-    const rootInst = instFor(root);
-    if (rootInst) {
-      const lg = plan.root.legacy;
-      const paid = Number(rootInst.paidAmount || 0) + plan.cash + plan.advanceUsed;
-      set['installments.$[r].paidAmount'] = paid;
-      set['installments.$[r].status'] = plan.root.status;
-      set['installments.$[r].pendingAmount'] = Math.max(0, lg.netPayable - lg.paidAmount);
-      if (plan.discount.amount > 0) {
-        set['installments.$[r].discount'] = lg.discountAmount;
-        set['installments.$[r].discountAmount'] = lg.discountAmount;
-      }
-      arrayFilters.push({ 'r._id': rootInst._id });
-    }
-    plan.olderChallans.forEach((o, i) => {
-      const oc = olderDocs.find(x => String(x.challan._id) === o.challanId)?.challan;
-      const inst = oc && instFor(oc);
-      if (!inst) return;
-      const key = `o${i}`;
-      if (o.status === 'SETTLED') {
-        set[`installments.$[${key}].status`] = 'SETTLED';
-        set[`installments.$[${key}].pendingAmount`] = 0;
-      } else {
-        const paid = Number(inst.paidAmount || 0) + o.allocated;
-        set[`installments.$[${key}].paidAmount`] = paid;
-        set[`installments.$[${key}].pendingAmount`] = Math.max(0, Number(inst.amount || 0) - paid);
-      }
-      arrayFilters.push({ [`${key}._id`]: inst._id });
-    });
+    await syncStudentInstallments([studentId], { session });
     const credit = await StudentCreditLedger.aggregate([
       { $match: { studentId: new mongoose.Types.ObjectId(String(studentId)), status: 'AVAILABLE' } },
       { $group: { _id: null, total: { $sum: '$remainingAmount' } } },
     ]).session(session);
-    set.advanceBalance = Math.max(0, credit[0]?.total || 0);
-    await Student.updateOne({ _id: studentId }, { $set: set }, { session, arrayFilters });
+    await Student.updateOne({ _id: studentId }, { $set: { advanceBalance: Math.max(0, credit[0]?.total || 0) } }, { session });
   }
 
   // 8. Legacy receipts (existing receipt screens and reports read these)
@@ -1147,42 +1115,13 @@ async function writeReversal({ paymentId, reason, reqUser, userName, now, sessio
     await FeePaymentReceipt.updateMany({ _id: { $in: receiptIds } }, { $set: { status: 'VOID', voidedAt: now, voidReason: plan.reason } }, { session });
   }
 
-  // 7. Student instalments and advance balance
-  const student = await Student.findById(payment.studentId).select('installments').session(session).lean();
-  if (student) {
-    const set = {};
-    const arrayFilters = [];
-    const instFor = (c) => (student.installments || []).find(i =>
-      (c.installmentId && String(i._id) === String(c.installmentId)) ||
-      (!c.installmentId && c.installmentNumber && i.installmentNumber === c.installmentNumber));
-    const rootInst = instFor(root);
-    if (rootInst) {
-      const lg = plan.root.legacy;
-      set['installments.$[r].paidAmount'] = Math.max(0, Number(rootInst.paidAmount || 0) - plan.cash - plan.advanceUsed);
-      set['installments.$[r].status'] = plan.root.status;
-      set['installments.$[r].pendingAmount'] = Math.max(0, lg.netPayable - lg.paidAmount);
-      if (Number(payment.discount?.amount || 0) > 0) {
-        set['installments.$[r].discount'] = lg.discountAmount;
-        set['installments.$[r].discountAmount'] = lg.discountAmount;
-      }
-      arrayFilters.push({ 'r._id': rootInst._id });
-    }
-    plan.olderChallans.forEach((o, i) => {
-      const oc = olderChallans.find(c => String(c._id) === o.challanId);
-      const inst = oc && instFor(oc);
-      if (!inst) return;
-      const k = `o${i}`;
-      set[`installments.$[${k}].status`] = o.status;
-      set[`installments.$[${k}].pendingAmount`] = o.lines.reduce((t, l) => t + pendingOf(l), 0);
-      arrayFilters.push({ [`${k}._id`]: inst._id });
-    });
-    const credit = await StudentCreditLedger.aggregate([
-      { $match: { studentId: new mongoose.Types.ObjectId(String(payment.studentId)), status: 'AVAILABLE' } },
-      { $group: { _id: null, total: { $sum: '$remainingAmount' } } },
-    ]).session(session);
-    set.advanceBalance = Math.max(0, credit[0]?.total || 0);
-    await Student.updateOne({ _id: payment.studentId }, { $set: set }, { session, arrayFilters });
-  }
+  // 7. Student instalments (from the challan items) and advance balance
+  await syncStudentInstallments([payment.studentId], { session });
+  const credit = await StudentCreditLedger.aggregate([
+    { $match: { studentId: new mongoose.Types.ObjectId(String(payment.studentId)), status: 'AVAILABLE' } },
+    { $group: { _id: null, total: { $sum: '$remainingAmount' } } },
+  ]).session(session);
+  await Student.updateOne({ _id: payment.studentId }, { $set: { advanceBalance: Math.max(0, credit[0]?.total || 0) } }, { session });
 
   // 8. The payment itself: REVERSED with who / why / when (all other fields stay as posted)
   payment.status = 'REVERSED';
@@ -1291,13 +1230,7 @@ async function refreshLateFeeV2(challanId, { now = new Date() } = {}) {
     const res = await FeeChallan.updateOne({ _id: root._id, updatedAt: root.updatedAt }, { $set: legacy }, { session });
     if (res.matchedCount !== 1) return;
 
-    if (root.installmentId) {
-      await Student.updateOne(
-        { _id: root.studentId },
-        { $set: { 'installments.$[r].status': status, 'installments.$[r].pendingAmount': Math.max(0, legacy.netPayable - legacy.paidAmount), 'installments.$[r].totalAmount': legacy.netPayable } },
-        { session, arrayFilters: [{ 'r._id': root.installmentId }] }
-      );
-    }
+    await syncStudentInstallments([root.studentId], { session });
     changed = fee;
   });
   return changed;
@@ -1599,19 +1532,9 @@ async function editChallan(challanId, data = {}, reqUser = null, options = {}) {
     }
 
     if (root.installmentId) {
-      await Student.updateOne(
-        { _id: root.studentId },
-        { $set: {
-          'installments.$[r].status': plan.status,
-          'installments.$[r].pendingAmount': Math.max(0, legacy.netPayable - legacy.paidAmount),
-          'installments.$[r].totalAmount': legacy.netPayable,
-          'installments.$[r].dueDate': dueDate,
-          'installments.$[r].discount': legacy.discountAmount,
-          'installments.$[r].discountAmount': legacy.discountAmount,
-        } },
-        { session, arrayFilters: [{ 'r._id': root.installmentId }] }
-      );
+      await Student.updateOne({ _id: root.studentId }, { $set: { 'installments.$[r].dueDate': dueDate } }, { session, arrayFilters: [{ 'r._id': root.installmentId }] });
     }
+    await syncStudentInstallments([root.studentId], { session });
     out = await FeeChallan.findById(root._id).session(session).lean();
   });
   return out;

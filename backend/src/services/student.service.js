@@ -28,6 +28,16 @@ const {
   buildStudentSearchCondition,
 } = require('../utils/studentSearch');
 
+/**
+ * What an instalment still owes: for one with a challan, what its own challan items still owe (kept by
+ * fee.installments.sync.js); for one not yet generated, its planned amount less anything recorded on it.
+ */
+function installmentBalance(inst) {
+  if (inst.challanGenerated && inst.pendingAmount != null) return Math.max(0, Number(inst.pendingAmount) || 0);
+  if (inst.challanGenerated && inst.totalAmount != null) return Math.max(0, Number(inst.totalAmount) - Number(inst.paidAmount || 0));
+  return Math.max(0, Number(inst.basePayable || inst.amount || 0) - Number(inst.paidAmount || 0));
+}
+
 function getPrefix(pPrefix, cPrefix) {
   const p = (pPrefix || '').trim();
   const c = (cPrefix || '').trim();
@@ -351,14 +361,14 @@ class StudentService {
     let outstandingAmount = 0;
     const studentClassIdStr = (student.classId?._id || student.classId || '').toString();
 
+    // Each instalment holds its own charges only (see fee.installments.sync.js), so a carried-forward
+    // (SUPERSEDED) instalment still counts: its unpaid items are the arrears on the newer challan
     const pendingInstallments = (student.installments || []).filter((inst) => {
       const instClassIdStr = (inst.classId?._id || inst.classId || '').toString();
       if (instClassIdStr && instClassIdStr !== studentClassIdStr) return false;
       const st = String(inst.status || '').toUpperCase();
-      if (['SUPERSEDED', 'SETTLED', 'VOID', 'PAID'].includes(st)) return false;
-      const due = Number(inst.totalAmount || inst.amount || inst.basePayable || 0);
-      const paid = Number(inst.paidAmount || 0);
-      return (due - paid) > 0;
+      if (['SETTLED', 'VOID', 'PAID'].includes(st)) return false;
+      return installmentBalance(inst) > 0;
     });
 
     const pendingChallans = await FeeChallan.find({
@@ -366,12 +376,7 @@ class StudentService {
       status: { $in: ['PENDING', 'PARTIAL', 'OVERDUE'] }
     }).lean();
 
-    outstandingAmount = pendingInstallments.reduce((sum, inst) => {
-      const due = inst.challanGenerated && inst.totalAmount !== undefined
-        ? Math.max(0, Number(inst.totalAmount) - Number(inst.paidAmount || 0))
-        : Math.max(0, Number(inst.basePayable || inst.amount || 0) - Number(inst.paidAmount || 0));
-      return sum + due;
-    }, 0);
+    outstandingAmount = pendingInstallments.reduce((sum, inst) => sum + installmentBalance(inst), 0);
 
     if (outstandingAmount === 0 && pendingChallans.length > 0) {
       outstandingAmount = pendingChallans.reduce((sum, ch) => {
@@ -395,9 +400,7 @@ class StudentService {
             ? pendingInstallments.map((inst) => ({
                 installmentNumber: inst.installmentNumber,
                 month: inst.month,
-                balance: inst.challanGenerated && inst.totalAmount !== undefined
-                  ? Math.max(0, Number(inst.totalAmount) - Number(inst.paidAmount || 0))
-                  : Math.max(0, Number(inst.basePayable || inst.amount || 0) - Number(inst.paidAmount || 0)),
+                balance: installmentBalance(inst),
                 status: inst.status,
               }))
             : pendingChallans.map((ch) => ({
@@ -765,10 +768,8 @@ class StudentService {
     // Check for remaining arrears before allowing passout
     const unpaidInstallments = (student.installments || []).filter((inst) => {
       const st = String(inst.status || '').toUpperCase();
-      if (['SUPERSEDED', 'SETTLED', 'VOID', 'PAID'].includes(st)) return false;
-      const due = Number(inst.totalAmount || inst.amount || inst.basePayable || 0);
-      const paid = Number(inst.paidAmount || 0);
-      return (due - paid) > 0;
+      if (['SETTLED', 'VOID', 'PAID'].includes(st)) return false;
+      return installmentBalance(inst) > 0;
     });
 
     const pendingChallans = await FeeChallan.find({
@@ -776,11 +777,7 @@ class StudentService {
       status: { $in: ['PENDING', 'PARTIAL', 'OVERDUE'] }
     }).lean();
 
-    let totalOutstanding = unpaidInstallments.reduce((sum, inst) => {
-      const due = Number(inst.totalAmount || inst.amount || inst.basePayable || 0);
-      const paid = Number(inst.paidAmount || 0);
-      return sum + Math.max(0, due - paid);
-    }, 0);
+    let totalOutstanding = unpaidInstallments.reduce((sum, inst) => sum + installmentBalance(inst), 0);
 
     if (totalOutstanding === 0 && pendingChallans.length > 0) {
       totalOutstanding = pendingChallans.reduce((sum, ch) => {

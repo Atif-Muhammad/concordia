@@ -11,16 +11,14 @@ const {
   Section,
   Staff,
   TeacherMapping,
-  Attendance,
-  Leave,
+  User,
   ActivityLog,
 } = require('../../models');
-const { ACTIVE_STUDENT_FILTER, isStudentActive } = require('../../utils/studentStatus');
+const { ACTIVE_STUDENT_FILTER } = require('../../utils/studentStatus');
 const {
   parseMulti,
   toObjectIds,
   applyMultiIdFilter,
-  applyMultiStringFilter,
   matchesMultiValue,
   parseBooleanFlag,
   resolveSession,
@@ -30,6 +28,9 @@ const {
   formatDate,
   fullName,
 } = require('./reportHelpers');
+const examinationService = require('../examination.service');
+const { enrolledSet } = require('../studentSubjects');
+const { hasPermission } = require('../../middlewares/rbac');
 
 // ---------------------------------------------------------------------------
 // Shared Grade Scheme Helpers (ponytail: single canonical boundary resolver)
@@ -183,37 +184,6 @@ async function fetchMatchingExams(query = {}) {
     .lean();
 }
 
-async function fetchActiveCohortStudents(query = {}, exams = []) {
-  const studentFilter = { ...ACTIVE_STUDENT_FILTER };
-  if (query.studentId && mongoose.Types.ObjectId.isValid(query.studentId)) {
-    studentFilter._id = new mongoose.Types.ObjectId(query.studentId);
-  } else {
-    applyMultiIdFilter(studentFilter, 'programId', query.programId);
-    applyMultiIdFilter(studentFilter, 'classId', query.classId);
-    applyMultiIdFilter(studentFilter, 'sectionId', query.sectionId);
-    applyMultiStringFilter(studentFilter, 'gender', query.gender, { caseInsensitive: true });
-    if (!query.programId && !query.classId && exams.length > 0) {
-      const pairs = [];
-      const seen = new Set();
-      exams.forEach(ex => {
-        const pId = extractId(ex.programId);
-        const cId = extractId(ex.classId);
-        if (pId && cId && !seen.has(`${pId}_${cId}`)) {
-          seen.add(`${pId}_${cId}`);
-          pairs.push({ programId: pId, classId: cId });
-        }
-      });
-      if (pairs.length > 0) studentFilter.$or = pairs;
-    }
-  }
-  return Student.find(studentFilter)
-    .populate('programId', 'name code')
-    .populate('classId', 'name allowSections')
-    .populate('sectionId', 'name')
-    .sort({ rollNumber: 1 })
-    .lean();
-}
-
 async function fetchExamMarks(examIds, { subjectIds = [], studentIds = [] } = {}) {
   if (!examIds || examIds.length === 0) return [];
   const filter = { examId: { $in: examIds } };
@@ -250,92 +220,6 @@ async function fetchExamMarks(examIds, { subjectIds = [], studentIds = [] } = {}
   });
 }
 
-function summarizeStudentMarksForExam(marks = [], passPct = 50) {
-  const nonExempt = marks.filter(m => !m.isExempt);
-  if (nonExempt.length === 0) {
-    return {
-      status: marks.length > 0 ? 'EXEMPT' : 'PENDING',
-      isAppeared: false,
-      isAbsent: false,
-      isWithheld: false,
-      isPass: false,
-      obtained: 0,
-      total: 0,
-      pct: 0,
-    };
-  }
-  const allAbsent = nonExempt.every(m => m.isAbsent);
-  if (allAbsent) {
-    return {
-      status: 'ABSENT',
-      isAppeared: false,
-      isAbsent: true,
-      isWithheld: false,
-      isPass: false,
-      obtained: 0,
-      total: 0,
-      pct: 0,
-    };
-  }
-  const anyWithheld = nonExempt.some(m => m.isWithheld);
-  const anyAbsent = nonExempt.some(m => m.isAbsent);
-  let obtained = 0;
-  let total = 0;
-  let failedSubjectsCount = 0;
-
-  nonExempt.forEach(m => {
-    const tot = Number(m.totalMarks || 100);
-    total += tot;
-    const obt = m.isAbsent ? 0 : Number(m.obtainedMarks || 0);
-    obtained += obt;
-
-    const passMarks = Math.round((tot * Number(passPct)) / 100);
-    const subPct = tot > 0 ? (obt / tot) * 100 : 0;
-    if (m.isAbsent || obt < passMarks || subPct < Number(passPct)) {
-      failedSubjectsCount++;
-    }
-  });
-
-  const pct = total > 0 ? (obtained / total) * 100 : 0;
-  const isPass = !anyWithheld && pct >= passPct && failedSubjectsCount === 0;
-
-  return {
-    status: anyWithheld ? 'WITHHELD' : (isPass ? 'PASSED' : 'FAILED'),
-    isAppeared: true,
-    isAbsent: false,
-    anyAbsent,
-    isWithheld: anyWithheld,
-    isPass,
-    failedSubjectsCount,
-    obtained,
-    total,
-    pct,
-  };
-}
-
-function sortMeritRows(list, tieBreakRule = 'HIGHEST_PERCENTAGE') {
-  return [...list].sort((a, b) => {
-    if (Math.abs(b.pct - a.pct) > 1e-6) return b.pct - a.pct;
-    if (tieBreakRule === 'EARLIER_ROLL') {
-      return String(a.rollNumber || '').localeCompare(String(b.rollNumber || ''), undefined, {
-        numeric: true,
-        sensitivity: 'base',
-      });
-    }
-    if (tieBreakRule === 'HIGHER_CORE_MARKS' && (b.coreMarks ?? b.obtained) !== (a.coreMarks ?? a.obtained)) {
-      return (b.coreMarks ?? b.obtained) - (a.coreMarks ?? a.obtained);
-    }
-    if (b.obtained !== a.obtained) return b.obtained - a.obtained;
-    if (a.absenteesCount !== undefined && b.absenteesCount !== undefined && a.absenteesCount !== b.absenteesCount) {
-      return a.absenteesCount - b.absenteesCount;
-    }
-    return String(a.rollNumber || '').localeCompare(String(b.rollNumber || ''), undefined, {
-      numeric: true,
-      sensitivity: 'base',
-    });
-  });
-}
-
 function buildSelectedFilters({ exam, query = {}, scheme = null, extra = [] }) {
   const filters = [];
   if (exam) {
@@ -355,162 +239,274 @@ function buildSelectedFilters({ exam, query = {}, scheme = null, extra = [] }) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Page 19 — Institutional Examination Analysis
+// Exam outcomes shared by Institutional Analysis and the Class Result Gazette.
+// Every pass / fail, grade and percentage comes from examinationService.evaluateStudentMarks with the exam's
+// grade scheme from Grading Setup (resolveGradeSchemeForExam) — the same rules official results use. There is
+// no fallback scheme: an exam whose program level has no scheme stops the report with a clear message.
+// ---------------------------------------------------------------------------
+
+const isAllValue = (v) => !v || /^(all|\*|__all__)$/i.test(String(v).trim());
+
+/** The exam's grade scheme from Grading Setup; stops the report when its level has none (no fallback). */
+async function requireGradeScheme(exam) {
+  const scheme = await examinationService.resolveGradeSchemeForExam(exam);
+  if (scheme) return scheme;
+  const err = new Error(`No grading scheme is set up for the ${exam.programId?.level || exam.programId?.name || 'this'} level. Add it in Examination > Grading Setup.`);
+  err.statusCode = 400;
+  throw err;
+}
+
+/** Exams matching session / exam name(s) / program(s) / class(es) / exam id(s). */
+async function findExamsForQuery(query = {}) {
+  const filter = {};
+  if (!isAllValue(query.examId)) applyMultiIdFilter(filter, '_id', query.examId);
+  if (!isAllValue(query.sessionId) && mongoose.Types.ObjectId.isValid(query.sessionId)) {
+    filter.sessionId = new mongoose.Types.ObjectId(query.sessionId);
+  }
+  // "Exam & Program" choice: "<exam name>||<programId>" (all classes of that program that sat the exam)
+  const [pickedName, pickedProgram] = isAllValue(query.examProgram) ? [] : String(query.examProgram).split('||');
+  const names = [pickedName, ...parseMulti(query.examName)].filter(n => !isAllValue(n));
+  if (names.length > 0) filter.examName = { $in: names };
+  applyMultiIdFilter(filter, 'programId', pickedProgram || query.programId);
+  applyMultiIdFilter(filter, 'classId', query.classId);
+  return Exam.find(filter)
+    .populate('programId', 'name code level')
+    .populate('classId', 'name')
+    .populate('sessionId', 'name')
+    .populate('schedule.subjectId', 'name code')
+    .sort({ startDate: -1, createdAt: -1 })
+    .lean();
+}
+
+/**
+ * One entry per student per exam, for the same students official results cover: active students of the exam's
+ * program and class, plus active students who have marks in the exam (e.g. promoted since). Inactive students
+ * (struck off, expelled, passed out...) are left out, as in official results.
+ * status: NOT_ENTERED (no marks yet) | ABSENT (absent in every subject) | PASS | FAIL
+ */
+async function loadExamOutcomes(exams, { sectionIds = [] } = {}) {
+  if (exams.length === 0) return [];
+  const schemes = new Map();
+  for (const ex of exams) schemes.set(String(ex._id), await requireGradeScheme(ex));
+
+  const examIds = exams.map(e => e._id);
+  const marks = await ExamMarks.find({ examId: { $in: examIds } }).lean();
+  const marksByExamStudent = new Map();
+  for (const m of marks) {
+    const key = `${extractId(m.examId)}_${extractId(m.studentId)}`;
+    if (!marksByExamStudent.has(key)) marksByExamStudent.set(key, []);
+    marksByExamStudent.get(key).push(m);
+  }
+  const markStudentIds = [...new Set(marks.map(m => extractId(m.studentId)))];
+  const students = await Student.find({
+    $and: [
+      ACTIVE_STUDENT_FILTER,
+      {
+        $or: [
+          ...exams.map(ex => ({ programId: extractId(ex.programId), classId: extractId(ex.classId) })),
+          { _id: { $in: markStudentIds } },
+        ],
+      },
+    ],
+  })
+    .populate('programId', 'name code')
+    .populate('classId', 'name')
+    .populate('sectionId', 'name')
+    .sort({ rollNumber: 1 })
+    .lean();
+
+  const wantedSections = new Set(sectionIds.map(String));
+  const out = [];
+  for (const ex of exams) {
+    const exId = String(ex._id);
+    const scheme = schemes.get(exId);
+    const level = ex.programId?.level || scheme?.level || null;
+    for (const st of students) {
+      const sId = String(st._id);
+      const inClass = extractId(st.programId) === extractId(ex.programId) && extractId(st.classId) === extractId(ex.classId);
+      const rawMarks = marksByExamStudent.get(`${exId}_${sId}`) || [];
+      if (!inClass && rawMarks.length === 0) continue;
+      // Only the subjects the student takes in this class count (no list for the class stops the report)
+      const taken = enrolledSet(st, ex.classId);
+      const stMarks = rawMarks.filter(m => taken.has(extractId(m.subjectId)));
+      if (!inClass && stMarks.length === 0) continue;
+      // The section the student sat the exam in (from the marks), else their current section
+      const sectionId = extractId(stMarks.find(m => m.sectionId)?.sectionId) || extractId(st.sectionId);
+      if (wantedSections.size > 0 && !wantedSections.has(sectionId)) continue;
+      let status = 'NOT_ENTERED';
+      let result = null;
+      if (stMarks.length > 0 && stMarks.every(m => m.isAbsent)) status = 'ABSENT';
+      else if (stMarks.length > 0) {
+        result = examinationService.evaluateStudentMarks(stMarks, ex, scheme, level);
+        status = result.isPass ? 'PASS' : 'FAIL';
+      }
+      out.push({ exam: ex, scheme, student: st, sectionId, marks: stMarks, taken, status, result });
+    }
+  }
+  return out;
+}
+
+// Absent students fail (official results grade them F), so "Failed" includes them
+const RESULT_STATUS_MAP = { PASSED: ['PASS'], FAILED: ['FAIL', 'ABSENT'], ABSENT: ['ABSENT'] };
+function filterByResultStatus(entries, query) {
+  const wanted = parseMulti(query.resultStatus)
+    .flatMap(s => RESULT_STATUS_MAP[String(s).trim().toUpperCase()] || []);
+  return wanted.length > 0 ? entries.filter(e => wanted.includes(e.status)) : entries;
+}
+
+/**
+ * Counts used by every summary: total = present + absent + not entered; failed = present failed + absent
+ * (absent students fail, as in official results); pass rate = passed / (passed + failed).
+ */
+function tallyOutcomes(entries) {
+  const t = { total: 0, present: 0, absent: 0, notEntered: 0, passed: 0, failed: 0, obtained: 0, max: 0 };
+  for (const e of entries) {
+    t.total += 1;
+    if (e.status === 'ABSENT') { t.absent += 1; t.failed += 1; }
+    else if (e.status === 'NOT_ENTERED') t.notEntered += 1;
+    else {
+      t.present += 1;
+      if (e.status === 'PASS') t.passed += 1; else t.failed += 1;
+      t.obtained += e.result.obtainedMarks;
+      t.max += e.result.totalMarks;
+    }
+  }
+  return t;
+}
+
+function outcomeKpis(t) {
+  return [
+    { label: 'Present', value: formatNum(t.present), tone: 'info' },
+    { label: 'Absent', value: formatNum(t.absent), tone: t.absent > 0 ? 'warning' : 'default' },
+    { label: 'Passed', value: formatNum(t.passed), tone: 'success' },
+    { label: 'Failed', value: formatNum(t.failed), tone: t.failed > 0 ? 'danger' : 'default' },
+    { label: 'Pass rate (%)', value: formatPct(t.passed, t.passed + t.failed), tone: 'success' },
+  ];
+}
+
+const studentCell = (st) => [st.rollNumber || '—', fullName(st) || 'Student', st.fatherOrguardian ? `S/D/O ${st.fatherOrguardian}` : '']
+  .filter(Boolean)
+  .join('\n');
+const STATUS_LABEL = { PASS: 'Pass', FAIL: 'Fail', ABSENT: 'Fail (Absent)', NOT_ENTERED: 'Not entered' };
+
+/**
+ * Grade, result and remarks of one student's exam, as official results give them. Grading Setup has no "absent"
+ * grade: an absent student fails with grade F. Remarks are the scheme band's interpretation for the grade.
+ */
+function officialGrade(e) {
+  if (e.status === 'NOT_ENTERED') return { grade: '—', result: STATUS_LABEL.NOT_ENTERED, remarks: '', failed: false };
+  const grade = e.status === 'ABSENT' ? 'F' : e.result.grade;
+  const band = (e.scheme?.bands || []).find(b => String(b.grade) === grade);
+  return { grade, result: STATUS_LABEL[e.status], remarks: band?.interpretation || '', failed: e.status !== 'PASS' };
+}
+
+// One searchable "Exam & Program" filter; class needs it first
+const examProgramFilter = () => ({
+  key: 'examProgram', label: 'Exam & Program', type: 'select', optionsSource: 'examPrograms', searchable: true, multi: false,
+});
+const examOutcomeFilters = () => [
+  { key: 'sessionId', label: 'Academic Session', type: 'select', optionsSource: 'sessions' },
+  examProgramFilter(),
+  { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes', requires: ['examProgram'] },
+  {
+    key: 'resultStatus',
+    label: 'Result Status',
+    type: 'select',
+    options: [
+      { value: 'ALL', label: 'All' },
+      { value: 'PASSED', label: 'Passed' },
+      { value: 'FAILED', label: 'Failed' },
+      { value: 'ABSENT', label: 'Absent' },
+    ],
+  },
+];
+
+const pickFilters = (query, keys) => Object.fromEntries(keys.filter(k => !isAllValue(query[k])).map(k => [k, query[k]]));
+
+async function outcomeSelectedFilters(query, exams) {
+  const names = [...new Set(exams.map(e => e.examName))];
+  const programs = [...new Set(exams.map(e => e.programId?.name).filter(Boolean))];
+  const classes = [...new Set(exams.map(e => e.classId?.name).filter(Boolean))];
+  const session = exams[0]?.sessionId?.name;
+  return [
+    ...(session ? [{ label: 'Session', value: session }] : []),
+    { label: 'Exam', value: isAllValue(query.examProgram) && isAllValue(query.examName) && isAllValue(query.examId) ? 'All exams' : names.join(', ') || '—' },
+    { label: 'Program', value: isAllValue(query.examProgram) && isAllValue(query.programId) ? 'All programs' : programs.join(', ') || '—' },
+    ...(!isAllValue(query.classId) ? [{ label: 'Class', value: classes.join(', ') || '—' }] : []),
+    ...(!isAllValue(query.resultStatus) ? [{ label: 'Result Status', value: String(query.resultStatus) }] : []),
+  ];
+}
+
+/**
+ * Filters for opening the gazette from a program row: the "Exam & Program" choice when there is one exam name
+ * (picked, or the only one the program sat); with several exam names, just the program (all its exams).
+ */
+function programDrill(pickedName, entries, programId) {
+  const names = [...new Set(entries.map(e => e.exam.examName))];
+  const name = pickedName || (names.length === 1 ? names[0] : '');
+  return name ? { examProgram: `${name}||${programId}` } : { programId };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Page 19 — Institutional Examination Analysis (one row per program)
 // ---------------------------------------------------------------------------
 
 async function buildInstitutionalAnalysis(query = {}) {
-  const exams = await fetchMatchingExams(query);
-  const examIds = exams.map(e => e._id);
-  const subjectIds = toObjectIds(query.subjectId);
-  const students = exams.length ? await fetchActiveCohortStudents(query, exams) : [];
-  const studentMap = new Map(students.map(s => [String(s._id), s]));
-  const marks = exams.length ? await fetchExamMarks(examIds, { subjectIds }) : [];
+  const exams = await findExamsForQuery(query);
+  const entries = filterByResultStatus(await loadExamOutcomes(exams), query);
 
-  const marksByExamStudent = new Map();
-  marks.forEach(m => {
-    if (!studentMap.has(m.studentIdStr)) return;
-    const key = `${m.examIdStr}_${m.studentIdStr}`;
-    if (!marksByExamStudent.has(key)) marksByExamStudent.set(key, []);
-    marksByExamStudent.get(key).push(m);
-  });
-
-  // Resolve scheme per exam once
-  const schemeCache = new Map();
-  for (const ex of exams) {
-    schemeCache.set(String(ex._id), await resolveGradeScheme(null, ex));
+  const byProgram = new Map();
+  for (const e of entries) {
+    const pid = extractId(e.exam.programId);
+    if (!byProgram.has(pid)) byProgram.set(pid, { programId: pid, programName: e.exam.programId?.name || 'Program', entries: [] });
+    byProgram.get(pid).entries.push(e);
   }
-
-  const reqStatuses = parseMulti(query.resultStatus)
-    .map(s => s.trim().toUpperCase())
-    .filter(s => s && s !== 'ALL');
-  const programBuckets = new Map();
-
-  for (const ex of exams) {
-    const exId = String(ex._id);
-    const exProgId = extractId(ex.programId);
-    const exClassId = extractId(ex.classId);
-    const exProgName = ex.programId?.name || 'General Program';
-    const scheme = schemeCache.get(exId);
-    const passPct = getEffectivePassPct(ex, scheme);
-
-    if (!programBuckets.has(exProgId)) {
-      programBuckets.set(exProgId, {
-        programId: exProgId,
-        programName: exProgName,
-        registered: 0,
-        appeared: 0,
-        absent: 0,
-        passed: 0,
-        failed: 0,
-        withheld: 0,
-        sumObtained: 0,
-        sumMax: 0,
-      });
-    }
-    const bucket = programBuckets.get(exProgId);
-
-    // Cohort for this exam: active students in its program/class OR with marks in this exam
-    const cohortStudents = students.filter(s => {
-      const sProg = extractId(s.programId);
-      const sCls = extractId(s.classId);
-      return (sProg === exProgId && sCls === exClassId) || marksByExamStudent.has(`${exId}_${String(s._id)}`);
-    });
-
-    for (const st of cohortStudents) {
-      const stMarks = marksByExamStudent.get(`${exId}_${String(st._id)}`) || [];
-      const summary = summarizeStudentMarksForExam(stMarks, passPct);
-
-      const matchesFilter =
-        reqStatuses.length === 0 ||
-        reqStatuses.some(stKey =>
-          (stKey === 'PASSED' && summary.isAppeared && summary.isPass) ||
-          (stKey === 'FAILED' && summary.isAppeared && !summary.isPass && !summary.isWithheld) ||
-          (stKey === 'ABSENT' && summary.isAbsent)
-        );
-
-      if (reqStatuses.length === 0 || matchesFilter) {
-        bucket.registered += 1;
-      }
-      if (!matchesFilter) continue;
-
-      if (summary.isAbsent) {
-        bucket.absent += 1;
-      } else if (summary.isAppeared) {
-        bucket.appeared += 1;
-        bucket.sumObtained += summary.obtained;
-        bucket.sumMax += summary.total;
-        if (summary.isWithheld) bucket.withheld += 1;
-        else if (summary.isPass) bucket.passed += 1;
-        else bucket.failed += 1;
-      }
-    }
-  }
-
-  const rows = Array.from(programBuckets.values())
-    .filter(b => reqStatuses.length === 0 || b.registered > 0)
+  const drillBase = pickFilters(query, ['sessionId', 'classId', 'resultStatus']);
+  const pickedName = isAllValue(query.examProgram) ? '' : String(query.examProgram).split('||')[0];
+  const programRows = [...byProgram.values()]
     .sort((a, b) => a.programName.localeCompare(b.programName))
-    .map(b => ({
-      programId: b.programId,
-      programName: b.programName,
-      registered: b.registered,
-      appeared: b.appeared,
-      absent: b.absent,
-      passed: b.passed,
-      failed: b.failed,
-      passPct: formatPct(b.passed, b.appeared),
-      avgPct: formatPct(b.sumObtained, b.sumMax),
-    }));
-
-  // CRITICAL MATH INVARIANT (Page 19): Weighted totalsRow — never average program % rows!
-  const totals = Array.from(programBuckets.values()).reduce(
-    (acc, b) => ({
-      registered: acc.registered + b.registered,
-      appeared: acc.appeared + b.appeared,
-      absent: acc.absent + b.absent,
-      passed: acc.passed + b.passed,
-      failed: acc.failed + b.failed,
-      withheld: acc.withheld + b.withheld,
-      sumObtained: acc.sumObtained + b.sumObtained,
-      sumMax: acc.sumMax + b.sumMax,
-    }),
-    { registered: 0, appeared: 0, absent: 0, passed: 0, failed: 0, withheld: 0, sumObtained: 0, sumMax: 0 }
-  );
-
+    .map(p => ({ ...p, t: tallyOutcomes(p.entries) }));
+  const rows = programRows.map(({ programId, programName, t }) => ({
+    programId,
+    programName,
+    total: t.total,
+    present: t.present,
+    absent: t.absent,
+    notEntered: t.notEntered,
+    passed: t.passed,
+    failed: t.failed,
+    passPct: formatPct(t.passed, t.passed + t.failed),
+    avgPct: formatPct(t.obtained, t.max),
+    // Class Result Gazette for the program's classes
+    drilldownKey: 'exam-class-gazette',
+    drilldownFilters: { ...drillBase, ...programDrill(pickedName, byProgram.get(programId).entries, programId) },
+  }));
+  // Weighted institution totals (never an average of program percentages)
+  const t = tallyOutcomes(entries);
   const totalsRow = rows.length
     ? {
         programName: 'Institution total',
-        registered: totals.registered,
-        appeared: totals.appeared,
-        absent: totals.absent,
-        passed: totals.passed,
-        failed: totals.failed,
-        passPct: formatPct(totals.passed, totals.appeared),
-        avgPct: formatPct(totals.sumObtained, totals.sumMax),
+        total: t.total,
+        present: t.present,
+        absent: t.absent,
+        notEntered: t.notEntered,
+        passed: t.passed,
+        failed: t.failed,
+        passPct: formatPct(t.passed, t.passed + t.failed),
+        avgPct: formatPct(t.obtained, t.max),
       }
     : null;
 
-  const pendingMarksCount = Math.max(0, totals.registered - totals.appeared - totals.absent);
-  const insightMsg = rows.length === 0
-    ? 'No examination records match the selected filters.'
-    : `Institutional pass rate is ${formatPct(totals.passed, totals.appeared)} across ${totals.appeared} appeared student-exam entries (${totals.absent} absent kept separate from ${totals.failed} academic failures${totals.withheld ? `, ${totals.withheld} withheld` : ''}${pendingMarksCount ? `, ${pendingMarksCount} pending mark entries` : ''}). Totals use weighted aggregate counts and marks.`;
-
   return {
-    selectedFilters: buildSelectedFilters({
-      exam: exams.length === 1 ? exams[0] : null,
-      query,
-      extra: reqStatuses.length > 0 ? [{ label: 'Result Status', value: reqStatuses.join(', ') }] : [],
-    }),
-    kpis: [
-      { label: 'Registered', value: formatNum(totals.registered) },
-      { label: 'Appeared', value: formatNum(totals.appeared), tone: 'info' },
-      { label: 'Absent', value: formatNum(totals.absent), tone: totals.absent > 0 ? 'warning' : 'default' },
-      { label: 'Overall pass rate (%)', value: formatPct(totals.passed, totals.appeared), tone: 'success' },
-    ],
+    selectedFilters: await outcomeSelectedFilters(query, exams),
+    kpis: outcomeKpis(t),
+    kpiLimit: 6,
     columns: [
       { key: 'programName', label: 'Program', align: 'left' },
-      { key: 'registered', label: 'Registered', align: 'right' },
-      { key: 'appeared', label: 'Appeared', align: 'right' },
+      { key: 'total', label: 'Students', align: 'right' },
+      { key: 'present', label: 'Present', align: 'right' },
       { key: 'absent', label: 'Absent', align: 'right' },
+      { key: 'notEntered', label: 'Marks not entered', align: 'right' },
       { key: 'passed', label: 'Passed', align: 'right' },
       { key: 'failed', label: 'Failed', align: 'right' },
       { key: 'passPct', label: 'Pass %', align: 'right' },
@@ -530,187 +526,154 @@ async function buildInstitutionalAnalysis(query = {}) {
             { dataKey: 'passRate', label: 'Pass %', color: '#F7941E' },
             { dataKey: 'avgRate', label: 'Avg Marks %', color: '#2563eb' },
           ],
-          data: Array.from(programBuckets.values()).map(b => ({
-            programName: b.programName,
-            passRate: pctValue(b.passed, b.appeared),
-            avgRate: pctValue(b.sumObtained, b.sumMax),
+          data: programRows.map(p => ({
+            programName: p.programName,
+            passRate: pctValue(p.t.passed, p.t.passed + p.t.failed),
+            avgRate: pctValue(p.t.obtained, p.t.max),
           })),
         }]
       : [],
     insight: {
-      severity: totals.failed > totals.passed ? 'warning' : 'info',
-      message: insightMsg,
+      severity: t.failed > t.passed ? 'warning' : 'info',
+      message: rows.length === 0
+        ? 'No examination records match the selected filters.'
+        : `Pass rate ${formatPct(t.passed, t.passed + t.failed)}: ${t.passed} passed, ${t.failed} failed (${t.absent} of them absent; absent students fail) of ${t.total} students${t.notEntered ? `, ${t.notEntered} with marks not entered` : ''}. A student is counted once per exam. Click a program to open the Class Result Gazette for its classes.`,
     },
   };
 }
 
 // ---------------------------------------------------------------------------
-// 2. Page 20 — Class Result Gazette
+// 2. Page 20 — Class Result Gazette (one row per student; subject columns by subject name)
 // ---------------------------------------------------------------------------
 
+/** Subject teachers: "classId_sectionId_subjectId" -> teacher name (same-session mapping wins). */
+async function loadSubjectTeachers(exams) {
+  const classIds = [...new Set(exams.map(e => extractId(e.classId)))];
+  const maps = await TeacherMapping.find({ mappingType: 'SUBJECT', classId: { $in: classIds } })
+    .populate('teacherId', 'name')
+    .lean();
+  const sessionIds = new Set(exams.map(e => extractId(e.sessionId)));
+  const out = new Map();
+  for (const m of maps) {
+    const key = `${extractId(m.classId)}_${extractId(m.sectionId)}_${extractId(m.subjectId)}`;
+    const name = m.teacherId?.name;
+    if (!name) continue;
+    if (!out.has(key) || sessionIds.has(extractId(m.sessionId))) out.set(key, name);
+  }
+  return out;
+}
+
 async function buildClassGazette(query = {}) {
-  const exams = await fetchMatchingExams(query);
-  const exam = exams[0] || null;
-  if (!exam) {
-    return {
-      selectedFilters: buildSelectedFilters({ query }),
-      kpis: [
-        { label: 'Students', value: '0' },
-        { label: 'Appeared', value: '0' },
-        { label: 'Absent', value: '0' },
-        { label: 'Pass rate', value: '0.0%' },
-      ],
-      columns: [
-        { key: 'rollNumber', label: 'Roll no.', align: 'left' },
-        { key: 'studentName', label: 'Student', align: 'left' },
-        { key: 'total', label: 'Total', align: 'right' },
-        { key: 'percentage', label: '%', align: 'right' },
-        { key: 'grade', label: 'Grade', align: 'center' },
-      ],
-      rows: [],
-      totalsRow: null,
-      insight: { severity: 'warning', message: 'No examination found for the selected filters.' },
-    };
+  const exams = await findExamsForQuery(query);
+  const entries = filterByResultStatus(
+    await loadExamOutcomes(exams, { sectionIds: toObjectIds(query.sectionId).map(String) }),
+    query
+  );
+  const teachers = exams.length ? await loadSubjectTeachers(exams) : new Map();
+
+  // Subject columns by subject name, so the classes of a program line up in one sheet
+  const subjects = new Map();
+  const subjectKey = (name) => `sub_${String(name || 'Subject').toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+  for (const ex of exams) {
+    for (const item of ex.schedule || []) {
+      const name = item.subjectId?.name || 'Subject';
+      if (!subjects.has(subjectKey(name))) subjects.set(subjectKey(name), name);
+    }
+  }
+  const subjectNames = new Map(); // subjectId -> name (marks for subjects not on the schedule)
+  const missingIds = [...new Set(entries.flatMap(e => e.marks.map(m => extractId(m.subjectId))))]
+    .filter(id => !exams.some(ex => (ex.schedule || []).some(i => extractId(i.subjectId) === id)));
+  if (missingIds.length > 0) {
+    (await Subject.find({ _id: { $in: missingIds } }).select('name').lean()).forEach(s => subjectNames.set(String(s._id), s.name));
+  }
+  const nameOfSubject = (ex, sid) =>
+    (ex.schedule || []).find(i => extractId(i.subjectId) === sid)?.subjectId?.name || subjectNames.get(sid) || 'Subject';
+  for (const e of entries) {
+    for (const m of e.marks) {
+      const name = nameOfSubject(e.exam, extractId(m.subjectId));
+      if (!subjects.has(subjectKey(name))) subjects.set(subjectKey(name), name);
+    }
   }
 
-  const scheme = await resolveGradeScheme(query.gradeSchemeId, exam);
-  const passPct = getEffectivePassPct(exam, scheme);
-  const cohortQuery = {
-    programId: query.programId || extractId(exam.programId),
-    classId: query.classId || extractId(exam.classId),
-    sectionId: query.sectionId,
-  };
-  const students = await fetchActiveCohortStudents(cohortQuery, [exam]);
-  const studentIds = students.map(s => s._id);
-  const marks = await fetchExamMarks([exam._id], { studentIds });
-
-  // Build unique subject list from Exam.schedule + ExamMarks
-  const subjectMap = new Map();
-  (exam.schedule || []).forEach(item => {
-    const sId = extractId(item.subjectId);
-    if (!sId) return;
-    subjectMap.set(sId, {
-      subjectId: sId,
-      subjectName: item.subjectId?.name || 'Subject',
-      defaultTotal: Number(item.totalMarks || 100),
-    });
-  });
-  marks.forEach(m => {
-    if (!m.subjectIdStr) return;
-    if (!subjectMap.has(m.subjectIdStr)) {
-      subjectMap.set(m.subjectIdStr, {
-        subjectId: m.subjectIdStr,
-        subjectName: m.subjectName || 'Subject',
-        defaultTotal: Number(m.totalMarks || 100),
-      });
-    } else if (subjectMap.get(m.subjectIdStr).subjectName === 'Subject' && m.subjectName) {
-      subjectMap.get(m.subjectIdStr).subjectName = m.subjectName;
-    }
-  });
-  const subjects = Array.from(subjectMap.values());
-
-  const marksByStudent = new Map();
-  marks.forEach(m => {
-    if (!marksByStudent.has(m.studentIdStr)) marksByStudent.set(m.studentIdStr, new Map());
-    marksByStudent.get(m.studentIdStr).set(m.subjectIdStr, m);
-  });
-
-  let appearedCount = 0;
-  let absentCount = 0;
-  let passedCount = 0;
-  let cohortObtained = 0;
-  let cohortMax = 0;
-
-  const rows = students.map(st => {
-    const sId = String(st._id);
-    const stSubMap = marksByStudent.get(sId) || new Map();
-    const row = {
-      studentId: sId,
-      rollNumber: st.rollNumber || '—',
-      studentName: fullName(st) || 'Student',
-    };
-
-    const stMarksList = [];
-    subjects.forEach(sub => {
-      const m = stSubMap.get(sub.subjectId);
-      const colKey = `sub_${sub.subjectId}`;
-      if (!m) {
-        row[colKey] = '—';
-        return;
+  const rows = entries
+    .sort((a, b) =>
+      String(a.exam.classId?.name || '').localeCompare(String(b.exam.classId?.name || '')) ||
+      String(a.student.rollNumber || '').localeCompare(String(b.student.rollNumber || ''), undefined, { numeric: true }))
+    .map(e => {
+      const ex = e.exam;
+      const row = {
+        id: `${ex._id}_${e.student._id}`,
+        student: studentCell(e.student),
+        classSection: [ex.classId?.name, e.student.sectionId?.name].filter(Boolean).join(' - ') || '—',
+        cellNotes: {},
+      };
+      // "—": the student does not take the subject (or it is not on this exam); "Pending": marks not entered yet
+      const takenKeys = new Set((ex.schedule || [])
+        .filter(i => e.taken.has(extractId(i.subjectId)))
+        .map(i => subjectKey(nameOfSubject(ex, extractId(i.subjectId)))));
+      for (const key of subjects.keys()) row[key] = takenKeys.has(key) ? 'Pending' : '—';
+      row._notTaken = [...subjects.keys()].filter(key => !takenKeys.has(key));
+      for (const m of e.marks) {
+        const sid = extractId(m.subjectId);
+        const key = subjectKey(nameOfSubject(ex, sid));
+        const total = Number(m.totalMarks || (ex.schedule || []).find(i => extractId(i.subjectId) === sid)?.totalMarks || 100);
+        row[key] = m.isAbsent ? `AB/${total}` : `${Number(m.obtainedMarks || 0)}/${total}`;
+        const teacher = teachers.get(`${extractId(ex.classId)}_${e.sectionId}_${sid}`);
+        if (teacher) row.cellNotes[key] = teacher;
       }
-      stMarksList.push(m);
-      const tot = Number(m.totalMarks || sub.defaultTotal || 100);
-      if (m.isExempt) row[colKey] = 'Exempt';
-      else if (m.isWithheld) row[colKey] = 'Withheld';
-      else if (m.isAbsent) row[colKey] = `AB (0/${tot})`;
-      else row[colKey] = `${Number(m.obtainedMarks || 0)}/${tot}`;
+      const r = e.result;
+      const g = officialGrade(e);
+      row.total = r ? `${r.obtainedMarks}/${r.totalMarks}` : (e.status === 'ABSENT' ? 'Absent' : '—');
+      row.percentage = r ? `${r.percentage.toFixed(1)}%` : (e.status === 'ABSENT' ? '0.0%' : '—');
+      row.grade = g.grade;
+      row.result = g.result;
+      row.remarks = g.remarks || '—';
+      if (g.failed) row._tone = 'danger';
+      row.drilldownKey = 'exam-student-result-card';
+      row.drilldownFilters = { studentId: String(e.student._id), examIds: String(ex._id) };
+      return row;
     });
 
-    const summary = summarizeStudentMarksForExam(stMarksList, passPct);
-    if (summary.isAbsent) {
-      absentCount += 1;
-      row.total = 'Absent';
-      row.percentage = '—';
-      row.grade = 'AB';
-    } else if (!summary.isAppeared) {
-      row.total = summary.status === 'EXEMPT' ? 'Exempt' : '—';
-      row.percentage = '—';
-      row.grade = summary.status === 'EXEMPT' ? 'EX' : '—';
-    } else {
-      appearedCount += 1;
-      cohortObtained += summary.obtained;
-      cohortMax += summary.total;
-      if (summary.isPass) passedCount += 1;
-      const g = summary.isWithheld
-        ? 'WH'
-        : (!summary.isPass
-          ? 'F'
-          : computeGradeWithScheme(summary.pct, { ...scheme, passPercentage: passPct }).grade);
-      row.total = `${summary.obtained} / ${summary.total}`;
-      row.percentage = `${summary.pct.toFixed(1)}%`;
-      row.grade = g;
-    }
-    return row;
-  });
-
-  const columns = [
-    { key: 'rollNumber', label: 'Roll no.', align: 'left' },
-    { key: 'studentName', label: 'Student', align: 'left' },
-    ...subjects.map(sub => ({ key: `sub_${sub.subjectId}`, label: sub.subjectName, align: 'center' })),
-    { key: 'total', label: 'Total', align: 'right' },
-    { key: 'percentage', label: '%', align: 'right' },
-    { key: 'grade', label: 'Grade', align: 'center' },
-  ];
-
-  const totalsRow = rows.length
-    ? {
-        rollNumber: 'Cohort Summary',
-        studentName: `${students.length} students (${appearedCount} appeared, ${absentCount} absent)`,
-        total: `${cohortObtained} / ${cohortMax}`,
-        percentage: formatPct(cohortObtained, cohortMax),
-        grade: `${formatPct(passedCount, appearedCount)} Pass`,
-      }
-    : null;
-
+  const t = tallyOutcomes(entries);
+  const schemeNames = [...new Set(entries.map(e => e.scheme?.name).filter(Boolean))];
+  const passPcts = [...new Set(entries.map(e => e.scheme?.passPercentage).filter(v => v !== undefined && v !== null))];
   return {
-    selectedFilters: buildSelectedFilters({
-      exam,
-      query,
-      scheme,
-      extra: [{ label: 'Class', value: exam.classId?.name || 'Selected Class' }],
-    }),
-    kpis: [
-      { label: 'Students', value: formatNum(students.length) },
-      { label: 'Appeared', value: formatNum(appearedCount), tone: 'info' },
-      { label: 'Absent', value: formatNum(absentCount), tone: absentCount > 0 ? 'warning' : 'default' },
-      { label: 'Pass rate', value: formatPct(passedCount, appearedCount), tone: 'success' },
+    selectedFilters: [
+      ...(await outcomeSelectedFilters(query, exams)),
+      ...(schemeNames.length ? [{ label: 'Grade Scheme', value: schemeNames.join(', ') }] : []),
     ],
-    columns,
+    kpis: [{ label: 'Students', value: formatNum(t.total) }, ...outcomeKpis(t)],
+    kpiLimit: 6,
+    columns: [
+      { key: 'student', label: 'Student', align: 'left' },
+      { key: 'classSection', label: 'Class / Section', align: 'left' },
+      ...[...subjects.entries()].map(([key, label]) => ({ key, label, align: 'center' })),
+      { key: 'total', label: 'Total', align: 'right' },
+      { key: 'percentage', label: '%', align: 'right' },
+      { key: 'grade', label: 'Grade', align: 'center' },
+      { key: 'result', label: 'Result', align: 'center' },
+      { key: 'remarks', label: 'Remarks', align: 'left' },
+    ],
     rows,
-    totalsRow,
+    totalsRow: rows.length
+      ? {
+          student: 'Summary',
+          classSection: `${t.present} present / ${t.total}`,
+          total: `${t.obtained}/${t.max}`,
+          percentage: formatPct(t.obtained, t.max),
+          grade: `${formatPct(t.passed, t.passed + t.failed)} pass`,
+          result: `${t.passed} pass / ${t.failed} fail`,
+        }
+      : null,
+    cellNotesLabel: 'teacher names',
+    // Blank marks sheet (print / PDF): these cells are left empty for hand entry, except subjects a student does
+    // not take (row._notTaken stay "—")
+    blankSheetKeys: [...subjects.keys(), 'total', 'percentage', 'grade', 'result', 'remarks'],
     insight: {
-      severity: 'info',
-      message: `Gazette for ${exam.examName} (${exam.programId?.name || ''} - ${exam.classId?.name || ''}) using "${scheme.name}" (pass threshold ${passPct}%).`,
+      severity: exams.length === 0 ? 'warning' : 'info',
+      message: exams.length === 0
+        ? 'No examination found for the selected filters.'
+        : `${exams.map(e => `${e.examName} (${e.programId?.name || ''} - ${e.classId?.name || ''})`).join('; ')}. Graded with "${schemeNames.join(', ')}" (pass ${passPcts.join(', ')}%) from Grading Setup. Failed students, including absent ones, are highlighted.`,
     },
   };
 }
@@ -720,298 +683,110 @@ async function buildClassGazette(query = {}) {
 // ---------------------------------------------------------------------------
 
 async function buildStudentResultCard(query = {}) {
-  let student = null;
-  if (query.studentId && mongoose.Types.ObjectId.isValid(query.studentId)) {
-    student = await Student.findById(query.studentId)
-      .populate('programId', 'name code')
+  const student = query.studentId && mongoose.Types.ObjectId.isValid(query.studentId)
+    ? await Student.findById(query.studentId)
+      .populate('programId', 'name code level')
       .populate('classId', 'name')
       .populate('sectionId', 'name')
-      .lean();
-  } else {
-    const fallbackStudents = await fetchActiveCohortStudents(query, []);
-    student = fallbackStudents[0] || null;
+      .lean()
+    : null;
+  const empty = (message) => ({
+    selectedFilters: student ? [{ label: 'Student', value: `${fullName(student)} (${student.rollNumber || 'N/A'})` }] : [],
+    kpis: [],
+    columns: [],
+    rows: [],
+    totalsRow: null,
+    resultCards: [],
+    insight: { severity: 'warning', message },
+  });
+  if (!student) return empty('Select a student to see their result cards.');
+
+  // Selected exams (checkboxes; examId kept for older links), else every exam the student has marks in
+  const picked = [...parseMulti(query.examIds), ...parseMulti(query.examId)]
+    .filter(id => mongoose.Types.ObjectId.isValid(id));
+  const examIds = picked.length > 0 ? picked : await ExamMarks.find({ studentId: student._id }).distinct('examId');
+  const exams = await Exam.find({ _id: { $in: examIds } })
+    .populate('programId', 'name code level')
+    .populate('classId', 'name')
+    .populate('sessionId', 'name')
+    .populate('schedule.subjectId', 'name code')
+    .sort({ startDate: 1, createdAt: 1 })
+    .lean();
+  if (exams.length === 0) return empty(`${fullName(student)} has no exam marks yet.`);
+
+  const resultCards = [];
+  for (const exam of exams) {
+    // Same scheme and rules as official results and the Class Result Gazette
+    const scheme = await requireGradeScheme(exam);
+    const level = exam.programId?.level || null;
+    const isUg = level === 'UNDERGRADUATE' || scheme.level === 'UNDERGRADUATE';
+    const taken = enrolledSet(student, exam.classId);
+    const marks = (await fetchExamMarks([exam._id], { studentIds: [student._id] })).filter(m => taken.has(m.subjectIdStr));
+    const allAbsent = marks.length > 0 && marks.every(m => m.isAbsent);
+    const official = marks.length > 0 && !allAbsent ? examinationService.evaluateStudentMarks(marks, exam, scheme, level) : null;
+    const failed = new Set(official?.failedSubjectIds || []);
+    const [stored, resultCount] = await Promise.all([
+      ExamResult.findOne({ examId: exam._id, studentId: student._id }).select('position').lean(),
+      ExamResult.countDocuments({ examId: exam._id }),
+    ]);
+
+    const schedule = new Map((exam.schedule || []).map(s => [extractId(s.subjectId), s]));
+    const subjects = marks.map(m => {
+      const sched = schedule.get(m.subjectIdStr);
+      const total = Number(m.totalMarks || sched?.totalMarks || 100);
+      const obtained = m.isAbsent ? 0 : Number(m.obtainedMarks || 0);
+      const passing = sched?.passingMarks ?? m.passingMarks ?? 0;
+      return {
+        name: sched?.subjectId?.name || m.subjectName || 'Subject',
+        totalMarks: total,
+        obtainedMarks: m.isAbsent ? 'ABSENT' : obtained,
+        passingMarks: Number(passing),
+        percentage: total > 0 ? `${((obtained / total) * 100).toFixed(1)}%` : '—',
+        status: m.isAbsent ? 'F (Absent)' : (failed.has(m.subjectIdStr) || allAbsent ? 'F' : 'P'),
+        isAbsent: Boolean(m.isAbsent),
+      };
+    });
+
+    resultCards.push({
+      examId: String(exam._id),
+      examName: exam.examName,
+      session: exam.sessionId?.name || exam.session || '',
+      programName: exam.programId?.name || '',
+      className: exam.classId?.name || '',
+      sectionName: student.sectionId?.name || '',
+      student: {
+        name: fullName(student),
+        fatherName: student.fatherOrguardian || '',
+        rollNumber: student.rollNumber || '',
+        photoUrl: student.photo_url || '',
+      },
+      subjects,
+      summary: {
+        totalMarks: official ? official.totalMarks : subjects.reduce((s, r) => s + r.totalMarks, 0),
+        obtainedMarks: official ? official.obtainedMarks : 0,
+        percentage: official ? `${official.percentage.toFixed(2)}%` : '—',
+        grade: allAbsent ? 'F' : official ? official.grade : '—',
+        gpa: isUg && official?.gpa != null ? Number(official.gpa).toFixed(2) : null,
+        result: allAbsent ? STATUS_LABEL.ABSENT : official ? (official.isPass ? 'Pass' : 'Fail') : 'Marks not entered',
+        position: stored?.position ? `${stored.position} / ${resultCount}` : '—',
+      },
+    });
   }
 
-  let exam = null;
-  if (query.examId && mongoose.Types.ObjectId.isValid(query.examId)) {
-    exam = await Exam.findById(query.examId)
-      .populate('programId', 'name code')
-      .populate('classId', 'name')
-      .populate('schedule.subjectId', 'name code')
-      .lean();
-  } else if (student) {
-    const examFilter = { classId: student.classId?._id || student.classId };
-    if (query.sessionId && mongoose.Types.ObjectId.isValid(query.sessionId)) {
-      examFilter.sessionId = new mongoose.Types.ObjectId(query.sessionId);
-    }
-    exam = await Exam.findOne(examFilter)
-      .populate('programId', 'name code')
-      .populate('classId', 'name')
-      .populate('schedule.subjectId', 'name code')
-      .sort({ startDate: -1 })
-      .lean();
-    if (!exam) {
-      const anyMark = await ExamMarks.findOne({ studentId: student._id }).sort({ createdAt: -1 }).lean();
-      if (anyMark) {
-        exam = await Exam.findById(anyMark.examId)
-          .populate('programId', 'name code')
-          .populate('classId', 'name')
-          .populate('schedule.subjectId', 'name code')
-          .lean();
-      }
-    }
-  }
-
-  const columns = [
-    { key: 'subjectName', label: 'Subject', align: 'left' },
-    { key: 'totalMarks', label: 'Maximum marks', align: 'right' },
-    { key: 'obtainedMarks', label: 'Obtained', align: 'right' },
-    { key: 'percentage', label: 'Percentage', align: 'right' },
-    { key: 'grade', label: 'Grade', align: 'center' },
-    { key: 'teacherRemarks', label: 'Teacher remarks', align: 'left' },
-  ];
-
-  if (!student || !exam) {
-    return {
-      selectedFilters: buildSelectedFilters({ exam, query }),
-      kpis: [
-        { label: 'Total marks', value: '0 / 0' },
-        { label: 'Percentage', value: '0.0%' },
-        { label: 'Grade', value: '—' },
-        { label: 'Class position', value: '—' },
-      ],
-      columns,
-      rows: [],
-      totalsRow: null,
-      secondaryTables: [],
-      insight: { severity: 'warning', message: 'Select an active student and examination to generate the student result card.' },
-    };
-  }
-
-  const scheme = await resolveGradeScheme(query.gradeSchemeId, exam);
-  const passPct = getEffectivePassPct(exam, scheme);
-  const marks = await fetchExamMarks([exam._id], { studentIds: [student._id] });
-  const markBySub = new Map(marks.map(m => [m.subjectIdStr, m]));
-
-  // Merge scheduled subjects with any marks
-  const subjects = [];
-  const seenSub = new Set();
-  (exam.schedule || []).forEach(s => {
-    const sId = extractId(s.subjectId);
-    if (sId && !seenSub.has(sId)) {
-      seenSub.add(sId);
-      subjects.push({ subjectId: sId, subjectName: s.subjectId?.name || 'Subject', totalMarks: Number(s.totalMarks || 100) });
-    }
-  });
-  marks.forEach(m => {
-    if (m.subjectIdStr && !seenSub.has(m.subjectIdStr)) {
-      seenSub.add(m.subjectIdStr);
-      subjects.push({ subjectId: m.subjectIdStr, subjectName: m.subjectName, totalMarks: Number(m.totalMarks || 100) });
-    }
-  });
-
-  const rows = subjects.map(sub => {
-    const m = markBySub.get(sub.subjectId);
-    if (!m) {
-      return {
-        subjectName: sub.subjectName,
-        totalMarks: sub.totalMarks,
-        obtainedMarks: '—',
-        percentage: '—',
-        grade: '—',
-        teacherRemarks: 'Marks not entered',
-      };
-    }
-    const tot = Number(m.totalMarks || sub.totalMarks || 100);
-    if (m.isExempt) {
-      return {
-        subjectName: sub.subjectName,
-        totalMarks: tot,
-        obtainedMarks: 'Exempt',
-        percentage: '—',
-        grade: 'EX',
-        teacherRemarks: m.teacherRemarks || 'Exempted',
-      };
-    }
-    if (m.isWithheld) {
-      return {
-        subjectName: sub.subjectName,
-        totalMarks: tot,
-        obtainedMarks: 'Withheld',
-        percentage: '—',
-        grade: 'WH',
-        teacherRemarks: m.teacherRemarks || 'Result withheld',
-      };
-    }
-    if (m.isAbsent) {
-      return {
-        subjectName: sub.subjectName,
-        totalMarks: tot,
-        obtainedMarks: 'Absent',
-        percentage: '—',
-        grade: 'AB',
-        teacherRemarks: m.teacherRemarks || 'Absent in paper',
-      };
-    }
-    const obt = Number(m.obtainedMarks || 0);
-    const subPct = pctValue(obt, tot);
-    const passMarks = Math.round((tot * Number(passPct)) / 100);
-    const isSubPassed = obt >= passMarks && subPct >= Number(passPct);
-    const g = computeGradeWithScheme(subPct, { ...scheme, passPercentage: passPct });
-    return {
-      subjectName: sub.subjectName,
-      totalMarks: tot,
-      obtainedMarks: obt,
-      percentage: `${subPct.toFixed(1)}%`,
-      grade: !isSubPassed ? 'F' : g.grade,
-      teacherRemarks: m.teacherRemarks || (isSubPassed ? 'Satisfactory' : 'Needs Improvement'),
-    };
-  });
-
-  const summary = summarizeStudentMarksForExam(marks, passPct);
-  const overallGrade = summary.isAbsent
-    ? 'AB'
-    : summary.isWithheld
-      ? 'WH'
-      : !summary.isAppeared
-        ? '—'
-        : computeGradeWithScheme(summary.pct, { ...scheme, passPercentage: passPct }).grade;
-
-  // Compute class position dynamically across active students in the exam's class
-  const classStudents = await fetchActiveCohortStudents({
-    classId: extractId(exam.classId),
-    programId: extractId(exam.programId),
-  }, [exam]);
-  const classMarks = await fetchExamMarks([exam._id], { studentIds: classStudents.map(s => s._id) });
-  const classMarksByStu = new Map();
-  classMarks.forEach(m => {
-    if (!classMarksByStu.has(m.studentIdStr)) classMarksByStu.set(m.studentIdStr, []);
-    classMarksByStu.get(m.studentIdStr).push(m);
-  });
-
-  const rankedPeers = [];
-  classStudents.forEach(peer => {
-    const pSum = summarizeStudentMarksForExam(classMarksByStu.get(String(peer._id)) || [], passPct);
-    if (pSum.isAppeared && !pSum.isWithheld && !pSum.anyAbsent) {
-      rankedPeers.push({
-        studentId: String(peer._id),
-        rollNumber: peer.rollNumber || '',
-        obtained: pSum.obtained,
-        pct: pSum.pct,
-      });
-    }
-  });
-  const sortedPeers = sortMeritRows(rankedPeers, scheme.tieBreakRule);
-  const rankIdx = sortedPeers.findIndex(p => p.studentId === String(student._id));
-  const positionLabel = rankIdx >= 0 ? `${rankIdx + 1} / ${sortedPeers.length}` : '—';
-
-  // Attendance summary for this student
-  const attQuery = { role: 'STUDENT', studentId: student._id };
-  if (exam.endDate) attQuery.date = { $lte: exam.endDate };
-  const [attRecords, approvedLeaves] = await Promise.all([
-    Attendance.find(attQuery).lean(),
-    Leave.find({
-      applicantType: 'STUDENT',
-      studentId: student._id,
-      status: { $regex: /^approved$/i },
-    }).lean(),
-  ]);
-  let attPresent = 0;
-  let attAbsent = 0;
-  let attLeave = 0;
-  const attDateSet = new Set();
-  attRecords.forEach(r => {
-    attDateSet.add(r.date);
-    const st = String(r.status || '').toUpperCase();
-    if (['PRESENT', 'LATE', 'HALF_DAY'].includes(st)) attPresent += 1;
-    else if (st === 'ABSENT') attAbsent += 1;
-    else if (st === 'LEAVE') attLeave += 1;
-  });
-  // Count approved leave days (up to exam.endDate if known) not already recorded in Attendance
-  approvedLeaves.forEach(lv => {
-    if (!lv.fromDate) return;
-    const from = new Date(`${String(lv.fromDate).slice(0, 10)}T12:00:00`);
-    const toRaw = String(lv.toDate || lv.fromDate).slice(0, 10);
-    const capStr = exam.endDate && String(exam.endDate).slice(0, 10) < toRaw ? String(exam.endDate).slice(0, 10) : toRaw;
-    const to = new Date(`${capStr}T12:00:00`);
-    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return;
-    for (let d = new Date(from); d <= to; d.setDate(d.getDate() + 1)) {
-      const dStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      if (!attDateSet.has(dStr)) attLeave += 1;
-    }
-  });
-  const attWorking = attPresent + attAbsent;
-
-  const isUg = (scheme?.level === 'UNDERGRADUATE') || (exam?.programId?.level === 'UNDERGRADUATE') || (student?.programId?.level === 'UNDERGRADUATE');
-  const legendColumns = [
-    { key: 'grade', label: 'Grade', align: 'center' },
-    { key: 'range', label: 'Percentage Range', align: 'center' },
-    ...(isUg ? [{ key: 'gpa', label: 'GPA', align: 'right' }] : []),
-    { key: 'interpretation', label: 'Interpretation', align: 'left' },
-  ];
-  const legendRows = [...(scheme.bands || [])]
-    .sort((a, b) => Number(b.minPct) - Number(a.minPct))
-    .map(b => ({
-      grade: b.grade,
-      range: `${b.minPct}% – ${b.maxPct ?? 100}%`,
-      ...(isUg ? { gpa: b.gpa != null ? Number(b.gpa).toFixed(1) : '—' } : {}),
-      interpretation: b.interpretation || '—',
-    }));
-
-  const secondaryTables = [
-    {
-      title: 'Grading Boundaries Legend',
-      columns: legendColumns,
-      rows: legendRows,
-    },
-    {
-      title: 'Attendance Summary',
-      columns: [
-        { key: 'metric', label: 'Metric', align: 'left' },
-        { key: 'value', label: 'Value', align: 'right' },
-      ],
-      rows: [
-        { metric: 'Tracked Working Days', value: formatNum(attWorking) },
-        { metric: 'Present (incl. Late)', value: formatNum(attPresent) },
-        { metric: 'Absent', value: formatNum(attAbsent) },
-        { metric: 'Approved Leave', value: formatNum(attLeave) },
-        { metric: 'Attendance %', value: attWorking > 0 ? formatPct(attPresent, attWorking) : '—' },
-      ],
-    },
-  ];
-
-  const totalsRow = {
-    subjectName: 'Total',
-    totalMarks: summary.total,
-    obtainedMarks: summary.isAbsent ? 'Absent' : summary.isWithheld ? 'Withheld' : summary.obtained,
-    percentage: summary.isAppeared ? `${summary.pct.toFixed(1)}%` : '—',
-    grade: overallGrade,
-    teacherRemarks: summary.isPass ? 'Passed' : summary.isAbsent ? 'Absent' : summary.isWithheld ? 'Withheld' : 'Needs Improvement',
-  };
-
+  const passed = resultCards.filter(c => c.summary.result === 'Pass').length;
   return {
-    selectedFilters: buildSelectedFilters({
-      exam,
-      query,
-      scheme,
-      extra: [
-        { label: 'Student', value: `${fullName(student)} (${student.rollNumber || 'N/A'})` },
-        { label: 'Program / Class', value: `${student.programId?.name || ''} - ${student.classId?.name || ''}` },
-      ],
-    }),
-    kpis: [
-      { label: 'Total marks', value: `${summary.obtained} / ${summary.total}` },
-      { label: 'Percentage', value: summary.isAppeared ? `${summary.pct.toFixed(1)}%` : '0.0%', tone: 'info' },
-      { label: 'Grade', value: overallGrade, tone: summary.isPass ? 'success' : 'warning' },
-      { label: 'Class position', value: positionLabel },
+    selectedFilters: [
+      { label: 'Student', value: `${fullName(student)} (${student.rollNumber || 'N/A'})` },
+      { label: 'Exam(s)', value: resultCards.map(c => c.examName).join(', ') },
     ],
-    columns,
-    rows,
-    totalsRow,
-    secondaryTables,
+    kpis: [],
+    columns: [],
+    rows: [],
+    totalsRow: null,
+    resultCards,
     insight: {
-      severity: summary.isPass ? 'success' : 'warning',
-      message: `${fullName(student)} (${student.rollNumber}) scored ${summary.obtained}/${summary.total} (${summary.pct.toFixed(1)}%, Grade ${overallGrade}) in ${exam.examName}. Class position: ${positionLabel}.`,
+      severity: passed === resultCards.length ? 'success' : 'warning',
+      message: `${resultCards.length} result card(s) for ${fullName(student)}: passed ${passed}, not passed ${resultCards.length - passed}. Graded with the Grading Setup scheme, same as official results.`,
     },
   };
 }
@@ -1022,170 +797,122 @@ async function buildStudentResultCard(query = {}) {
 
 async function buildSubjectPerformance(query = {}) {
   const exams = await fetchMatchingExams(query);
-  const examIds = exams.map(e => e._id);
-  const examMap = new Map(exams.map(e => [String(e._id), e]));
-  const schemeMap = new Map();
-  for (const ex of exams) {
-    schemeMap.set(String(ex._id), await resolveGradeScheme(null, ex));
-  }
+  const subjectFilter = new Set(toObjectIds(query.subjectId).map(String));
 
-  let subjectIds = toObjectIds(query.subjectId);
+  // Teacher filter: only the class + subject pairs the teacher is mapped to
   let allowedClassSubjectKeys = null;
-
-  // Teacher filter applies ONLY via TeacherMapping while subject identity stays from ExamMarks/Subject
   const reqTeacherIds = toObjectIds(query.teacherId);
   if (reqTeacherIds.length > 0) {
-    const tmFilter = {
-      teacherId: reqTeacherIds.length === 1 ? reqTeacherIds[0] : { $in: reqTeacherIds },
-      subjectId: { $ne: null },
-    };
+    const tmFilter = { teacherId: { $in: reqTeacherIds }, subjectId: { $ne: null } };
     applyMultiIdFilter(tmFilter, 'classId', query.classId);
     const tMappings = await TeacherMapping.find(tmFilter).select('classId subjectId').lean();
-    allowedClassSubjectKeys = new Set(
-      tMappings.map(tm => `${tm.classId ? String(tm.classId) : '*'}_${String(tm.subjectId)}`)
-    );
-    const mappedSubjectIds = [...new Set(tMappings.map(tm => String(tm.subjectId)))].map(id => new mongoose.Types.ObjectId(id));
-    if (mappedSubjectIds.length === 0) {
-      return {
-        selectedFilters: buildSelectedFilters({ query, extra: [{ label: 'Teacher', value: 'No mapped subjects' }] }),
-        kpis: [
-          { label: 'Subjects', value: '0' },
-          { label: 'Overall average', value: '0.0%' },
-          { label: 'Highest subject pass rate', value: '—' },
-          { label: 'Lowest subject average', value: '—' },
-        ],
-        columns: [
-          { key: 'subjectName', label: 'Subject', align: 'left' },
-          { key: 'appeared', label: 'Appeared', align: 'right' },
-          { key: 'passed', label: 'Passed', align: 'right' },
-          { key: 'failed', label: 'Failed', align: 'right' },
-          { key: 'avgPct', label: 'Average %', align: 'right' },
-          { key: 'highestPct', label: 'Highest %', align: 'right' },
-          { key: 'passPct', label: 'Pass %', align: 'right' },
-        ],
-        rows: [],
-        totalsRow: null,
-        insight: { severity: 'warning', message: 'Selected teacher has no subject mappings for the filtered exams.' },
-      };
-    }
-    if (subjectIds.length > 0) {
-      const mappedSet = new Set(mappedSubjectIds.map(String));
-      subjectIds = subjectIds.filter(id => mappedSet.has(String(id)));
-    } else {
-      subjectIds = mappedSubjectIds;
+    allowedClassSubjectKeys = new Set(tMappings.map(tm => `${tm.classId ? String(tm.classId) : '*'}_${String(tm.subjectId)}`));
+  }
+  const allowed = (classId, subjectId) => !allowedClassSubjectKeys ||
+    allowedClassSubjectKeys.has(`${classId}_${subjectId}`) || allowedClassSubjectKeys.has(`*_${subjectId}`);
+
+  // Same students as official results; subject pass / fail by the official rule (absent, or below the subject's
+  // passing marks on the exam schedule)
+  const entries = await loadExamOutcomes(exams);
+  const subjectNames = new Map();
+  exams.forEach(ex => (ex.schedule || []).forEach(i => {
+    if (i.subjectId?.name) subjectNames.set(extractId(i.subjectId), i.subjectId.name);
+  }));
+  const missing = [...new Set(entries.flatMap(e => e.marks.map(m => extractId(m.subjectId))))].filter(id => !subjectNames.has(id));
+  if (missing.length > 0) {
+    (await Subject.find({ _id: { $in: missing } }).select('name').lean()).forEach(s => subjectNames.set(String(s._id), s.name));
+  }
+
+  const buckets = new Map();
+  for (const e of entries) {
+    const classId = extractId(e.exam.classId);
+    const schedule = new Map((e.exam.schedule || []).map(i => [extractId(i.subjectId), i]));
+    const marksBySubject = new Map(e.marks.map(m => [extractId(m.subjectId), m]));
+    for (const sid of new Set([...schedule.keys(), ...marksBySubject.keys()])) {
+      if (!e.taken.has(sid)) continue; // Students column = students who take the subject
+      if (subjectFilter.size > 0 && !subjectFilter.has(sid)) continue;
+      if (!allowed(classId, sid)) continue;
+      const m = marksBySubject.get(sid);
+      if (m?.isExempt) continue;
+      if (!buckets.has(sid)) {
+        buckets.set(sid, { subjectId: sid, subjectName: subjectNames.get(sid) || 'Subject', students: 0, present: 0, absent: 0, notEntered: 0, passed: 0, failed: 0, obtained: 0, max: 0, highestPct: 0 });
+      }
+      const b = buckets.get(sid);
+      b.students += 1;
+      if (!m) { b.notEntered += 1; continue; }
+      if (m.isAbsent) { b.absent += 1; continue; }
+      const total = Number(m.totalMarks || schedule.get(sid)?.totalMarks || 100);
+      const obtained = Number(m.obtainedMarks || 0);
+      const passMarks = Number(schedule.get(sid)?.passingMarks ?? m.passingMarks ?? 0);
+      b.present += 1;
+      b.obtained += obtained;
+      b.max += total;
+      b.highestPct = Math.max(b.highestPct, total > 0 ? (obtained / total) * 100 : 0);
+      if (obtained >= passMarks) b.passed += 1; else b.failed += 1;
     }
   }
 
-  const students = exams.length ? await fetchActiveCohortStudents(query, exams) : [];
-  const activeStudentSet = new Set(students.map(s => String(s._id)));
-  const marks = exams.length ? await fetchExamMarks(examIds, { subjectIds }) : [];
-
-  const subjectBuckets = new Map();
-  let grandObtained = 0;
-  let grandMax = 0;
-  let grandAppeared = 0;
-  let grandPassed = 0;
-  let grandFailed = 0;
-
-  marks.forEach(m => {
-    if (!activeStudentSet.has(m.studentIdStr)) return;
-    if (m.isExempt || m.isAbsent) return;
-    const ex = examMap.get(m.examIdStr);
-    const clsId = extractId(m.classId) || extractId(ex?.classId);
-    if (allowedClassSubjectKeys) {
-      if (!allowedClassSubjectKeys.has(`${clsId}_${m.subjectIdStr}`) && !allowedClassSubjectKeys.has(`*_${m.subjectIdStr}`)) {
-        return;
-      }
-    }
-
-    if (!subjectBuckets.has(m.subjectIdStr)) {
-      subjectBuckets.set(m.subjectIdStr, {
-        subjectId: m.subjectIdStr,
-        subjectName: m.subjectName,
-        appeared: 0,
-        passed: 0,
-        failed: 0,
-        sumObtained: 0,
-        sumMax: 0,
-        highestPct: 0,
-      });
-    }
-    const b = subjectBuckets.get(m.subjectIdStr);
-    const tot = Number(m.totalMarks || 100);
-    const obt = Number(m.obtainedMarks || 0);
-    const pct = tot > 0 ? (obt / tot) * 100 : 0;
-    const passThreshold = getEffectivePassPct(ex, schemeMap.get(m.examIdStr));
-
-    b.appeared += 1;
-    b.sumObtained += obt;
-    b.sumMax += tot;
-    if (pct > b.highestPct) b.highestPct = pct;
-
-    grandAppeared += 1;
-    grandObtained += obt;
-    grandMax += tot;
-
-    if (!m.isWithheld && pct >= passThreshold) {
-      b.passed += 1;
-      grandPassed += 1;
-    } else {
-      b.failed += 1;
-      grandFailed += 1;
-    }
-  });
-
-  const bucketList = Array.from(subjectBuckets.values()).sort((a, b) => a.subjectName.localeCompare(b.subjectName));
-  const rows = bucketList.map(b => ({
+  const list = [...buckets.values()].sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+  const rows = list.map(b => ({
     subjectId: b.subjectId,
     subjectName: b.subjectName,
-    appeared: b.appeared,
+    students: b.students,
+    present: b.present,
+    absent: b.absent,
+    notEntered: b.notEntered,
     passed: b.passed,
     failed: b.failed,
-    avgPct: formatPct(b.sumObtained, b.sumMax),
-    highestPct: `${b.highestPct.toFixed(1)}%`,
-    passPct: formatPct(b.passed, b.appeared),
-    _avgNum: pctValue(b.sumObtained, b.sumMax),
-    _passNum: pctValue(b.passed, b.appeared),
+    passPct: formatPct(b.passed, b.present),
+    avgPct: formatPct(b.obtained, b.max),
+    highestPct: b.present ? `${b.highestPct.toFixed(1)}%` : '—',
+    _avgNum: pctValue(b.obtained, b.max),
+    _passNum: pctValue(b.passed, b.present),
   }));
-
+  const sum = (k) => list.reduce((s, b) => s + b[k], 0);
+  const g = { students: sum('students'), present: sum('present'), absent: sum('absent'), notEntered: sum('notEntered'), passed: sum('passed'), failed: sum('failed'), obtained: sum('obtained'), max: sum('max') };
   const bestPass = rows.length ? [...rows].sort((a, b) => b._passNum - a._passNum)[0] : null;
   const lowestAvg = rows.length ? [...rows].sort((a, b) => a._avgNum - b._avgNum)[0] : null;
-
-  const totalsRow = rows.length
-    ? {
-        subjectName: 'All Subjects (Weighted)',
-        appeared: grandAppeared,
-        passed: grandPassed,
-        failed: grandFailed,
-        avgPct: formatPct(grandObtained, grandMax),
-        highestPct: `${Math.max(...bucketList.map(b => b.highestPct), 0).toFixed(1)}%`,
-        passPct: formatPct(grandPassed, grandAppeared),
-      }
-    : null;
+  const noPassMarks = exams.some(ex => (ex.schedule || []).some(i => !(Number(i.passingMarks) > 0)));
 
   return {
     selectedFilters: buildSelectedFilters({ exam: exams.length === 1 ? exams[0] : null, query }),
     kpis: [
       { label: 'Subjects', value: formatNum(rows.length) },
-      { label: 'Overall average', value: formatPct(grandObtained, grandMax), tone: 'info' },
+      { label: 'Overall average', value: formatPct(g.obtained, g.max), tone: 'info' },
       { label: 'Highest subject pass rate', value: bestPass ? `${bestPass.subjectName} (${bestPass.passPct})` : '—', tone: 'success' },
       { label: 'Lowest subject average', value: lowestAvg ? `${lowestAvg.subjectName} (${lowestAvg.avgPct})` : '—', tone: 'warning' },
     ],
     columns: [
       { key: 'subjectName', label: 'Subject', align: 'left' },
-      { key: 'appeared', label: 'Appeared', align: 'right' },
+      { key: 'students', label: 'Students', align: 'right' },
+      { key: 'present', label: 'Present', align: 'right' },
+      { key: 'absent', label: 'Absent', align: 'right' },
+      { key: 'notEntered', label: 'Marks not entered', align: 'right' },
       { key: 'passed', label: 'Passed', align: 'right' },
       { key: 'failed', label: 'Failed', align: 'right' },
+      { key: 'passPct', label: 'Pass %', align: 'right' },
       { key: 'avgPct', label: 'Average %', align: 'right' },
       { key: 'highestPct', label: 'Highest %', align: 'right' },
-      { key: 'passPct', label: 'Pass %', align: 'right' },
     ],
     rows,
-    totalsRow,
+    totalsRow: rows.length
+      ? {
+          subjectName: 'All subjects',
+          students: g.students,
+          present: g.present,
+          absent: g.absent,
+          notEntered: g.notEntered,
+          passed: g.passed,
+          failed: g.failed,
+          passPct: formatPct(g.passed, g.present),
+          avgPct: formatPct(g.obtained, g.max),
+          highestPct: `${Math.max(...list.map(b => b.highestPct), 0).toFixed(1)}%`,
+        }
+      : null,
     insight: {
-      severity: 'info',
+      severity: noPassMarks ? 'warning' : 'info',
       message: rows.length
-        ? `Analyzed ${rows.length} subject(s) across ${grandAppeared} non-absent paper attempts. Overall weighted average is ${formatPct(grandObtained, grandMax)}.`
+        ? `${rows.length} subject(s): ${g.present} papers sat, ${g.absent} absent${g.notEntered ? `, ${g.notEntered} not entered` : ''}. A paper passes at or above the subject's passing marks on the exam schedule (the official result rule).${noPassMarks ? ' Some exam subjects have no passing marks set, so every paper sat in them counts as passed; set Passing Marks on the exam schedule for meaningful subject pass rates.' : ''}`
         : 'No subject examination marks found for the selected filters.',
     },
   };
@@ -1196,151 +923,89 @@ async function buildSubjectPerformance(query = {}) {
 // ---------------------------------------------------------------------------
 
 async function buildPositionHolders(query = {}) {
-  const exams = await fetchMatchingExams(query);
-  const exam = exams[0] || null;
+  const exam = !isAllValue(query.examId) && mongoose.Types.ObjectId.isValid(query.examId)
+    ? (await findExamsForQuery({ examId: query.examId }))[0] || null
+    : null;
+  const columns = [
+    { key: 'position', label: 'Position', align: 'center' },
+    { key: 'student', label: 'Student', align: 'left' },
+    { key: 'classSection', label: 'Class / Section', align: 'left' },
+    { key: 'total', label: 'Total', align: 'right' },
+    { key: 'percentage', label: '%', align: 'right' },
+    { key: 'grade', label: 'Grade', align: 'center' },
+    { key: 'result', label: 'Result', align: 'center' },
+    { key: 'remarks', label: 'Remarks', align: 'left' },
+  ];
   if (!exam) {
     return {
-      selectedFilters: buildSelectedFilters({ query }),
-      kpis: [
-        { label: 'Cohort size', value: '0' },
-        { label: 'Appeared', value: '0' },
-        { label: 'Merit positions shown', value: '0' },
-        { label: 'Top score', value: '—' },
-      ],
-      columns: [
-        { key: 'position', label: 'Position', align: 'center' },
-        { key: 'studentName', label: 'Student', align: 'left' },
-        { key: 'rollNumber', label: 'Roll no.', align: 'left' },
-        { key: 'total', label: 'Total', align: 'right' },
-        { key: 'percentage', label: 'Percentage', align: 'right' },
-        { key: 'grade', label: 'Grade', align: 'center' },
-      ],
+      selectedFilters: [],
+      kpis: [],
+      columns,
       rows: [],
       totalsRow: null,
-      insight: { severity: 'warning', message: 'No examination found for the selected merit list filters.' },
+      insight: { severity: 'warning', message: 'Select an exam to see its position holders and merit list.' },
     };
   }
 
-  const scheme = await resolveGradeScheme(query.gradeSchemeId, exam);
-  const passPct = getEffectivePassPct(exam, scheme);
-  const tieBreakRule = scheme.tieBreakRule || 'HIGHEST_PERCENTAGE';
-  const cohortQuery = {
-    programId: query.programId || extractId(exam.programId),
-    classId: query.classId || extractId(exam.classId),
-    sectionId: query.sectionId,
-    gender: query.gender,
-  };
-  const students = await fetchActiveCohortStudents(cohortQuery, [exam]);
-  const marks = await fetchExamMarks([exam._id], { studentIds: students.map(s => s._id) });
+  // Positions are worked out over the whole class (all sections), exactly as official results do; the section and
+  // gender filters only choose which students are listed.
+  // Everyone official results rank: students with no marks too (0%, failed), as generateResults does
+  const entries = await loadExamOutcomes([exam]);
+  const absentees = await examinationService.getStudentAbsenteesMap(
+    entries.map(e => e.student._id),
+    ...Object.values(await examinationService.getExamAttendanceWindow(exam))
+  );
+  const ranked = entries
+    .map(e => {
+      // Absent / no marks: graded like official results (0 of the scheduled total, fail)
+      const r = e.result || examinationService.evaluateStudentMarks(e.marks, exam, e.scheme, exam.programId?.level || null);
+      return { e, studentId: e.student._id, isPass: e.status === 'PASS', percentage: r.percentage, obtainedMarks: r.obtainedMarks, totalMarks: r.totalMarks, absenteesCount: absentees.get(String(e.student._id)) || 0 };
+    })
+    .sort((a, b) => examinationService.compareForPosition(a, b));
+  ranked.forEach((r, i) => { r.position = i + 1; });
 
-  const marksByStu = new Map();
-  marks.forEach(m => {
-    if (!marksByStu.has(m.studentIdStr)) marksByStu.set(m.studentIdStr, []);
-    marksByStu.get(m.studentIdStr).push(m);
+  const sections = new Set(toObjectIds(query.sectionId).map(String));
+  const gender = isAllValue(query.gender) ? '' : String(query.gender).toLowerCase();
+  const shown = ranked.filter(({ e }) => (sections.size === 0 || sections.has(e.sectionId)) &&
+    (!gender || String(e.student.gender || '').toLowerCase() === gender));
+
+  const rows = shown.map(({ e, position, obtainedMarks, totalMarks, percentage }) => {
+    const g = officialGrade(e);
+    return {
+      id: String(e.student._id),
+      position,
+      student: studentCell(e.student),
+      classSection: [exam.classId?.name, e.student.sectionId?.name].filter(Boolean).join(' - ') || '—',
+      total: `${obtainedMarks}/${totalMarks}`,
+      percentage: `${percentage.toFixed(1)}%`,
+      grade: g.grade,
+      result: g.result,
+      remarks: g.remarks || '—',
+      ...(g.failed ? { _tone: 'danger' } : {}),
+      drilldownKey: 'exam-student-result-card',
+      drilldownFilters: { studentId: String(e.student._id), examIds: String(exam._id) },
+    };
   });
-
-  const eligible = [];
-  const excludedRows = [];
-  let appearedCount = 0;
-
-  students.forEach(st => {
-    const sId = String(st._id);
-    const stMarks = marksByStu.get(sId) || [];
-    const summary = summarizeStudentMarksForExam(stMarks, passPct);
-    const name = fullName(st) || 'Student';
-    const roll = st.rollNumber || '—';
-
-    if (summary.isAppeared) appearedCount += 1;
-
-    // CRITICAL: Exclude isAbsent (any absent paper or all absent) / isWithheld from merit positions
-    if (summary.isAbsent || summary.anyAbsent || summary.isWithheld || !summary.isAppeared) {
-      const label = summary.isWithheld ? 'Withheld' : (summary.isAbsent || summary.anyAbsent ? 'Absent' : 'Pending');
-      excludedRows.push({
-        position: '—',
-        studentName: name,
-        rollNumber: roll,
-        total: summary.isAppeared ? `${summary.obtained} / ${summary.total}` : '—',
-        percentage: summary.isAppeared ? `${summary.pct.toFixed(1)}%` : '—',
-        grade: label,
-      });
-      return;
-    }
-
-    const gradeObj = computeGradeWithScheme(summary.pct, { ...scheme, passPercentage: passPct });
-    eligible.push({
-      studentId: sId,
-      studentName: name,
-      rollNumber: roll,
-      obtained: summary.obtained,
-      total: summary.total,
-      pct: summary.pct,
-      grade: gradeObj.grade,
-    });
-  });
-
-  const sorted = sortMeritRows(eligible, tieBreakRule);
-  const rankedRows = [];
-  let lastRank = 0;
-  let prev = null;
-
-  sorted.forEach((item, idx) => {
-    let rank = idx + 1;
-    // With EARLIER_ROLL tie-break, roll order breaks ties deterministically so each gets distinct rank.
-    // With HIGHEST_PERCENTAGE, exact pct+obtained ties share rank (standard competition ranking).
-    if (
-      tieBreakRule !== 'EARLIER_ROLL' &&
-      prev &&
-      Math.abs(prev.pct - item.pct) <= 1e-6 &&
-      prev.obtained === item.obtained
-    ) {
-      rank = lastRank;
-    }
-    lastRank = rank;
-    prev = item;
-    rankedRows.push({
-      position: rank,
-      studentName: item.studentName,
-      rollNumber: item.rollNumber,
-      total: `${item.obtained} / ${item.total}`,
-      percentage: `${item.pct.toFixed(1)}%`,
-      grade: item.grade,
-    });
-  });
-
-  const rows = [...rankedRows, ...excludedRows];
-  const ruleExplanation =
-    tieBreakRule === 'EARLIER_ROLL'
-      ? 'EARLIER_ROLL: ties in percentage are broken strictly by ascending student roll number.'
-      : tieBreakRule === 'HIGHER_CORE_MARKS'
-        ? 'HIGHER_CORE_MARKS: ties in percentage are broken by higher total marks obtained.'
-        : 'HIGHEST_PERCENTAGE: candidates are ranked by descending overall percentage (exact ties share merit position).';
+  const t = tallyOutcomes(shown.map(s => s.e));
+  const top = shown[0];
 
   return {
-    selectedFilters: buildSelectedFilters({
-      exam,
-      query,
-      scheme,
-      extra: query.gender && query.gender !== 'ALL' ? [{ label: 'Gender', value: query.gender }] : [],
-    }),
+    selectedFilters: [
+      { label: 'Exam', value: `${exam.examName} (${exam.programId?.name || ''} - ${exam.classId?.name || ''})` },
+      ...(gender ? [{ label: 'Gender', value: query.gender }] : []),
+    ],
     kpis: [
-      { label: 'Cohort size', value: formatNum(students.length) },
-      { label: 'Appeared', value: formatNum(appearedCount), tone: 'info' },
-      { label: 'Merit positions shown', value: formatNum(rankedRows.length), tone: 'success' },
-      { label: 'Top score', value: rankedRows.length ? `${rankedRows[0].percentage} (${rankedRows[0].studentName})` : '—' },
+      { label: 'Students', value: formatNum(t.total) },
+      { label: 'Passed', value: formatNum(t.passed), tone: 'success' },
+      { label: 'Failed', value: formatNum(t.failed), tone: t.failed > 0 ? 'danger' : 'default' },
+      { label: 'Top position', value: top ? `${fullName(top.e.student)} (${top.percentage.toFixed(1)}%)` : '—' },
     ],
-    columns: [
-      { key: 'position', label: 'Position', align: 'center' },
-      { key: 'studentName', label: 'Student', align: 'left' },
-      { key: 'rollNumber', label: 'Roll no.', align: 'left' },
-      { key: 'total', label: 'Total', align: 'right' },
-      { key: 'percentage', label: 'Percentage', align: 'right' },
-      { key: 'grade', label: 'Grade', align: 'center' },
-    ],
+    columns,
     rows,
     totalsRow: null,
     insight: {
       severity: 'info',
-      message: `Tie-break rule applied — ${ruleExplanation} Absent/withheld students (${excludedRows.length}) are excluded from merit positions and listed after ranked rows with "—".`,
+      message: 'Positions are the official result positions for the whole class: passed students first, then by percentage, then marks, then fewer absences (class attendance). Absent students and students with no marks fail with 0%. Click a student to open their result card.',
     },
   };
 }
@@ -1350,174 +1015,94 @@ async function buildPositionHolders(query = {}) {
 // ---------------------------------------------------------------------------
 
 async function buildFailuresSupplementary(query = {}) {
-  const exams = await fetchMatchingExams(query);
-  const examIds = exams.map(e => e._id);
-  const examMap = new Map(exams.map(e => [String(e._id), e]));
-  const schemeMap = new Map();
-  for (const ex of exams) {
-    schemeMap.set(String(ex._id), await resolveGradeScheme(null, ex));
-  }
+  const exams = await findExamsForQuery(pickFilters(query, ['examId', 'classId', 'sessionId']));
+  const entries = await loadExamOutcomes(exams);
+  const subjectFilter = new Set(toObjectIds(query.subjectId).map(String));
+  const search = String(query.search || '').trim().toLowerCase();
+  const eligibility = parseMulti(query.eligibility).map(s => s.trim().toUpperCase()).filter(s => s && s !== 'ALL');
 
-  const subjectIds = toObjectIds(query.subjectId);
-  const students = exams.length ? await fetchActiveCohortStudents(query, exams) : [];
-  const studentMap = new Map(students.map(s => [String(s._id), s]));
-  const marks = exams.length ? await fetchExamMarks(examIds, { subjectIds }) : [];
+  const subjectNames = new Map();
+  exams.forEach(ex => (ex.schedule || []).forEach(i => i.subjectId?.name && subjectNames.set(extractId(i.subjectId), i.subjectId.name)));
+  const missing = [...new Set(entries.flatMap(e => e.marks.map(m => extractId(m.subjectId))))].filter(id => !subjectNames.has(id));
+  if (missing.length) (await Subject.find({ _id: { $in: missing } }).select('name').lean()).forEach(s => subjectNames.set(String(s._id), s.name));
 
-  const groupedByExamStu = new Map();
-  marks.forEach(m => {
-    if (!studentMap.has(m.studentIdStr)) return;
-    const key = `${m.examIdStr}_${m.studentIdStr}`;
-    if (!groupedByExamStu.has(key)) groupedByExamStu.set(key, []);
-    groupedByExamStu.get(key).push(m);
-  });
+  const rows = [];
+  let single = 0;
+  let repeat = 0;
+  let absentStudents = 0;
+  for (const e of entries) {
+    // Failed = official result failed, absent students included (Grading Setup has no absent grade)
+    if (e.status !== 'FAIL' && e.status !== 'ABSENT') continue;
+    const ex = e.exam;
+    const schedule = new Map((ex.schedule || []).map(i => [extractId(i.subjectId), i]));
+    const failed = e.marks
+      .filter(m => m.isAbsent || (e.result?.failedSubjectIds || []).includes(extractId(m.subjectId)))
+      .map(m => {
+        const sid = extractId(m.subjectId);
+        const total = Number(m.totalMarks || schedule.get(sid)?.totalMarks || 100);
+        const pass = Number(schedule.get(sid)?.passingMarks ?? m.passingMarks ?? 0);
+        return { sid, name: subjectNames.get(sid) || 'Subject', marks: m.isAbsent ? `AB/${total}` : `${Number(m.obtainedMarks || 0)}/${total}`, pass: `${pass}/${total}`, absent: Boolean(m.isAbsent) };
+      });
+    if (subjectFilter.size > 0 && !failed.some(f => subjectFilter.has(f.sid))) continue;
+    const st = e.student;
+    if (search && ![st.rollNumber, fullName(st), st.fatherOrguardian].some(v => String(v || '').toLowerCase().includes(search))) continue;
 
-  const failureRows = [];
-  const exceptionRows = []; // Separated isAbsent / isWithheld / isExempt records
-  let totalSubjectFailures = 0;
-  let multipleSubjectFailures = 0;
-  let singleSubjectFailures = 0;
+    const anyAbsent = failed.some(f => f.absent);
+    const overallOnly = failed.length === 0;
+    const passPct = Number(e.scheme?.passPercentage ?? 0);
+    let category = 'REPEAT';
+    let action;
+    if (ex.supplEligibility === 'PER_EXAM') action = 'Repeat full exam (per-exam rule)';
+    else if (e.status === 'ABSENT') action = 'Repeat — absent in every paper';
+    else if (overallOnly) action = `Repeat — overall ${e.result.percentage.toFixed(1)}% below the ${passPct}% pass mark`;
+    else if (failed.length === 1) { category = 'SUPPLEMENTARY'; action = 'Supplementary eligible (1 subject)'; }
+    else action = `Repeat — failed ${failed.length} subjects`;
+    if (eligibility.length > 0 && !eligibility.some(el => el === category || (el === 'ABSENT' && anyAbsent))) continue;
 
-  for (const [key, stMarks] of groupedByExamStu.entries()) {
-    const [examIdStr, studentIdStr] = key.split('_');
-    const exam = examMap.get(examIdStr);
-    const student = studentMap.get(studentIdStr);
-    if (!exam || !student) continue;
-
-    const scheme = schemeMap.get(examIdStr);
-    const passPct = Number(exam.passPercentage || scheme?.passPercentage || 50);
-    const supplMode = exam.supplEligibility || 'PER_SUBJECT';
-
-    const programName = student.programId?.name || exam.programId?.name || 'Program';
-    const className = student.classId?.name || exam.classId?.name || 'Class';
-    const sName = fullName(student) || 'Student';
-
-    const academicFailed = [];
-    let attemptedObtained = 0;
-    let attemptedTotal = 0;
-
-    stMarks.forEach(m => {
-      if (m.isExempt || m.isWithheld || m.isAbsent) {
-        const flag = m.isExempt ? 'Exempt' : m.isWithheld ? 'Withheld' : 'Absent';
-        exceptionRows.push({
-          studentName: sName,
-          programName,
-          className,
-          failedSubjects: m.subjectName,
-          marks: flag === 'Absent' ? `AB (0/${m.totalMarks || 100})` : flag,
-          passMark: `${Math.ceil(((m.totalMarks || 100) * passPct) / 100)}/${m.totalMarks || 100} (${passPct}%)`,
-          action: `${flag} — Excluded from academic failures`,
-          _category: 'ABSENT_WITHHELD',
-        });
-        return;
-      }
-      const tot = Number(m.totalMarks || 100);
-      const obt = Number(m.obtainedMarks || 0);
-      attemptedObtained += obt;
-      attemptedTotal += tot;
-      const pct = tot > 0 ? (obt / tot) * 100 : 0;
-      if (pct < passPct) {
-        academicFailed.push({
-          subjectName: m.subjectName,
-          obt,
-          tot,
-          passMarkVal: Math.ceil((tot * passPct) / 100),
-        });
-      }
-    });
-
-    if (academicFailed.length === 0) continue;
-
-    const overallPct = attemptedTotal > 0 ? (attemptedObtained / attemptedTotal) * 100 : 0;
-    const isPerExamFail = supplMode === 'PER_EXAM' && overallPct < passPct;
-    const failedCount = academicFailed.length;
-
-    // Under PER_EXAM, if aggregate >= passPct, student passed aggregate; only flag if failed aggregate or single/multi under PER_SUBJECT
-    if (supplMode === 'PER_EXAM' && overallPct >= passPct) continue;
-
-    totalSubjectFailures += failedCount;
-    if (failedCount === 1) singleSubjectFailures += 1;
-    else multipleSubjectFailures += 1;
-
-    let actionLabel = '';
-    let category = 'SUPPLEMENTARY';
-    if (supplMode === 'PER_EXAM') {
-      actionLabel = isPerExamFail ? 'Repeat Full Exam (PER_EXAM)' : 'Re-appear';
-      category = 'REPEAT';
-    } else if (failedCount === 1) {
-      actionLabel = 'Supplementary Eligible (PER_SUBJECT)';
-      category = 'SUPPLEMENTARY';
-    } else {
-      actionLabel = `Multiple Failures (${failedCount}) — Repeat / Multi-Suppl`;
-      category = 'REPEAT';
-    }
-
-    failureRows.push({
-      studentName: sName,
-      programName,
-      className,
-      failedSubjects: academicFailed.map(f => f.subjectName).join(', '),
-      marks: academicFailed.map(f => `${f.obt}/${f.tot}`).join(', '),
-      passMark: academicFailed.map(f => `${f.passMarkVal}/${f.tot}`).join(', '),
-      action: actionLabel,
-      _category: category,
+    if (category === 'SUPPLEMENTARY') single += 1; else repeat += 1;
+    if (anyAbsent || e.status === 'ABSENT') absentStudents += 1;
+    rows.push({
+      id: `${ex._id}_${st._id}`,
+      student: studentCell(st),
+      programClass: [ex.programId?.name, [ex.classId?.name, st.sectionId?.name].filter(Boolean).join(' - ')].filter(Boolean).join('\n'),
+      examName: ex.examName,
+      failedSubjects: overallOnly ? `Overall % below pass (${passPct}%)` : failed.map(f => f.name).join(', '),
+      marks: overallOnly ? `${e.result.obtainedMarks}/${e.result.totalMarks} (${e.result.percentage.toFixed(1)}%)` : failed.map(f => f.marks).join(', '),
+      passMark: overallOnly ? `${passPct}%` : failed.map(f => f.pass).join(', '),
+      action,
+      _tone: 'danger',
+      drilldownKey: 'exam-student-result-card',
+      drilldownFilters: { studentId: String(st._id), examIds: String(ex._id) },
     });
   }
-
-  const eligValues = parseMulti(query.eligibility)
-    .map(s => s.trim().toUpperCase())
-    .filter(s => s && s !== 'ALL');
-  let rows = failureRows;
-  if (eligValues.length > 0) {
-    const combined = [];
-    if (eligValues.includes('SUPPLEMENTARY')) {
-      combined.push(...failureRows.filter(r => r._category === 'SUPPLEMENTARY'));
-    }
-    if (eligValues.includes('REPEAT')) {
-      combined.push(...failureRows.filter(r => r._category === 'REPEAT'));
-    }
-    if (eligValues.includes('ABSENT_WITHHELD')) {
-      combined.push(...exceptionRows);
-    }
-    rows = combined;
-  }
-
-  const columns = [
-    { key: 'studentName', label: 'Student', align: 'left' },
-    { key: 'programName', label: 'Program', align: 'left' },
-    { key: 'className', label: 'Class', align: 'left' },
-    { key: 'failedSubjects', label: 'Failed subject(s)', align: 'left' },
-    { key: 'marks', label: 'Marks', align: 'right' },
-    { key: 'passMark', label: 'Pass mark', align: 'right' },
-    { key: 'action', label: 'Action', align: 'left' },
-  ];
-
-  const secondaryTables = exceptionRows.length > 0 && !(eligValues.length === 1 && eligValues[0] === 'ABSENT_WITHHELD')
-    ? [{
-        title: 'Absent / Withheld / Exempt Subject Entries (Separated from Academic Failures)',
-        columns,
-        rows: exceptionRows,
-      }]
-    : [];
+  rows.sort((a, b) => a.examName.localeCompare(b.examName) || a.student.localeCompare(b.student, undefined, { numeric: true }));
 
   return {
-    selectedFilters: buildSelectedFilters({
-      exam: exams.length === 1 ? exams[0] : null,
-      query,
-      extra: eligValues.length > 0 ? [{ label: 'Eligibility', value: eligValues.join(', ') }] : [],
-    }),
-    kpis: [
-      { label: 'Students failed', value: formatNum(failureRows.length), tone: failureRows.length > 0 ? 'danger' : 'success' },
-      { label: 'Subject failures', value: formatNum(totalSubjectFailures) },
-      { label: 'Multiple subject failures', value: formatNum(multipleSubjectFailures), tone: 'warning' },
-      { label: 'Single subject failures', value: formatNum(singleSubjectFailures), tone: 'info' },
+    selectedFilters: [
+      ...buildSelectedFilters({ exam: exams.length === 1 ? exams[0] : null, query }),
+      ...(search ? [{ label: 'Search', value: query.search }] : []),
+      ...(eligibility.length ? [{ label: 'Eligibility', value: eligibility.join(', ') }] : []),
     ],
-    columns,
+    kpis: [
+      { label: 'Students failed', value: formatNum(rows.length), tone: rows.length > 0 ? 'danger' : 'success' },
+      { label: 'Supplementary (1 subject)', value: formatNum(single), tone: 'info' },
+      { label: 'Repeat', value: formatNum(repeat), tone: 'warning' },
+      { label: 'Absent in a paper', value: formatNum(absentStudents), tone: absentStudents > 0 ? 'warning' : 'default' },
+    ],
+    columns: [
+      { key: 'student', label: 'Student', align: 'left' },
+      { key: 'programClass', label: 'Program / Class', align: 'left' },
+      { key: 'examName', label: 'Exam', align: 'left' },
+      { key: 'failedSubjects', label: 'Failed subject(s)', align: 'left', className: 'whitespace-normal max-w-[220px]' },
+      { key: 'marks', label: 'Marks', align: 'right', className: 'whitespace-normal max-w-[200px]' },
+      { key: 'passMark', label: 'Pass mark', align: 'right', className: 'whitespace-normal max-w-[200px]' },
+      { key: 'action', label: 'Action', align: 'left', className: 'whitespace-normal max-w-[220px]' },
+    ],
     rows,
     totalsRow: null,
-    secondaryTables,
     insight: {
-      severity: failureRows.length > 0 ? 'warning' : 'success',
-      message: `${failureRows.length} student(s) have actual academic failures (${singleSubjectFailures} single-subject, ${multipleSubjectFailures} multi-subject). ${exceptionRows.length} absent/withheld/exempt paper entries are tracked separately and never counted as academic failures.`,
+      severity: rows.length > 0 ? 'warning' : 'success',
+      message: `${rows.length} failed student-exam result(s), graded like official results: a subject is failed when absent (AB) or below its passing marks; absent students fail. Click a student to open their result card.`,
     },
   };
 }
@@ -1527,91 +1112,84 @@ async function buildFailuresSupplementary(query = {}) {
 // ---------------------------------------------------------------------------
 
 async function buildGradeDistribution(query = {}) {
-  const exams = await fetchMatchingExams(query);
-  const primaryExam = exams[0] || null;
-  const scheme = await resolveGradeScheme(query.gradeSchemeId, primaryExam);
-  const explicitSchemeRequested = Boolean(
-    query.gradeSchemeId && query.gradeSchemeId !== 'all' && query.gradeSchemeId !== 'default'
-  );
-  const passPct = explicitSchemeRequested
-    ? Number(scheme?.passPercentage ?? primaryExam?.passPercentage ?? 50)
-    : getEffectivePassPct(primaryExam, scheme);
+  const exams = await findExamsForQuery(pickFilters(query, ['examId', 'classId', 'sessionId']));
+  const entries = (await loadExamOutcomes(exams)).filter(e => e.status !== 'NOT_ENTERED');
 
-  const examIds = exams.map(e => e._id);
-  const students = exams.length ? await fetchActiveCohortStudents(query, exams) : [];
-  const studentSet = new Set(students.map(s => String(s._id)));
-  const marks = exams.length ? await fetchExamMarks(examIds) : [];
-
-  const marksByExamStu = new Map();
-  marks.forEach(m => {
-    if (!studentSet.has(m.studentIdStr)) return;
-    const key = `${m.examIdStr}_${m.studentIdStr}`;
-    if (!marksByExamStu.has(key)) marksByExamStu.set(key, []);
-    marksByExamStu.get(key).push(m);
-  });
-
-  const sortedBands = [...(scheme.bands || [])].sort((a, b) => Number(b.minPct) - Number(a.minPct));
-  const countsByGrade = new Map(sortedBands.map(b => [b.grade, 0]));
-
-  let appearedCount = 0;
-  let passedCount = 0;
-  let failedCount = 0;
-  let absentOrWithheld = 0;
-
-  for (const stMarks of marksByExamStu.values()) {
-    const summary = summarizeStudentMarksForExam(stMarks, passPct);
-    if (!summary.isAppeared || summary.isWithheld) {
-      if (summary.isAbsent || summary.isWithheld) absentOrWithheld += 1;
-      continue;
+  // Bands from the Grading Setup scheme(s) of these exams, highest first
+  const bands = new Map();
+  for (const e of entries) {
+    for (const b of e.scheme?.bands || []) {
+      if (!bands.has(String(b.grade))) bands.set(String(b.grade), b);
     }
-    appearedCount += 1;
-    if (summary.isPass) passedCount += 1;
-    else failedCount += 1;
-
-    const finalGrade = !summary.isPass ? 'F' : computeGradeWithScheme(summary.pct, { ...scheme, passPercentage: passPct }).grade;
-    countsByGrade.set(finalGrade, (countsByGrade.get(finalGrade) || 0) + 1);
   }
+  const sorted = [...bands.values()].sort((a, b) => Number(b.minPct) - Number(a.minPct));
+  const byGrade = new Map(sorted.map(b => [String(b.grade), []]));
+  for (const e of entries) {
+    // Official grade: absent students get F (Grading Setup has no absent grade)
+    const g = officialGrade(e).grade;
+    if (!byGrade.has(g)) byGrade.set(g, []);
+    byGrade.get(g).push(e);
+  }
+  const total = entries.length;
+  const t = tallyOutcomes(entries);
 
-  const rows = sortedBands.map(b => {
-    const count = countsByGrade.get(b.grade) || 0;
+  const studentColumns = [
+    { key: 'student', label: 'Student', align: 'left' },
+    { key: 'programClass', label: 'Program / Class', align: 'left' },
+    { key: 'examName', label: 'Exam', align: 'left' },
+    { key: 'marks', label: 'Marks', align: 'right' },
+    { key: 'percentage', label: '%', align: 'right' },
+    { key: 'result', label: 'Result', align: 'center' },
+  ];
+  const rows = [...byGrade.entries()].map(([grade, list]) => {
+    const band = bands.get(grade);
     return {
-      grade: b.grade,
-      bandRange: `${b.minPct}% – ${b.maxPct ?? 100}%`,
-      students: count,
-      share: formatPct(count, appearedCount),
-      interpretation: b.interpretation || '—',
-      _sharePct: pctValue(count, appearedCount),
+      id: grade,
+      grade,
+      bandRange: band ? `${band.minPct}% – ${band.maxPct ?? 100}%` : '—',
+      students: list.length,
+      share: formatPct(list.length, total),
+      interpretation: band?.interpretation || '—',
+      _sharePct: pctValue(list.length, total),
+      dialog: {
+        title: `Grade ${grade} — ${list.length} student(s)`,
+        columns: studentColumns,
+        rows: list
+          .sort((a, b) => String(a.student.rollNumber || '').localeCompare(String(b.student.rollNumber || ''), undefined, { numeric: true }))
+          .map(e => ({
+            student: studentCell(e.student),
+            programClass: [e.exam.programId?.name, [e.exam.classId?.name, e.student.sectionId?.name].filter(Boolean).join(' - ')].filter(Boolean).join('\n'),
+            examName: e.exam.examName,
+            marks: e.result ? `${e.result.obtainedMarks}/${e.result.totalMarks}` : 'Absent',
+            percentage: e.result ? `${e.result.percentage.toFixed(1)}%` : '0.0%',
+            result: officialGrade(e).result,
+          })),
+      },
     };
   });
-
-  const topBandCount = sortedBands
-    .filter(b => /^(A\+|A)$/i.test(String(b.grade).trim()))
-    .reduce((sum, b) => sum + (countsByGrade.get(b.grade) || 0), 0);
+  const schemeNames = [...new Set(entries.map(e => e.scheme?.name).filter(Boolean))];
 
   return {
-    selectedFilters: buildSelectedFilters({ exam: exams.length === 1 ? primaryExam : null, query, scheme }),
+    selectedFilters: [
+      ...buildSelectedFilters({ exam: exams.length === 1 ? exams[0] : null, query }),
+      ...(schemeNames.length ? [{ label: 'Grade Scheme', value: schemeNames.join(', ') }] : []),
+    ],
     kpis: [
-      { label: 'Appeared', value: formatNum(appearedCount), tone: 'info' },
-      { label: 'Passed', value: formatNum(passedCount), tone: 'success' },
-      { label: 'Failed', value: formatNum(failedCount), tone: failedCount > 0 ? 'danger' : 'default' },
-      { label: 'Top Grade Band (A / A+)', value: `${formatNum(topBandCount)} (${formatPct(topBandCount, appearedCount)})` },
+      { label: 'Graded students', value: formatNum(total), tone: 'info' },
+      { label: 'Passed', value: formatNum(t.passed), tone: 'success' },
+      { label: 'Failed', value: formatNum(t.failed), tone: t.failed > 0 ? 'danger' : 'default' },
+      { label: 'Pass rate (%)', value: formatPct(t.passed, t.passed + t.failed), tone: 'success' },
     ],
     columns: [
       { key: 'grade', label: 'Grade', align: 'center' },
       { key: 'bandRange', label: 'Percentage band', align: 'center' },
       { key: 'students', label: 'Students', align: 'right' },
-      { key: 'share', label: 'Share of appeared', align: 'right' },
+      { key: 'share', label: 'Share', align: 'right' },
       { key: 'interpretation', label: 'Interpretation', align: 'left' },
     ],
     rows,
-    totalsRow: appearedCount > 0
-      ? {
-          grade: 'Total',
-          bandRange: `Pass >= ${passPct}%`,
-          students: appearedCount,
-          share: '100.0%',
-          interpretation: `${passedCount} Passed / ${failedCount} Failed`,
-        }
+    totalsRow: total > 0
+      ? { grade: 'Total', bandRange: '', students: total, share: '100.0%', interpretation: `${t.passed} passed / ${t.failed} failed` }
       : null,
     charts: [
       {
@@ -1627,9 +1205,8 @@ async function buildGradeDistribution(query = {}) {
     ],
     insight: {
       severity: 'info',
-      message: `Evaluated ${appearedCount} appeared result(s) against "${scheme.name}" (Pass >= ${passPct}%).${absentOrWithheld ? ` ${absentOrWithheld} absent/withheld record(s) excluded from grade bands.` : ''}`,
+      message: `${total} graded result(s) using ${schemeNames.map(n => `"${n}"`).join(', ') || 'the Grading Setup scheme'}, the same grades as official results (failed and absent students are F). Students with no marks are left out. Click a grade to see its students.`,
     },
-    rawExtra: { gradeScheme: scheme },
   };
 }
 
@@ -1638,176 +1215,160 @@ async function buildGradeDistribution(query = {}) {
 // ---------------------------------------------------------------------------
 
 async function buildMarksVerification(query = {}) {
-  const exams = await fetchMatchingExams(query);
-  const examIds = exams.map(e => e._id);
-  const subjectIdsFilter = toObjectIds(query.subjectId);
-  const subjectFilterSet = new Set(subjectIdsFilter.map(String));
+  const exams = await findExamsForQuery(pickFilters(query, ['examId', 'classId', 'sessionId']));
+  const entries = await loadExamOutcomes(exams, { sectionIds: toObjectIds(query.sectionId).map(String) });
+  const studentFilter = !isAllValue(query.studentId) ? String(query.studentId) : '';
+  const subjectFilter = new Set(toObjectIds(query.subjectId).map(String));
+  const statusFilter = parseMulti(query.status).map(s => s.trim().toUpperCase()).filter(s => s && s !== 'ALL');
 
-  // Active enrolled students grouped by (programId, classId)
-  const students = exams.length ? await fetchActiveCohortStudents({}, exams) : [];
-  const activeCountByCohort = new Map();
-  const activeStudentSet = new Set();
-  students.forEach(s => {
-    activeStudentSet.add(String(s._id));
-    const key = `${extractId(s.programId)}_${extractId(s.classId)}`;
-    activeCountByCohort.set(key, (activeCountByCohort.get(key) || 0) + 1);
-  });
+  // Teacher filter: classes / sections / subjects the teacher is mapped to
+  const teacherIds = toObjectIds(query.teacherId);
+  let teacherPairs = null;
+  if (teacherIds.length > 0) {
+    const maps = await TeacherMapping.find({ mappingType: 'SUBJECT', teacherId: { $in: teacherIds } }).select('classId sectionId subjectId').lean();
+    teacherPairs = new Set(maps.map(m => `${extractId(m.classId)}_${extractId(m.sectionId)}_${extractId(m.subjectId)}`));
+  }
+  const sectionIds = [...new Set(entries.map(e => e.sectionId).filter(Boolean))];
+  const sectionNames = new Map(sectionIds.length ? (await Section.find({ _id: { $in: sectionIds } }).select('name').lean()).map(s => [String(s._id), s.name]) : []);
+  const userIds = [...new Set(entries.flatMap(e => e.marks.map(m => extractId(m.enteredBy))).filter(Boolean))];
+  const userNames = new Map(userIds.length ? (await User.find({ _id: { $in: userIds } }).select('name email').lean()).map(u => [String(u._id), u.name || u.email]) : []);
+  const subjectNames = new Map();
+  exams.forEach(ex => (ex.schedule || []).forEach(i => i.subjectId?.name && subjectNames.set(extractId(i.subjectId), i.subjectId.name)));
+  const missingNames = [...new Set(entries.flatMap(e => e.marks.map(m => extractId(m.subjectId))))].filter(id => !subjectNames.has(id));
+  if (missingNames.length) (await Subject.find({ _id: { $in: missingNames } }).select('name').lean()).forEach(s => subjectNames.set(String(s._id), s.name));
 
-  // Teacher mappings for subject teacher lookup & teacherId filter
-  const tmFilter = { mappingType: 'SUBJECT', subjectId: { $ne: null } };
-  const reqTeacherIds = toObjectIds(query.teacherId);
-  applyMultiIdFilter(tmFilter, 'teacherId', query.teacherId);
-  const teacherMappings = await TeacherMapping.find(tmFilter).populate('teacherId', 'name staffId').lean();
-  const teacherByClassSubject = new Map();
-  teacherMappings.forEach(tm => {
-    const key = `${extractId(tm.classId)}_${extractId(tm.subjectId)}`;
-    if (!teacherByClassSubject.has(key)) teacherByClassSubject.set(key, []);
-    if (tm.teacherId?.name) teacherByClassSubject.get(key).push(tm.teacherId.name);
-  });
-
-  const marks = await fetchExamMarks(examIds, { subjectIds: subjectIdsFilter });
-  const marksByExamSub = new Map();
-  marks.forEach(m => {
-    if (!activeStudentSet.has(m.studentIdStr)) return;
-    const key = `${m.examIdStr}_${m.subjectIdStr}`;
-    if (!marksByExamSub.has(key)) marksByExamSub.set(key, []);
-    marksByExamSub.get(key).push(m);
-  });
-
-  const allRows = [];
-  for (const ex of exams) {
-    const exId = String(ex._id);
-    const progId = extractId(ex.programId);
-    const clsId = extractId(ex.classId);
-    const expected = activeCountByCohort.get(`${progId}_${clsId}`) || 0;
-
-    // Scheduled subjects + any unscheduled subjects with entered marks
-    const subEntries = new Map();
-    (ex.schedule || []).forEach(item => {
-      const sId = extractId(item.subjectId);
-      if (sId) subEntries.set(sId, item.subjectId?.name || 'Subject');
-    });
-    marks.forEach(m => {
-      if (m.examIdStr === exId && m.subjectIdStr && !subEntries.has(m.subjectIdStr)) {
-        subEntries.set(m.subjectIdStr, m.subjectName || 'Subject');
-      }
-    });
-
-    for (const [subId, subName] of subEntries.entries()) {
-      if (subjectFilterSet.size > 0 && !subjectFilterSet.has(subId)) continue;
-      const teachers = teacherByClassSubject.get(`${clsId}_${subId}`) || [];
-      if (reqTeacherIds.length > 0 && teachers.length === 0) {
-        continue;
-      }
-
-      const subMarks = marksByExamSub.get(`${exId}_${subId}`) || [];
-      const entered = subMarks.length;
-      const verified = subMarks.filter(m => m.verified === true).length;
-      const pending = Math.max(0, entered - verified);
-      const missing = Math.max(0, expected - entered);
-
-      let rowStatus = 'VERIFIED';
-      if (entered === 0 || missing > 0) rowStatus = entered === 0 ? 'MISSING' : (pending > 0 ? 'PENDING_VERIFICATION' : 'MISSING');
-      else if (pending > 0) rowStatus = 'PENDING_VERIFICATION';
-
-      const lockTag = ex.resultLocked ? 'Locked' : 'Unlocked';
-      const statusLabel =
-        entered === 0
-          ? `Missing (${expected})`
-          : missing > 0
-            ? `Partial (${missing} missing, ${pending} unverified)`
-            : pending > 0
-              ? `Pending Verification (${pending})`
-              : 'Verified';
-
-      allRows.push({
-        programName: ex.programId?.name || 'Program',
-        subjectName: subName,
-        teacherName: teachers.length ? [...new Set(teachers)].join(', ') : 'Unassigned',
-        expected,
-        entered,
-        verified,
-        pending,
-        lockStatus: `${statusLabel} • ${lockTag}`,
-        _rowStatus: rowStatus,
-        _missing: missing,
-        actionContext: {
-          examId: exId,
-          subjectId: subId,
-          verified: pending > 0 || entered === 0 ? 'true' : 'false',
-          resultLocked: ex.resultLocked ? 'false' : 'true',
-        },
-        _meta: {
-          examId: exId,
-          examName: ex.examName,
-          subjectId: subId,
-          resultLocked: Boolean(ex.resultLocked),
-        },
-      });
+  // One row per class exam (all its sections together); behind it, the students x subjects marks sheet
+  const groups = new Map();
+  for (const e of entries) {
+    if (studentFilter && String(e.student._id) !== studentFilter) continue;
+    const ex = e.exam;
+    const key = String(ex._id);
+    if (!groups.has(key)) {
+      const scheduled = (ex.schedule || []).map(i => extractId(i.subjectId));
+      groups.set(key, { ex, subjects: [...new Set(scheduled)], entries: [] });
     }
+    const g = groups.get(key);
+    e.marks.forEach(m => { const sid = extractId(m.subjectId); if (!g.subjects.includes(sid)) g.subjects.push(sid); });
+    g.entries.push(e);
   }
 
-  const statusValues = parseMulti(query.status)
-    .map(s => s.trim().toUpperCase())
-    .filter(s => s && s !== 'ALL');
-  const rows = statusValues.length === 0
-    ? allRows
-    : allRows.filter(r => statusValues.some(st => {
-        if (st === 'MISSING') return r._missing > 0 || r.entered === 0;
-        if (st === 'PENDING_VERIFICATION') return r.pending > 0;
-        if (st === 'VERIFIED') return r.entered > 0 && r.pending === 0 && r._missing === 0;
-        return true;
-      }));
+  const list = [];
+  for (const g of groups.values()) {
+    const classId = extractId(g.ex.classId);
+    // Teacher filter: subjects the teacher has in any section of this class
+    const subjects = g.subjects.filter(sid =>
+      (subjectFilter.size === 0 || subjectFilter.has(sid)) &&
+      (!teacherPairs || g.entries.some(e => teacherPairs.has(`${classId}_${e.sectionId}_${sid}`))));
+    if (subjects.length === 0) continue;
+    const schedule = new Map((g.ex.schedule || []).map(i => [extractId(i.subjectId), i]));
+    const c = { students: g.entries.length, expected: 0, entered: 0, verified: 0, markIds: [] };
+    const sheet = g.entries
+      .sort((a, b) =>
+        String(sectionNames.get(a.sectionId) || '').localeCompare(String(sectionNames.get(b.sectionId) || '')) ||
+        String(a.student.rollNumber || '').localeCompare(String(b.student.rollNumber || ''), undefined, { numeric: true }))
+      .map(e => {
+        const bySubject = new Map(e.marks.map(m => [extractId(m.subjectId), m]));
+        // Cell: marks (✓ = verified); small note below: who entered them and when
+        const row = { student: studentCell(e.student), section: sectionNames.get(e.sectionId) || '—', cellNotes: {} };
+        for (const sid of subjects) {
+          const m = bySubject.get(sid);
+          if (!e.taken.has(sid)) { row[`sub_${sid}`] = '—'; continue; } // subject not taken: no mark expected
+          c.expected += 1;
+          if (!m) { row[`sub_${sid}`] = 'Missing'; continue; }
+          c.entered += 1;
+          if (m.verified) c.verified += 1;
+          c.markIds.push(String(m._id));
+          const total = Number(m.totalMarks || schedule.get(sid)?.totalMarks || 100);
+          row[`sub_${sid}`] = `${m.isAbsent ? `AB/${total}` : `${Number(m.obtainedMarks || 0)}/${total}`}${m.verified ? ' ✓' : ''}`;
+          row.cellNotes[`sub_${sid}`] = [userNames.get(extractId(m.enteredBy)), m.createdAt ? formatDate(m.createdAt) : ''].filter(Boolean).join(' · ');
+        }
+        return row;
+      });
+    const status = c.entered < c.expected ? 'MISSING' : c.verified < c.entered ? 'PENDING_VERIFICATION' : 'VERIFIED';
+    if (statusFilter.length && !statusFilter.includes(status)) continue;
+    list.push({ g, subjects, c, status, sheet });
+  }
+  list.sort((a, b) =>
+    String(a.g.ex.examName).localeCompare(String(b.g.ex.examName)) ||
+    String(a.g.ex.programId?.name || '').localeCompare(String(b.g.ex.programId?.name || '')) ||
+    String(a.g.ex.classId?.name || '').localeCompare(String(b.g.ex.classId?.name || '')));
 
-  const totals = rows.reduce(
-    (acc, r) => ({
-      expected: acc.expected + r.expected,
-      entered: acc.entered + r.entered,
-      missing: acc.missing + r._missing,
-      verified: acc.verified + r.verified,
-      pending: acc.pending + r.pending,
-    }),
-    { expected: 0, entered: 0, missing: 0, verified: 0, pending: 0 }
-  );
+  const sum = (k) => list.reduce((s, x) => s + x.c[k], 0);
+  const t = { students: sum('students'), expected: sum('expected'), entered: sum('entered'), verified: sum('verified') };
+  const statusText = { MISSING: 'Marks missing', PENDING_VERIFICATION: 'Pending verification', VERIFIED: 'Verified' };
+  const rows = list.map(({ g, subjects, c, status, sheet }) => {
+    const classSection = [g.ex.programId?.name, g.ex.classId?.name].filter(Boolean).join(' - ');
+    return {
+      id: String(g.ex._id),
+      examName: g.ex.examName,
+      classSection,
+      subjects: subjects.length,
+      students: c.students,
+      expected: c.expected,
+      entered: c.entered,
+      missing: c.expected - c.entered,
+      verified: c.verified,
+      pending: c.entered - c.verified,
+      status: `${statusText[status]} • ${g.ex.resultLocked ? 'Locked' : 'Open'}`,
+      ...(status === 'MISSING' ? { _tone: 'danger' } : {}),
+      actionContext: {
+        examId: String(g.ex._id),
+        markIds: c.markIds.join(','),
+        verified: c.entered > c.verified ? 'true' : 'false',
+        resultLocked: g.ex.resultLocked ? 'false' : 'true',
+      },
+      childScreen: {
+        title: `${g.ex.examName} — ${classSection}`,
+        subtitle: `✓ = verified · small text = who entered the marks and when · Missing = not entered · — = subject not taken. ${g.ex.resultLocked ? 'Locked: marks entry is closed.' : 'Open for marks entry.'}`,
+        kpis: [
+          { label: 'Students', value: formatNum(c.students) },
+          { label: 'Entered', value: `${formatNum(c.entered)} / ${formatNum(c.expected)}`, tone: 'info' },
+          { label: 'Verified', value: formatNum(c.verified), tone: 'success' },
+          { label: 'Missing', value: formatNum(c.expected - c.entered), tone: c.expected > c.entered ? 'danger' : 'default' },
+        ],
+        columns: [
+          { key: 'student', label: 'Student', align: 'left' },
+          { key: 'section', label: 'Section', align: 'left' },
+          ...subjects.map(sid => ({ key: `sub_${sid}`, label: subjectNames.get(sid) || 'Subject', align: 'center' })),
+        ],
+        rows: sheet,
+      },
+    };
+  });
 
   return {
-    selectedFilters: buildSelectedFilters({
-      exam: exams.length === 1 ? exams[0] : null,
-      query,
-      extra: statusValues.length > 0 ? [{ label: 'Verification Status', value: statusValues.join(', ') }] : [],
-    }),
-    kpis: [
-      { label: 'Expected mark entries', value: formatNum(totals.expected) },
-      { label: 'Entered', value: formatNum(totals.entered), tone: 'info' },
-      { label: 'Missing', value: formatNum(totals.missing), tone: totals.missing > 0 ? 'danger' : 'success' },
-      { label: 'Verified', value: formatNum(totals.verified), tone: 'success' },
+    selectedFilters: [
+      ...buildSelectedFilters({ exam: exams.length === 1 ? exams[0] : null, query }),
+      ...(statusFilter.length ? [{ label: 'Status', value: statusFilter.join(', ') }] : []),
     ],
+    kpis: [
+      { label: 'Students', value: formatNum(t.students) },
+      { label: 'Expected entries', value: formatNum(t.expected) },
+      { label: 'Entered', value: formatNum(t.entered), tone: 'info' },
+      { label: 'Missing', value: formatNum(t.expected - t.entered), tone: t.expected > t.entered ? 'danger' : 'success' },
+      { label: 'Verified', value: formatNum(t.verified), tone: 'success' },
+      { label: 'Pending verification', value: formatNum(t.entered - t.verified), tone: t.entered > t.verified ? 'warning' : 'default' },
+    ],
+    kpiLimit: 6,
     columns: [
-      { key: 'programName', label: 'Program', align: 'left' },
-      { key: 'subjectName', label: 'Subject', align: 'left' },
-      { key: 'teacherName', label: 'Teacher', align: 'left' },
+      { key: 'examName', label: 'Exam', align: 'left' },
+      { key: 'classSection', label: 'Program / Class', align: 'left' },
+      { key: 'subjects', label: 'Subjects', align: 'right' },
+      { key: 'students', label: 'Students', align: 'right' },
       { key: 'expected', label: 'Expected', align: 'right' },
       { key: 'entered', label: 'Entered', align: 'right' },
+      { key: 'missing', label: 'Missing', align: 'right' },
       { key: 'verified', label: 'Verified', align: 'right' },
       { key: 'pending', label: 'Pending', align: 'right' },
-      { key: 'lockStatus', label: 'Verification / Lock', align: 'left' },
+      { key: 'status', label: 'Status', align: 'left' },
     ],
     rows,
     totalsRow: rows.length
-      ? {
-          programName: 'Total',
-          subjectName: `${rows.length} paper(s)`,
-          teacherName: '—',
-          expected: totals.expected,
-          entered: totals.entered,
-          verified: totals.verified,
-          pending: totals.pending,
-          lockStatus: `${totals.missing} missing`,
-        }
+      ? { examName: `${rows.length} class sheet(s)`, students: t.students, expected: t.expected, entered: t.entered, missing: t.expected - t.entered, verified: t.verified, pending: t.entered - t.verified }
       : null,
     insight: {
-      severity: totals.missing > 0 || totals.pending > 0 ? 'warning' : 'success',
-      message: `${totals.entered} of ${totals.expected} expected entries recorded (${totals.verified} verified, ${totals.pending} pending verification, ${totals.missing} missing).`,
+      severity: t.expected > t.entered || t.entered > t.verified ? 'warning' : 'success',
+      message: `${t.entered} of ${t.expected} expected marks entered, ${t.verified} verified. Each row is one class, all sections together (the Section filter narrows it). Click a class for its marks sheet. Verify Marks verifies that class's entered marks; Lock closes marks entry for the exam for everyone.`,
     },
   };
 }
@@ -1817,133 +1378,78 @@ async function buildMarksVerification(query = {}) {
 // ---------------------------------------------------------------------------
 
 async function buildExamAttendanceAbsenteeism(query = {}) {
-  const exams = await fetchMatchingExams(query);
-  const examIds = exams.map(e => e._id);
-  const subjectIdsFilter = toObjectIds(query.subjectId);
-  const subjectFilterSet = new Set(subjectIdsFilter.map(String));
+  const exams = await findExamsForQuery(query);
+  const entries = await loadExamOutcomes(exams);
+  const subjectFilter = new Set(toObjectIds(query.subjectId).map(String));
+  const subjectNames = new Map();
+  exams.forEach(ex => (ex.schedule || []).forEach(i => i.subjectId?.name && subjectNames.set(extractId(i.subjectId), i.subjectId.name)));
+  const missing = [...new Set(entries.flatMap(e => e.marks.map(m => extractId(m.subjectId))))].filter(id => !subjectNames.has(id));
+  if (missing.length) (await Subject.find({ _id: { $in: missing } }).select('name').lean()).forEach(s => subjectNames.set(String(s._id), s.name));
 
-  const students = exams.length ? await fetchActiveCohortStudents({}, exams) : [];
-  const activeCountByCohort = new Map();
-  const activeStudentSet = new Set();
-  students.forEach(s => {
-    activeStudentSet.add(String(s._id));
-    const key = `${extractId(s.programId)}_${extractId(s.classId)}`;
-    activeCountByCohort.set(key, (activeCountByCohort.get(key) || 0) + 1);
-  });
-
-  // Strictly join Exam.schedule with ExamMarks (isAbsent, isExempt); never daily class Attendance
-  const marks = await fetchExamMarks(examIds, { subjectIds: subjectIdsFilter });
-  const marksByExamSub = new Map();
-  marks.forEach(m => {
-    if (!activeStudentSet.has(m.studentIdStr)) return;
-    const key = `${m.examIdStr}_${m.subjectIdStr}`;
-    if (!marksByExamSub.has(key)) marksByExamSub.set(key, []);
-    marksByExamSub.get(key).push(m);
-  });
-
-  const dateFrom = query.dateFrom ? String(query.dateFrom).slice(0, 10) : '';
-  const dateTo = query.dateTo ? String(query.dateTo).slice(0, 10) : '';
-
-  const rows = [];
-  let totalRegistered = 0;
-  let totalAppeared = 0;
-  let totalAbsent = 0;
-  let totalExempt = 0;
-
-  for (const ex of exams) {
-    const exId = String(ex._id);
-    const cohortCount = activeCountByCohort.get(`${extractId(ex.programId)}_${extractId(ex.classId)}`) || 0;
-    const progName = ex.programId?.name || 'Program';
-
-    const scheduledItems = [...(ex.schedule || [])];
-    const scheduledSubIds = new Set(scheduledItems.map(s => extractId(s.subjectId)));
-
-    // Include any marks whose subject wasn't listed in schedule
-    marks.forEach(m => {
-      if (m.examIdStr === exId && m.subjectIdStr && !scheduledSubIds.has(m.subjectIdStr)) {
-        scheduledSubIds.add(m.subjectIdStr);
-        scheduledItems.push({
-          subjectId: { _id: m.subjectIdStr, name: m.subjectName },
-          date: ex.startDate,
+  // One row per paper (exam + subject): the exam's students, who sat it, who was absent, whose marks are missing
+  const papers = new Map();
+  for (const e of entries) {
+    const ex = e.exam;
+    const schedule = new Map((ex.schedule || []).map(i => [extractId(i.subjectId), i]));
+    const marksBySubject = new Map(e.marks.map(m => [extractId(m.subjectId), m]));
+    for (const sid of new Set([...schedule.keys(), ...marksBySubject.keys()])) {
+      if (!e.taken.has(sid)) continue; // a paper counts only the students who take the subject
+      if (subjectFilter.size > 0 && !subjectFilter.has(sid)) continue;
+      const m = marksBySubject.get(sid);
+      if (m?.isExempt) continue;
+      const key = `${ex._id}_${sid}`;
+      if (!papers.has(key)) {
+        papers.set(key, {
+          date: String(schedule.get(sid)?.date || ex.startDate || '').slice(0, 10),
+          examName: ex.examName,
+          programClass: [ex.programId?.name, ex.classId?.name].filter(Boolean).join(' — '),
+          subjectName: subjectNames.get(sid) || 'Subject',
+          students: 0, present: 0, absent: 0, notEntered: 0,
         });
       }
-    });
-
-    for (const item of scheduledItems) {
-      const subId = extractId(item.subjectId);
-      if (!subId) continue;
-      if (subjectFilterSet.size > 0 && !subjectFilterSet.has(subId)) continue;
-      const paperDate = String(item.date || ex.startDate || '').slice(0, 10);
-      if (dateFrom && paperDate && paperDate < dateFrom) continue;
-      if (dateTo && paperDate && paperDate > dateTo) continue;
-
-      const subMarks = marksByExamSub.get(`${exId}_${subId}`) || [];
-      const exempt = subMarks.filter(m => m.isExempt).length;
-      const absent = subMarks.filter(m => !m.isExempt && m.isAbsent).length;
-      const appeared = subMarks.filter(m => !m.isExempt && !m.isAbsent).length;
-      const registered = Math.max(appeared + absent, cohortCount - exempt);
-
-      totalRegistered += registered;
-      totalAppeared += appeared;
-      totalAbsent += absent;
-      totalExempt += exempt;
-
-      rows.push({
-        date: paperDate ? formatDate(paperDate) : '—',
-        _rawDate: paperDate,
-        subjectName: item.subjectId?.name || subMarks[0]?.subjectName || 'Subject',
-        programName: progName,
-        registered,
-        appeared,
-        absent,
-        attendancePct: formatPct(appeared, registered),
-      });
+      const p = papers.get(key);
+      p.students += 1;
+      if (!m) p.notEntered += 1;
+      else if (m.isAbsent) p.absent += 1;
+      else p.present += 1;
     }
   }
-
-  rows.sort((a, b) => (a._rawDate || '').localeCompare(b._rawDate || ''));
-
-  const totalsRow = rows.length
-    ? {
-        date: 'Total',
-        subjectName: `${rows.length} paper(s)`,
-        programName: 'All Programs',
-        registered: totalRegistered,
-        appeared: totalAppeared,
-        absent: totalAbsent,
-        attendancePct: formatPct(totalAppeared, totalRegistered),
-      }
-    : null;
+  const list = [...papers.values()].sort((a, b) =>
+    a.date.localeCompare(b.date) || a.programClass.localeCompare(b.programClass) || a.subjectName.localeCompare(b.subjectName));
+  const sum = (k) => list.reduce((s, p) => s + p[k], 0);
+  const g = { students: sum('students'), present: sum('present'), absent: sum('absent'), notEntered: sum('notEntered') };
+  const row = (p) => ({
+    students: p.students,
+    present: p.present,
+    absent: p.absent,
+    notEntered: p.notEntered,
+    attendancePct: formatPct(p.present, p.present + p.absent),
+  });
 
   return {
-    selectedFilters: buildSelectedFilters({
-      exam: exams.length === 1 ? exams[0] : null,
-      query,
-      extra: [
-        dateFrom ? { label: 'From Date', value: dateFrom } : null,
-        dateTo ? { label: 'To Date', value: dateTo } : null,
-      ].filter(Boolean),
-    }),
+    selectedFilters: await outcomeSelectedFilters(query, exams),
     kpis: [
-      { label: 'Expected paper entries', value: formatNum(totalRegistered) },
-      { label: 'Appeared', value: formatNum(totalAppeared), tone: 'info' },
-      { label: 'Absent', value: formatNum(totalAbsent), tone: totalAbsent > 0 ? 'warning' : 'default' },
-      { label: 'Exam attendance %', value: formatPct(totalAppeared, totalRegistered), tone: 'success' },
+      { label: 'Students (all papers)', value: formatNum(g.students) },
+      { label: 'Present', value: formatNum(g.present), tone: 'info' },
+      { label: 'Absent', value: formatNum(g.absent), tone: g.absent > 0 ? 'warning' : 'default' },
+      { label: 'Attendance %', value: formatPct(g.present, g.present + g.absent), tone: 'success' },
     ],
     columns: [
       { key: 'date', label: 'Date', align: 'left' },
+      { key: 'examName', label: 'Exam', align: 'left' },
+      { key: 'programClass', label: 'Program / Class', align: 'left' },
       { key: 'subjectName', label: 'Subject', align: 'left' },
-      { key: 'programName', label: 'Program', align: 'left' },
-      { key: 'registered', label: 'Registered', align: 'right' },
-      { key: 'appeared', label: 'Appeared', align: 'right' },
+      { key: 'students', label: 'Students', align: 'right' },
+      { key: 'present', label: 'Present', align: 'right' },
       { key: 'absent', label: 'Absent', align: 'right' },
+      { key: 'notEntered', label: 'Marks not entered', align: 'right' },
       { key: 'attendancePct', label: 'Attendance %', align: 'right' },
     ],
-    rows,
-    totalsRow,
+    rows: list.map(p => ({ date: p.date ? formatDate(p.date) : '—', examName: p.examName, programClass: p.programClass, subjectName: p.subjectName, ...row(p) })),
+    totalsRow: list.length ? { date: 'Total', examName: '', programClass: '', subjectName: `${list.length} paper(s)`, ...row(g) } : null,
     insight: {
-      severity: totalAbsent > 0 ? 'warning' : 'info',
-      message: `Computed strictly from Exam.schedule and ExamMarks (${totalAppeared} appeared, ${totalAbsent} absent${totalExempt ? `, ${totalExempt} exempt excluded` : ''}). Daily class attendance is excluded.`,
+      severity: g.absent > 0 ? 'warning' : 'info',
+      message: `${list.length} paper(s): ${g.present} present, ${g.absent} absent${g.notEntered ? `, ${g.notEntered} with marks not entered` : ''}, from exam marks for the same students as official results (daily class attendance is not used). Attendance % = present / (present + absent).`,
     },
   };
 }
@@ -2060,11 +1566,23 @@ async function saveGradeSchemeAction(payload = {}, ctx = {}) {
   return { saved: true, message: `Saved grading rules "${saved.name}".`, gradeScheme: saved };
 }
 
+/** Verifying and locking marks need Examination > Marks Entry > "Verify & Lock Marks" (staff permissions). */
+async function requireVerifyPermission(reqUser) {
+  if (reqUser && !(await hasPermission(reqUser, 'Examination', 'marks', 'verify'))) {
+    const err = new Error('You do not have permission to verify or lock exam marks. Ask an administrator to allow "Verify & Lock Marks" for you.');
+    err.statusCode = 403;
+    throw err;
+  }
+}
+
 async function verifySubjectMarksAction(payload = {}, ctx = {}) {
   const reqUser = getReqUser(ctx);
+  await requireVerifyPermission(reqUser);
   const { examId, subjectId } = payload;
-  if (!mongoose.Types.ObjectId.isValid(examId) || !mongoose.Types.ObjectId.isValid(subjectId)) {
-    const err = new Error('Please choose a valid exam paper row before verifying marks');
+  // markIds: the entries of one class sheet (report row); otherwise a whole exam paper (exam + subject)
+  const markIds = String(payload.markIds || '').split(',').filter(id => mongoose.Types.ObjectId.isValid(id));
+  if (!mongoose.Types.ObjectId.isValid(examId) || (markIds.length === 0 && !mongoose.Types.ObjectId.isValid(subjectId))) {
+    const err = new Error('Please choose a valid exam row before verifying marks');
     err.statusCode = 400;
     throw err;
   }
@@ -2074,7 +1592,10 @@ async function verifySubjectMarksAction(payload = {}, ctx = {}) {
     verifiedBy: verified ? (reqUser?.id || null) : null,
     verifiedAt: verified ? new Date() : null,
   };
-  const res = await ExamMarks.updateMany({ examId, subjectId }, { $set: update });
+  const res = await ExamMarks.updateMany(
+    markIds.length ? { examId, _id: { $in: markIds } } : { examId, subjectId },
+    { $set: update }
+  );
 
   await ActivityLog.create({
     userId: reqUser?.id || null,
@@ -2085,17 +1606,18 @@ async function verifySubjectMarksAction(payload = {}, ctx = {}) {
     subModule: 'Marks Entry',
     action: verified ? 'VERIFY_SUBJECT_MARKS' : 'UNVERIFY_SUBJECT_MARKS',
     actionType: 'UPDATE',
-    description: `${verified ? 'Verified' : 'Unverified'} ${res.modifiedCount || 0} marks entries for exam ${examId}, subject ${subjectId}`,
+    description: `${verified ? 'Verified' : 'Unverified'} ${res.modifiedCount || 0} marks entries for exam ${examId}${subjectId ? `, subject ${subjectId}` : ''}`,
     endpoint: '/api/reports/exam-marks-verification/action',
     targetEntity: { entityType: 'ExamMarks', entityId: `${examId}_${subjectId}` },
     status: 'SUCCESS',
   }).catch(() => {});
 
-  return { verified, examId, subjectId, modifiedCount: res.modifiedCount || 0, message: `Subject marks ${verified ? 'verified' : 'reopened for review'}.` };
+  return { verified, examId, subjectId: subjectId || null, modifiedCount: res.modifiedCount || 0, message: `${res.modifiedCount || 0} marks ${verified ? 'verified' : 'reopened for review'}.` };
 }
 
 async function toggleExamLockAction(payload = {}, ctx = {}) {
   const reqUser = getReqUser(ctx);
+  await requireVerifyPermission(reqUser);
   const { examId } = payload;
   if (!mongoose.Types.ObjectId.isValid(examId)) {
     const err = new Error('Please select a valid exam row to lock or unlock');
@@ -2159,24 +1681,8 @@ const CATALOG = [
     rbacModule: 'Examination',
     rbacSubModule: 'results',
     title: 'Institutional Examination Analysis',
-    purpose: 'Analyze institutional pass rates, absenteeism, and weighted marks performance across programs.',
-    filterSchema: [
-      makeExamProgramFilter(),
-      { key: 'sessionId', label: 'Academic Session', type: 'select', optionsSource: 'sessions' },
-      { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
-      { key: 'subjectId', label: 'Subject', type: 'select', optionsSource: 'subjects' },
-      {
-        key: 'resultStatus',
-        label: 'Result Status',
-        type: 'select',
-        options: [
-          { value: 'ALL', label: 'All' },
-          { value: 'PASSED', label: 'Passed' },
-          { value: 'FAILED', label: 'Failed' },
-          { value: 'ABSENT', label: 'Absent' },
-        ],
-      },
-    ],
+    purpose: 'Pass, fail and attendance counts per program, graded with the Grading Setup schemes. Click a program to open the Class Result Gazette for its classes.',
+    filterSchema: examOutcomeFilters(),
   },
   {
     key: 'exam-class-gazette',
@@ -2190,10 +1696,11 @@ const CATALOG = [
     purpose: 'Official subject-by-subject class result sheet with totals, percentages, grades, and approval signatures.',
     signatures: ['Class Teacher', 'Examination In-Charge', 'Principal'],
     filterSchema: [
-      makeExamProgramFilter(),
-      { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
+      { key: 'sessionId', label: 'Academic Session', type: 'select', optionsSource: 'sessions' },
+      examProgramFilter(),
+      { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes', requires: ['examProgram'] },
       { key: 'sectionId', label: 'Section', type: 'select', optionsSource: 'sections' },
-      { key: 'gradeSchemeId', label: 'Grade Scheme', type: 'select', optionsSource: 'gradeSchemes' },
+      examOutcomeFilters().find(f => f.key === 'resultStatus'),
     ],
   },
   {
@@ -2205,12 +1712,10 @@ const CATALOG = [
     rbacModule: 'Examination',
     rbacSubModule: 'results',
     title: 'Individual Student Result Card',
-    purpose: 'Detailed subject-wise transcript for an individual student with grading legend and attendance summary.',
+    purpose: 'Result card of a student for each selected exam, one after another (graded like official results).',
     filterSchema: [
-      { key: 'studentId', label: 'Student', type: 'select', optionsSource: 'students' },
-      makeExamProgramFilter(),
-      { key: 'sessionId', label: 'Academic Session', type: 'select', optionsSource: 'sessions' },
-      { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
+      { key: 'studentId', label: 'Student', type: 'select', optionsSource: 'students', searchable: true },
+      { key: 'examIds', label: 'Exam(s)', type: 'select', optionsSource: 'studentExams', requires: ['studentId'] },
     ],
   },
   {
@@ -2239,11 +1744,10 @@ const CATALOG = [
     rbacModule: 'Examination',
     rbacSubModule: 'results',
     title: 'Position Holders & Merit List',
-    purpose: 'Rank eligible appeared candidates using configured grade-scheme tie-break rules.',
+    purpose: 'Official result positions for a class exam (same order as Results), with grade, result and remarks. Click a student to open their result card.',
     filterSchema: [
       makeExamProgramFilter(),
-      { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
-      { key: 'sectionId', label: 'Section', type: 'select', optionsSource: 'sections' },
+      { key: 'sectionId', label: 'Section', type: 'select', optionsSource: 'sections', requires: ['examId'] },
       {
         key: 'gender',
         label: 'Gender',
@@ -2266,7 +1770,7 @@ const CATALOG = [
     rbacModule: 'Examination',
     rbacSubModule: 'results',
     title: 'Failures & Supplementary Candidates',
-    purpose: 'Identify subject-level academic failures and supplementary eligibility separately from absent or withheld entries.',
+    purpose: 'Every failed student (absent ones included) with the failed subjects, marks against pass marks, and supplementary / repeat eligibility.',
     filterSchema: [
       makeExamProgramFilter(),
       { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
@@ -2276,12 +1780,13 @@ const CATALOG = [
         label: 'Eligibility',
         type: 'select',
         options: [
-          { value: 'ALL', label: 'All Academic Failures' },
-          { value: 'SUPPLEMENTARY', label: 'Supplementary Eligible' },
-          { value: 'REPEAT', label: 'Repeat / Multi-Subject' },
-          { value: 'ABSENT_WITHHELD', label: 'Absent / Withheld / Exempt' },
+          { value: 'ALL', label: 'All failed students' },
+          { value: 'SUPPLEMENTARY', label: 'Supplementary eligible (1 subject)' },
+          { value: 'REPEAT', label: 'Repeat' },
+          { value: 'ABSENT', label: 'Absent in a paper' },
         ],
       },
+      { key: 'search', label: 'Search student', type: 'text', placeholder: 'Name, father name or roll no...' },
     ],
   },
   {
@@ -2293,7 +1798,7 @@ const CATALOG = [
     rbacModule: 'Examination',
     rbacSubModule: 'results',
     title: 'Grade Distribution',
-    purpose: 'Analyze distribution of appeared students across configured grade bands with inline scheme configuration.',
+    purpose: 'Students per grade of the Grading Setup scheme, graded like official results. Click a grade to see its students.',
     inlineActions: [
       {
         name: 'save-grade-scheme',
@@ -2342,7 +1847,6 @@ const CATALOG = [
     filterSchema: [
       makeExamProgramFilter(),
       { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
-      { key: 'gradeSchemeId', label: 'Grade Scheme', type: 'select', optionsSource: 'gradeSchemes' },
     ],
   },
   {
@@ -2355,11 +1859,12 @@ const CATALOG = [
     rbacSubModule: 'marks',
     altRbacModule: 'Examination',
     altRbacSubModule: 'results',
-    title: 'Marks Entry & Verification Status',
-    purpose: 'Track subject marks completion, verification sign-off, and exam result locking.',
+    title: 'Marks Entry & Verification',
+    purpose: 'Marks entry across the institution, one row per class sheet; click a class for its students x subjects marks sheet with who entered each mark and when. Verifying and locking need the "Verify & Lock Marks" permission.',
     inlineActions: [
       {
         name: 'verify-subject-marks',
+        requires: { module: 'Examination', subModule: 'marks', action: 'verify' },
         key: 'verify-subject-marks',
         label: 'Verify Marks',
         scope: 'row',
@@ -2378,6 +1883,7 @@ const CATALOG = [
       },
       {
         name: 'toggle-exam-lock',
+        requires: { module: 'Examination', subModule: 'marks', action: 'verify' },
         key: 'toggle-exam-lock',
         label: 'Lock / Unlock',
         scope: 'row',
@@ -2397,6 +1903,9 @@ const CATALOG = [
     ],
     filterSchema: [
       makeExamProgramFilter(),
+      { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
+      { key: 'sectionId', label: 'Section', type: 'select', optionsSource: 'sections' },
+      { key: 'studentId', label: 'Student', type: 'select', optionsSource: 'students', searchable: true },
       { key: 'subjectId', label: 'Subject', type: 'select', optionsSource: 'subjects' },
       { key: 'teacherId', label: 'Teacher', type: 'select', optionsSource: 'teachers' },
       {
@@ -2425,9 +1934,9 @@ const CATALOG = [
     title: 'Exam Attendance & Absenteeism',
     purpose: 'Monitor paper-by-paper examination attendance and absenteeism from scheduled papers and exam marks.',
     filterSchema: [
-      makeExamProgramFilter(),
-      { key: 'dateFrom', label: 'From Date', type: 'date' },
-      { key: 'dateTo', label: 'To Date', type: 'date' },
+      { key: 'sessionId', label: 'Academic Session', type: 'select', optionsSource: 'sessions' },
+      examProgramFilter(),
+      { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes', requires: ['examProgram'] },
       { key: 'subjectId', label: 'Subject', type: 'select', optionsSource: 'subjects' },
     ],
   },

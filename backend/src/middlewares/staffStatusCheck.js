@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const { accessSecret, refreshSecret } = require('../config/jwtSecrets');
 const { User, Staff } = require('../models');
 
 const clearAuthCookies = (res) => {
@@ -38,11 +39,11 @@ const staffStatusCheck = async (req, res, next) => {
 
     let decoded = null;
     try {
-      decoded = jwt.verify(token, process.env.JWT_SECRET || 'supersecretjwtsecretkey_concordia_2026');
+      decoded = jwt.verify(token, accessSecret());
     } catch (err) {
       if (req.cookies?.refreshToken) {
         try {
-          decoded = jwt.verify(req.cookies.refreshToken, process.env.JWT_REFRESH_SECRET || 'supersecretrefreshkey_concordia_2026');
+          decoded = jwt.verify(req.cookies.refreshToken, refreshSecret());
         } catch (e) {
           return next();
         }

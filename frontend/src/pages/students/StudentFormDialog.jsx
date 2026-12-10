@@ -48,7 +48,7 @@ export const StudentFormDialog = ({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex-1 min-h-0 overflow-y-auto pr-1">
+        <div className={`flex-1 min-h-0 flex flex-col ${isLoading || !isReady ? "overflow-y-auto pr-1" : ""}`}>
           {isLoading || !isReady ? (
             <StudentFormSkeleton />
           ) : (

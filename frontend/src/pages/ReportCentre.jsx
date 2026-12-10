@@ -8,7 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   FileBarChart2, History, Loader2, Search, ArrowLeft, ArrowRight,
-  DollarSign, GraduationCap, CalendarCheck, BookOpen,
+  DollarSign, CalendarCheck, BookOpen,
   BriefcaseBusiness, Wallet, TrendingUp, PhoneCall, AlertCircle, Bed,
   Boxes, Crown, Layers, ChevronRight, X, Sparkles, FolderOpen
 } from "lucide-react";
@@ -76,10 +76,6 @@ const CATEGORY_CONFIGS = {
     icon: DollarSign,
     description: "Daily collections, fee heads, installment plans, overdue defaulters, ageing & reconciliation.",
   },
-  "Examination": {
-    icon: GraduationCap,
-    description: "Institutional analysis, class gazettes, student transcripts, subject performance & position holders.",
-  },
   "Attendance": {
     icon: CalendarCheck,
     description: "Daily class sheets, monthly registers, absenteeism trends, and student leave summaries.",
@@ -131,7 +127,6 @@ const CATEGORY_CONFIGS = {
 };
 
 const CATEGORY_ORDER = [
-  "Examination",
   "Attendance",
   "Academics",
   "Staff",
@@ -164,13 +159,13 @@ const ReportCentre = () => {
     staleTime: 60_000,
   });
 
-  // Sanitize catalog reports matching business requirements (Admissions, Students & Fee Management moved to dedicated tabs)
+  // Sanitize catalog reports matching business requirements (Admissions, Students, Fee Management and
+  // Examination have their own report pages)
   const reports = useMemo(() => {
     return (catalogData?.reports || [])
       .filter(
         (r) =>
-          r.key !== "exam-marks-verification" &&
-          r.title?.toLowerCase() !== "marks entry & verification status" &&
+          r.module !== "Examination" &&
           r.module !== "Admissions" &&
           r.module !== "Students" &&
           r.module !== "Fee Management" &&

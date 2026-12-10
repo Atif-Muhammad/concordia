@@ -102,6 +102,8 @@ export default function SubjectClassMappingTab() {
   const [scmDialogSessionId, setScmDialogSessionId] = useState("");
   const [selectedSubjectIds, setSelectedSubjectIds] = useState(new Set());
   const [subjectCreditHours, setSubjectCreditHours] = useState({}); // { [subId]: string }
+  // Optional subjects (e.g. Islamiyat / Ethics): each student picks them; the rest are compulsory
+  const [optionalSubjectIds, setOptionalSubjectIds] = useState(() => new Set());
   const [subjectSearchQuery, setSubjectSearchQuery] = useState("");
 
   // View Details Modal
@@ -269,6 +271,7 @@ export default function SubjectClassMappingTab() {
     setScmDialogSessionId(scmSessionFilter !== "all" ? scmSessionFilter : "none");
     setSelectedSubjectIds(new Set());
     setSubjectCreditHours({});
+    setOptionalSubjectIds(new Set());
     setSubjectSearchQuery("");
     setDialogOpen(true);
   };
@@ -291,6 +294,7 @@ export default function SubjectClassMappingTab() {
     // Populate pre-checked subjects and their optional credit hours
     const subjectIdsSet = new Set();
     const crMap = {};
+    const optionalMap = new Set();
 
     if (Array.isArray(item.subjects) && item.subjects.length > 0) {
       item.subjects.forEach((sEntry) => {
@@ -300,6 +304,7 @@ export default function SubjectClassMappingTab() {
           if (sEntry.creditHours != null && Number(sEntry.creditHours) > 0) {
             crMap[subId] = sEntry.creditHours.toString();
           }
+          if (sEntry.isOptional) optionalMap.add(subId);
         }
       });
     } else if (Array.isArray(item.subjectIds)) {
@@ -313,6 +318,7 @@ export default function SubjectClassMappingTab() {
 
     setSelectedSubjectIds(subjectIdsSet);
     setSubjectCreditHours(crMap);
+    setOptionalSubjectIds(optionalMap);
     setSubjectSearchQuery("");
     setDialogOpen(true);
   };
@@ -332,6 +338,7 @@ export default function SubjectClassMappingTab() {
     if (existing && !editing) {
       const existingSubjects = new Set();
       const existingCr = {};
+      const existingOptional = new Set();
 
       if (Array.isArray(existing.subjects) && existing.subjects.length > 0) {
         existing.subjects.forEach((sEntry) => {
@@ -341,6 +348,7 @@ export default function SubjectClassMappingTab() {
             if (sEntry.creditHours != null && Number(sEntry.creditHours) > 0) {
               existingCr[subId] = sEntry.creditHours.toString();
             }
+            if (sEntry.isOptional) existingOptional.add(subId);
           }
         });
       } else if (Array.isArray(existing.subjectIds)) {
@@ -352,6 +360,7 @@ export default function SubjectClassMappingTab() {
 
       setSelectedSubjectIds(existingSubjects);
       setSubjectCreditHours(existingCr);
+      setOptionalSubjectIds(existingOptional);
     }
   };
 
@@ -380,6 +389,7 @@ export default function SubjectClassMappingTab() {
       setEditing(null);
       setSelectedSubjectIds(new Set());
       setSubjectCreditHours({});
+      setOptionalSubjectIds(new Set());
       setSubjectSearchQuery("");
     },
     onError: (err) => {
@@ -438,6 +448,7 @@ export default function SubjectClassMappingTab() {
       return {
         subjectId: subId,
         creditHours,
+        isOptional: optionalSubjectIds.has(subId),
       };
     });
 
@@ -683,6 +694,7 @@ export default function SubjectClassMappingTab() {
                         return {
                           ...subObj,
                           creditHours: cr,
+                          isOptional: sEntry.isOptional === true,
                         };
                       });
                     } else if (Array.isArray(item.subjectIds)) {
@@ -748,6 +760,7 @@ export default function SubjectClassMappingTab() {
                               >
                                 {sub.name}
                                 {sub.creditHours ? ` (${sub.creditHours} Cr)` : ""}
+                                {sub.isOptional ? " · Optional" : ""}
                               </Badge>
                             ))}
                             {mappedSubjects.length > 3 && (
@@ -833,6 +846,7 @@ export default function SubjectClassMappingTab() {
             setEditing(null);
             setSelectedSubjectIds(new Set());
             setSubjectCreditHours({});
+            setOptionalSubjectIds(new Set());
             setSubjectSearchQuery("");
           }
         }}
@@ -862,6 +876,7 @@ export default function SubjectClassMappingTab() {
                     setScmDialogFilter({ programId: v, classId: "" });
                     setSelectedSubjectIds(new Set());
                     setSubjectCreditHours({});
+                    setOptionalSubjectIds(new Set());
                   }}
                   disabled={Boolean(editing)}
                 >
@@ -1048,6 +1063,19 @@ export default function SubjectClassMappingTab() {
                                   onChange={(e) => handleCreditHoursChange(subId, e.target.value)}
                                   className="h-7 w-24 text-xs"
                                 />
+                                <label className="flex items-center gap-1 text-[11px] text-muted-foreground whitespace-nowrap cursor-pointer">
+                                  <Checkbox
+                                    checked={optionalSubjectIds.has(subId)}
+                                    onCheckedChange={(v) =>
+                                      setOptionalSubjectIds((prev) => {
+                                        const next = new Set(prev);
+                                        if (v) next.add(subId); else next.delete(subId);
+                                        return next;
+                                      })
+                                    }
+                                  />
+                                  Optional
+                                </label>
                               </div>
                             ) : (
                               <span className="text-xs text-muted-foreground italic px-2">
@@ -1177,6 +1205,9 @@ export default function SubjectClassMappingTab() {
                           </TableCell>
                           <TableCell className="py-2.5 px-3 text-xs font-medium">
                             {sub.name}
+                            {sub.isOptional && (
+                              <Badge variant="outline" className="ml-2 text-[10px] font-normal">Optional</Badge>
+                            )}
                           </TableCell>
                           <TableCell className="py-2.5 px-3 text-xs text-right font-medium">
                             {sub.creditHours != null && sub.creditHours > 0

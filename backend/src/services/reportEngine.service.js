@@ -125,6 +125,10 @@ class ReportEngineService {
       insight: result.insight || { severity: 'info', message: '' },
       rawExtra: result.rawExtra || null,
       studentProfile: result.studentProfile || null,
+      kpiLimit: result.kpiLimit || 4,
+      resultCards: result.resultCards,
+      cellNotesLabel: result.cellNotesLabel,
+      blankSheetKeys: result.blankSheetKeys,
     });
   }
 

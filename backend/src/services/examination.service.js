@@ -2,6 +2,60 @@ const mongoose = require('mongoose');
 const { Exam, ExamMarks, ExamResult, Student, Subject, Class, GradeScheme, Program, Attendance, AcademicSession } = require('../models');
 const { ACTIVE_STUDENT_FILTER, isStudentActive, getActiveStudentIds } = require('../utils/studentStatus');
 const { applyMultiIdFilter } = require('../utils/filterHelpers');
+const { enrolledSet, onlyEnrolled, subjectsForClass, studentLabel, badRequest } = require('./studentSubjects');
+
+// Marks can be written only while the exam is unlocked (Marks Entry & Verification > Lock)
+const canQuery = (model, method) => mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(model, method);
+async function assertMarksOpen(examIds) {
+  const ids = [...new Set((examIds || []).filter(Boolean).map(String))].filter(id => mongoose.Types.ObjectId.isValid(id));
+  if (ids.length === 0 || !canQuery(Exam, 'find')) return;
+  const locked = await Exam.find({ _id: { $in: ids }, resultLocked: true }).select('examName').lean();
+  if (locked.length > 0) {
+    const err = new Error(`Marks for "${locked.map(e => e.examName).join('", "')}" are locked. Ask the examination in-charge to unlock them first.`);
+    err.status = 423;
+    err.statusCode = 423;
+    throw err;
+  }
+}
+/** Marks are only taken for subjects the student takes in the exam's class; anything else is refused (400). */
+async function assertEnrolledMarks(records) {
+  if (records.length === 0 || !canQuery(Exam, 'find') || !canQuery(Student, 'find')) return;
+  const [exams, students] = await Promise.all([
+    Exam.find({ _id: { $in: [...new Set(records.map(r => String(r.examId)))] } }).select('classId').lean(),
+    Student.find({ _id: { $in: [...new Set(records.map(r => String(r.studentId)))] } }).select('fName lName rollNumber classSubjects').lean(),
+  ]);
+  const classOf = new Map(exams.map(e => [String(e._id), String(e.classId?._id || e.classId)]));
+  const studentOf = new Map(students.map(st => [String(st._id), st]));
+  for (const r of records) {
+    const st = studentOf.get(String(r.studentId));
+    if (!classOf.has(String(r.examId))) throw badRequest('Exam not found.');
+    if (!st) throw badRequest('Student not found.');
+    if (!enrolledSet(st, classOf.get(String(r.examId))).has(String(r.subjectId))) {
+      const sub = await Subject.findById(r.subjectId).select('name').lean();
+      throw badRequest(`${studentLabel(st)} does not take ${sub?.name || 'this subject'}. Change the student's subjects first.`);
+    }
+  }
+}
+
+const userName = (user) => user?.name || user?.email || 'Staff';
+const sameMarks = (a, b) => Number(a?.obtainedMarks || 0) === Number(b?.obtainedMarks || 0) && Boolean(a?.isAbsent) === Boolean(b?.isAbsent);
+
+/**
+ * Official position order: passed before failed, then higher percentage, then higher marks, then fewer absences,
+ * then student id. Used by generateResults and the Position Holders report.
+ */
+function compareForPosition(a, b) {
+  if (a.isPass !== b.isPass) return a.isPass ? -1 : 1;
+  if (Math.abs(b.percentage - a.percentage) > 1e-6) return b.percentage - a.percentage;
+  if (Math.abs(b.obtainedMarks - a.obtainedMarks) > 1e-6) return b.obtainedMarks - a.obtainedMarks;
+  if (a.absenteesCount !== b.absenteesCount) return a.absenteesCount - b.absenteesCount;
+  return String(a.studentId).localeCompare(String(b.studentId));
+}
+
+// A remark staff typed (kept across result regeneration), as opposed to one the grading rules wrote
+const isCustomRemark = (remarks) =>
+  typeof remarks === 'string' && remarks.trim() !== '' &&
+  !remarks.startsWith('Failed in ') && remarks !== 'Needs Improvement' && remarks !== 'Passed';
 
 class ExaminationService {
   // Exams
@@ -121,6 +175,7 @@ class ExaminationService {
   async getMarks(filters = {}) {
     const query = {};
     if (filters.examId && mongoose.Types.ObjectId.isValid(filters.examId)) query.examId = filters.examId;
+    if (filters.studentId && mongoose.Types.ObjectId.isValid(filters.studentId)) query.studentId = filters.studentId;
     if (filters.classId && mongoose.Types.ObjectId.isValid(filters.classId)) query.classId = filters.classId;
     if (filters.sectionId && filters.sectionId !== '*' && mongoose.Types.ObjectId.isValid(filters.sectionId)) {
       query.$or = [
@@ -146,6 +201,13 @@ class ExaminationService {
     if (filters.includeInactive !== true && filters.includeInactive !== 'true') {
       list = list.filter(m => !m.studentId || typeof m.studentId !== 'object' || isStudentActive(m.studentId));
     }
+
+    // Only subjects the student takes in the exam's class (a student with no list yet keeps raw rows: marks
+    // entry shows them as "Subjects not set")
+    list = list.filter(m => {
+      const taken = m.studentId?.classSubjects && m.examId?.classId ? subjectsForClass(m.studentId, m.examId.classId) : null;
+      return !taken || taken.has(String(m.subjectId?._id || m.subjectId));
+    });
 
     if (filters.sectionId && filters.sectionId !== '*' && mongoose.Types.ObjectId.isValid(filters.sectionId)) {
       const targetSec = filters.sectionId.toString();
@@ -201,7 +263,7 @@ class ExaminationService {
     });
   }
 
-  async createMarks(data) {
+  async createMarks(data, user = null) {
     if (data && typeof data === 'object') {
       const extractCleanId = (val) => {
         if (!val) return null;
@@ -248,6 +310,10 @@ class ExaminationService {
         data.sectionId = extractCleanId(data.sectionId || data.section);
       }
     }
+    await assertMarksOpen([data.examId]);
+    await assertEnrolledMarks([data]);
+    if (user?.id) data.enteredBy = user.id;
+    data.verified = false;
     const created = await ExamMarks.create(data);
     if (data.examId && (mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(Exam, 'findById') || Object.prototype.hasOwnProperty.call(ExamResult, 'findOneAndUpdate'))) {
       let cId = data.classId;
@@ -260,7 +326,7 @@ class ExaminationService {
     return created;
   }
 
-  async bulkCreateMarks(records, studentRemarks = null) {
+  async bulkCreateMarks(records, studentRemarks = null, user = null) {
     const list = Array.isArray(records)
       ? records
       : records?.records || records?.marks || [];
@@ -327,13 +393,33 @@ class ExaminationService {
       }
     }
 
-    const ops = validRecords.map(r => ({
-      updateOne: {
-        filter: { examId: r.examId, studentId: r.studentId, subjectId: r.subjectId },
-        update: { $set: r },
-        upsert: true
+    await assertMarksOpen(validRecords.map(r => r.examId));
+    await assertEnrolledMarks(validRecords);
+    // Audit: who entered a mark first; every later change of the marks goes into editHistory and needs
+    // verifying again
+    const existing = canQuery(ExamMarks, 'find')
+      ? await ExamMarks.find({ $or: validRecords.map(r => ({ examId: r.examId, studentId: r.studentId, subjectId: r.subjectId })) })
+        .select('examId studentId subjectId obtainedMarks isAbsent').lean().catch(() => [])
+      : [];
+    const existingByKey = new Map((existing || []).map(m => [`${m.examId}_${m.studentId}_${m.subjectId}`, m]));
+    const ops = validRecords.map(r => {
+      const old = existingByKey.get(`${r.examId}_${r.studentId}_${r.subjectId}`);
+      const update = { $set: { ...r } };
+      if (!old) {
+        update.$set.verified = false;
+        if (user?.id) update.$set.enteredBy = user.id;
+      } else if ((r.obtainedMarks !== undefined || r.isAbsent !== undefined) && !sameMarks(old, { ...old, ...r })) {
+        Object.assign(update.$set, { verified: false, verifiedBy: null, verifiedAt: null });
+        update.$push = { editHistory: { editedByName: userName(user), oldMarks: old.isAbsent ? 0 : Number(old.obtainedMarks || 0), newMarks: r.isAbsent ? 0 : Number(r.obtainedMarks || 0), at: new Date() } };
       }
-    }));
+      return {
+        updateOne: {
+          filter: { examId: r.examId, studentId: r.studentId, subjectId: r.subjectId },
+          update,
+          upsert: true
+        }
+      };
+    });
     const writeResult = await ExamMarks.bulkWrite(ops);
 
     // Automatically sync/generate results for affected exams and classes so ExamResult is always up-to-date
@@ -369,8 +455,18 @@ class ExaminationService {
     return writeResult;
   }
 
-  async updateMarks(id, data) {
-    const updated = await ExamMarks.findByIdAndUpdate(id, data, { returnDocument: 'after' });
+  async updateMarks(id, data, user = null) {
+    const found = await ExamMarks.findById(id);
+    const old = found?.toObject ? found.toObject() : found;
+    if (!old) return null;
+    await assertMarksOpen([old.examId]);
+    await assertEnrolledMarks([{ ...old, ...data }]);
+    const update = { $set: { ...data } };
+    if ((data.obtainedMarks !== undefined || data.isAbsent !== undefined) && !sameMarks(old, { ...old, ...data })) {
+      Object.assign(update.$set, { verified: false, verifiedBy: null, verifiedAt: null });
+      update.$push = { editHistory: { editedByName: userName(user), oldMarks: old.isAbsent ? 0 : Number(old.obtainedMarks || 0), newMarks: data.isAbsent ? 0 : Number(data.obtainedMarks || 0), at: new Date() } };
+    }
+    const updated = await ExamMarks.findByIdAndUpdate(id, update, { returnDocument: 'after' });
     if (updated?.examId) {
       let cId = updated.classId;
       if (!cId && typeof Exam.findById === 'function') {
@@ -385,6 +481,7 @@ class ExaminationService {
   async deleteMarks(id) {
     const mark = await ExamMarks.findById(id);
     if (!mark) return null;
+    await assertMarksOpen([mark.examId]);
     const deleted = await ExamMarks.findByIdAndDelete(id);
     if (mark.examId) {
       let cId = mark.classId;
@@ -772,10 +869,12 @@ class ExaminationService {
 
     let academicLevel = null;
     if (exam.programId) {
+      const programRef = exam.programId._id || exam.programId;
       if (typeof exam.programId === 'object' && exam.programId.level) {
         academicLevel = exam.programId.level;
-      } else if (mongoose.Types.ObjectId.isValid(exam.programId)) {
-        const prog = await Program.findById(exam.programId).select('level').lean();
+      } else if (mongoose.Types.ObjectId.isValid(programRef)) {
+        // Populated without its level, or a bare id: read the level
+        const prog = await Program.findById(programRef).select('level').lean();
         academicLevel = prog?.level || null;
       }
     }
@@ -818,6 +917,102 @@ class ExaminationService {
     return { grade, gpa, remarks };
   }
 
+  /**
+   * One student's result for one exam, from their marks. The single rule set used by official results
+   * (generateResults) and the examination reports, so both always agree.
+   *  - A subject is failed when the student was absent or scored below that subject's passing marks
+   *    (exam schedule, else the mark's own passingMarks, else 0).
+   *  - Any failed subject fails the exam (grade F).
+   *  - Otherwise the percentage is graded with the scheme; band F or below the scheme's pass % fails.
+   * @param {Array} marks the student's ExamMarks for this exam
+   * @param {Object} exam exam with schedule
+   * @param {Object|null} scheme grade scheme (resolveGradeSchemeForExam)
+   * @param {string|null} academicLevel program level (GPA only for UNDERGRADUATE)
+   */
+  evaluateStudentMarks(marks, exam, scheme, academicLevel = null) {
+    const idOf = (v) => (v?._id ? v._id.toString() : (v ? v.toString() : null));
+    const scheduleMap = new Map((exam?.schedule || []).map((item) => [idOf(item.subjectId), item]));
+    const isUg = academicLevel === 'UNDERGRADUATE' || scheme?.level === 'UNDERGRADUATE';
+    const schemePassPct = scheme?.passPercentage !== undefined && scheme?.passPercentage !== null ? Number(scheme.passPercentage) : null;
+
+    let totalMarks = 0;
+    let obtainedMarks = 0;
+    let failedSubjectsCount = 0;
+    const failedSubjectIds = [];
+    if (marks.length > 0) {
+      for (const sm of marks) {
+        const sid = idOf(sm.subjectId);
+        const schedItem = sid ? scheduleMap.get(sid) : null;
+        const smTotal = Number(sm.totalMarks || schedItem?.totalMarks || 100);
+        const smObt = sm.isAbsent ? 0 : Number(sm.obtainedMarks || 0);
+        totalMarks += smTotal;
+        obtainedMarks += smObt;
+        const passMarks = (schedItem && schedItem.passingMarks !== undefined && schedItem.passingMarks !== null)
+          ? Number(schedItem.passingMarks)
+          : (sm.passingMarks !== undefined && sm.passingMarks !== null ? Number(sm.passingMarks) : 0);
+        if (sm.isAbsent || smObt < passMarks) {
+          failedSubjectsCount++;
+          failedSubjectIds.push(sid);
+        }
+      }
+    } else if (exam?.schedule && exam.schedule.length > 0) {
+      for (const item of exam.schedule) totalMarks += (item.totalMarks || 100);
+    } else {
+      totalMarks = 100;
+    }
+
+    totalMarks = Math.round(totalMarks * 10000) / 10000;
+    obtainedMarks = Math.round(obtainedMarks * 10000) / 10000;
+    const percentage = totalMarks > 0 ? (obtainedMarks / totalMarks) * 100 : 0;
+
+    if (failedSubjectsCount > 0) {
+      return {
+        totalMarks, obtainedMarks, percentage, failedSubjectsCount, failedSubjectIds,
+        isPass: false,
+        grade: 'F',
+        gpa: isUg ? 0.0 : null,
+        remarks: failedSubjectsCount === 1 ? 'Failed in 1 subject' : `Failed in ${failedSubjectsCount} subjects`,
+      };
+    }
+    const evaluated = this.evaluateGradeWithScheme(percentage, scheme, academicLevel);
+    const bandGrade = evaluated.grade || 'F';
+    const isPass = !(bandGrade === 'F' || (schemePassPct !== null && percentage < schemePassPct));
+    return {
+      totalMarks, obtainedMarks, percentage, failedSubjectsCount, failedSubjectIds,
+      isPass,
+      grade: isPass ? bandGrade : 'F',
+      gpa: isPass ? evaluated.gpa : (isUg ? 0.0 : null),
+      remarks: evaluated.remarks || (isPass ? 'Passed' : 'Needs Improvement'),
+    };
+  }
+
+  /**
+   * Dates for the absentee tie-break: from the exam session's start (else the active session's) to the exam start.
+   */
+  async getExamAttendanceWindow(exam) {
+    let sessionStartDate = null;
+    if (exam.sessionId?.startDate) {
+      sessionStartDate = new Date(exam.sessionId.startDate).toISOString().slice(0, 10);
+    } else if (exam.sessionId && mongoose.Types.ObjectId.isValid(String(exam.sessionId._id || exam.sessionId))) {
+      const sessDoc = await AcademicSession.findById(exam.sessionId._id || exam.sessionId).select('startDate').lean().catch(() => null);
+      if (sessDoc?.startDate) {
+        sessionStartDate = new Date(sessDoc.startDate).toISOString().slice(0, 10);
+      }
+    }
+    if (!sessionStartDate && typeof AcademicSession?.findOne === 'function') {
+      const activeSess = await AcademicSession.findOne({ isActive: true }).select('startDate').lean().catch(() => null);
+      if (activeSess?.startDate) {
+        sessionStartDate = new Date(activeSess.startDate).toISOString().slice(0, 10);
+      }
+    }
+    const examStartDate = exam.startDate ? String(exam.startDate).slice(0, 10) : null;
+    return { sessionStartDate, examStartDate };
+  }
+
+  compareForPosition(a, b) {
+    return compareForPosition(a, b);
+  }
+
   async generateResults(examId, classId, customRemarks = null) {
     if (!examId) throw new Error('examId is required');
 
@@ -840,7 +1035,7 @@ class ExaminationService {
         if (Array.isArray(existingResults)) {
           existingResults.forEach((er) => {
             const sid = String(er.studentId?._id || er.studentId || '');
-            if (sid && er.remarks && !er.remarks.startsWith('Failed in ') && er.remarks !== 'Needs Improvement' && er.remarks !== 'Passed') {
+            if (sid && isCustomRemark(er.remarks)) {
               existingRemarksMap.set(sid, er.remarks);
             }
           });
@@ -850,22 +1045,7 @@ class ExaminationService {
       }
     }
 
-    let sessionStartDate = null;
-    if (exam.sessionId?.startDate) {
-      sessionStartDate = new Date(exam.sessionId.startDate).toISOString().slice(0, 10);
-    } else if (exam.sessionId && mongoose.Types.ObjectId.isValid(String(exam.sessionId))) {
-      const sessDoc = await AcademicSession.findById(exam.sessionId).select('startDate').lean().catch(() => null);
-      if (sessDoc?.startDate) {
-        sessionStartDate = new Date(sessDoc.startDate).toISOString().slice(0, 10);
-      }
-    }
-    if (!sessionStartDate && typeof AcademicSession?.findOne === 'function') {
-      const activeSess = await AcademicSession.findOne({ isActive: true }).select('startDate').lean().catch(() => null);
-      if (activeSess?.startDate) {
-        sessionStartDate = new Date(activeSess.startDate).toISOString().slice(0, 10);
-      }
-    }
-    const examStartDate = exam.startDate ? String(exam.startDate).slice(0, 10) : null;
+    const { sessionStartDate, examStartDate } = await this.getExamAttendanceWindow(exam);
 
     const targetClassId = classId || exam.classId;
 
@@ -931,76 +1111,13 @@ class ExaminationService {
       marksByStudent[sId].push(m);
     }
 
-    const scheduleMap = new Map();
-    if (exam.schedule && Array.isArray(exam.schedule)) {
-      exam.schedule.forEach((item) => {
-        const sid = item.subjectId?._id ? item.subjectId._id.toString() : (item.subjectId ? item.subjectId.toString() : null);
-        if (sid) scheduleMap.set(sid, item);
-      });
-    }
-
-    const schemePassPct = resolvedScheme && resolvedScheme.passPercentage !== undefined && resolvedScheme.passPercentage !== null
-      ? Number(resolvedScheme.passPercentage)
-      : null;
-    const isUg = (academicLevel === 'UNDERGRADUATE') || (resolvedScheme?.level === 'UNDERGRADUATE');
-
     const calculatedResults = [];
     for (const student of students) {
       const sId = student._id.toString();
-      const studentMarks = marksByStudent[sId] || [];
-
-      let totalMarks = 0;
-      let obtainedMarks = 0;
-      let failedSubjectsCount = 0;
-
-      if (studentMarks.length > 0) {
-        for (const sm of studentMarks) {
-          const sid = sm.subjectId?._id ? sm.subjectId._id.toString() : (sm.subjectId ? sm.subjectId.toString() : null);
-          const schedItem = sid ? scheduleMap.get(sid) : null;
-          const smTotal = Number(sm.totalMarks || schedItem?.totalMarks || 100);
-          const smObt = sm.isAbsent ? 0 : Number(sm.obtainedMarks || 0);
-
-          totalMarks += smTotal;
-          obtainedMarks += smObt;
-
-          const passMarks = (schedItem && schedItem.passingMarks !== undefined && schedItem.passingMarks !== null)
-            ? Number(schedItem.passingMarks)
-            : (sm.passingMarks !== undefined && sm.passingMarks !== null ? Number(sm.passingMarks) : 0);
-
-          const isSubPassed = !sm.isAbsent && smObt >= passMarks;
-
-          if (!isSubPassed) {
-            failedSubjectsCount++;
-          }
-        }
-      } else if (exam.schedule && exam.schedule.length > 0) {
-        for (const item of exam.schedule) {
-          totalMarks += (item.totalMarks || 100);
-        }
-      } else {
-        totalMarks = 100;
-      }
-
-      totalMarks = Math.round(totalMarks * 10000) / 10000;
-      obtainedMarks = Math.round(obtainedMarks * 10000) / 10000;
-      const percentage = totalMarks > 0 ? (obtainedMarks / totalMarks) * 100 : 0;
-
-      let grade, gpa, remarks, isPass;
-
-      if (failedSubjectsCount > 0) {
-        isPass = false;
-        grade = 'F';
-        gpa = isUg ? 0.0 : null;
-        remarks = failedSubjectsCount === 1 ? 'Failed in 1 subject' : `Failed in ${failedSubjectsCount} subjects`;
-      } else {
-        const evaluated = this.evaluateGradeWithScheme(percentage, resolvedScheme, academicLevel);
-        const bandGrade = evaluated.grade || 'F';
-        const isBandFail = bandGrade === 'F' || (schemePassPct !== null && percentage < schemePassPct);
-        isPass = !isBandFail;
-        grade = isPass ? bandGrade : 'F';
-        gpa = isPass ? evaluated.gpa : (isUg ? 0.0 : null);
-        remarks = evaluated.remarks || (isPass ? 'Passed' : 'Needs Improvement');
-      }
+      const studentMarks = onlyEnrolled(marksByStudent[sId] || [], student, exam.classId);
+      const { totalMarks, obtainedMarks, percentage, failedSubjectsCount, isPass, grade, gpa, remarks: defaultRemarks } =
+        this.evaluateStudentMarks(studentMarks, exam, resolvedScheme, academicLevel);
+      let remarks = defaultRemarks;
 
       let userRemark = null;
       if (customRemarks) {
@@ -1031,16 +1148,7 @@ class ExaminationService {
       });
     }
 
-    calculatedResults.sort((a, b) => {
-      if (a.isPass !== b.isPass) return a.isPass ? -1 : 1;
-      if (Math.abs(b.percentage - a.percentage) > 1e-6) return b.percentage - a.percentage;
-      if (Math.abs(b.obtainedMarks - a.obtainedMarks) > 1e-6) return b.obtainedMarks - a.obtainedMarks;
-      // Tie-breaker: student with minimum absentees on top
-      if (a.absenteesCount !== b.absenteesCount) {
-        return a.absenteesCount - b.absenteesCount;
-      }
-      return String(a.studentId).localeCompare(String(b.studentId));
-    });
+    calculatedResults.sort(compareForPosition);
     calculatedResults.forEach((r, idx) => {
       r.position = idx + 1;
     });
@@ -1096,7 +1204,7 @@ class ExaminationService {
     const resolvedScheme = await this.resolveGradeSchemeForExam(exam);
     const academicLevel = exam.programId?.level || student.programId?.level || resolvedScheme?.level || null;
 
-    const marks = await ExamMarks.find({ studentId, examId }).populate('subjectId');
+    const marks = onlyEnrolled(await ExamMarks.find({ studentId, examId }).populate('subjectId'), student, exam.classId);
 
     const unpopulatedSubjectIds = [];
     marks.forEach(m => {
@@ -1132,12 +1240,9 @@ class ExaminationService {
       });
     }
 
-    const schemePassPct = resolvedScheme && resolvedScheme.passPercentage !== undefined && resolvedScheme.passPercentage !== null
-      ? Number(resolvedScheme.passPercentage)
-      : null;
-    const isUg = (academicLevel === 'UNDERGRADUATE') || (resolvedScheme?.level === 'UNDERGRADUATE');
-
-    let failedSubjectsCount = 0;
+    // Same rules as the stored results (generateResults) and the reports
+    const evaluated = this.evaluateStudentMarks(marks, exam, resolvedScheme, academicLevel);
+    const failedIds = new Set(evaluated.failedSubjectIds);
 
     const formattedMarks = marks.map(m => {
       const sId = (m.subjectId?._id || m.subjectId)?.toString();
@@ -1155,8 +1260,7 @@ class ExaminationService {
         ? Number(schedItem.passingMarks)
         : (m.passingMarks !== undefined && m.passingMarks !== null ? Number(m.passingMarks) : 0);
 
-      const isPassed = !m.isAbsent && obt >= passMarks;
-      if (!isPassed) failedSubjectsCount++;
+      const isPassed = !failedIds.has(sId);
 
       return {
         id: m._id.toString(),
@@ -1174,32 +1278,8 @@ class ExaminationService {
 
     let result = await ExamResult.findOne({ studentId, examId });
     if (!result || formattedMarks.length > 0) {
-      let totalMarks = 0;
-      let obtainedMarks = 0;
-      for (const fm of formattedMarks) {
-        totalMarks += fm.totalMarks;
-        obtainedMarks += fm.obtainedMarks;
-      }
-      totalMarks = Math.round(totalMarks * 10000) / 10000;
-      obtainedMarks = Math.round(obtainedMarks * 10000) / 10000;
-      const percentage = totalMarks > 0 ? (obtainedMarks / totalMarks) * 100 : 0;
-
-      const isPass = failedSubjectsCount === 0 && (schemePassPct === null || percentage >= schemePassPct);
-      let grade, gpa, remarks;
-      const hasCustomRemark = result?.remarks && !result.remarks.startsWith('Failed in ') && result.remarks !== 'Needs Improvement' && result.remarks !== 'Passed';
-
-      if (!isPass) {
-        grade = 'F';
-        gpa = isUg ? 0.0 : null;
-        remarks = hasCustomRemark ? result.remarks : (failedSubjectsCount > 0
-          ? (failedSubjectsCount === 1 ? 'Failed in 1 subject' : `Failed in ${failedSubjectsCount} subjects`)
-          : 'Needs Improvement');
-      } else {
-        const evaluated = this.evaluateGradeWithScheme(percentage, resolvedScheme, academicLevel);
-        grade = evaluated.grade;
-        gpa = evaluated.gpa;
-        remarks = hasCustomRemark ? result.remarks : (evaluated.remarks || 'Passed');
-      }
+      const { totalMarks, obtainedMarks, percentage, gpa, grade, failedSubjectsCount, isPass } = evaluated;
+      const remarks = isCustomRemark(result?.remarks) ? result.remarks : evaluated.remarks;
 
       if (!result) {
         result = {

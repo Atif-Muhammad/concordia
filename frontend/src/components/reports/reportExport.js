@@ -1,6 +1,7 @@
 import * as XLSX from "xlsx";
 import { openManagedPrintWindow } from "@/lib/managedPrint";
 import { logReportExport } from "../../../config/apis";
+import { resultCardsAoa, resultCardsDocument } from "./resultCardHtml";
 
 const esc = (v) =>
   String(v ?? "—")
@@ -108,7 +109,7 @@ export function buildReportPrintHtml(payload, options = {}) {
       ? dataRows
           .map(
             (r, rIdx) =>
-              `<tr class="${rIdx % 2 === 1 ? "even-row" : "odd-row"}">${cols
+              `<tr class="${r._tone === "danger" ? "danger-row" : rIdx % 2 === 1 ? "even-row" : "odd-row"}">${cols
                 .map(
                   (c) =>
                     `<td style="text-align:${c.align || "left"}">${esc(
@@ -438,6 +439,9 @@ export function buildReportPrintHtml(payload, options = {}) {
     table.report-table tbody tr.even-row {
       background: #f8fafc;
     }
+    table.report-table tbody tr.danger-row td {
+      background: #fee2e2 !important;
+    }
     table.report-table tbody tr.odd-row {
       background: #ffffff;
     }
@@ -552,11 +556,55 @@ export function buildReportPrintHtml(payload, options = {}) {
 </html>`;
 }
 
+/**
+ * Blank marks sheet: the same students and columns with the marks / result cells (payload.blankSheetKeys) left
+ * empty for hand entry (except subjects the student does not take, row._notTaken), and no counts.
+ */
+export function blankMarksSheet(payload) {
+  const keys = payload?.blankSheetKeys || [];
+  return {
+    ...payload,
+    report: { ...(payload?.report || {}), title: `${payload?.report?.title || "Report"} — Blank Marks Sheet` },
+    kpis: [],
+    insight: undefined,
+    totalsRow: null,
+    secondaryTables: [],
+    charts: [],
+    rows: (payload?.rows || []).map((r) => {
+      const next = { ...r, _tone: undefined, cellNotes: undefined };
+      // A subject the student does not take keeps its "—", so the sheet has no box to fill there
+      keys.forEach((k) => { next[k] = r._notTaken?.includes(k) ? "—" : " "; });
+      return next;
+    }),
+  };
+}
+
+/**
+ * Copy of the report with each row's cell notes (row.cellNotes, e.g. teacher names) written into the cells as
+ * "value (note)", or left out.
+ */
+export function applyCellNotes(payload, include) {
+  if (!include || !payload) return payload;
+  return {
+    ...payload,
+    rows: (payload.rows || []).map((r) => {
+      if (!r.cellNotes) return r;
+      const next = { ...r };
+      for (const [key, note] of Object.entries(r.cellNotes)) {
+        if (note) next[key] = `${r[key] ?? ""} (${note})`;
+      }
+      return next;
+    }),
+  };
+}
+
 export async function printOrExportPdfReport(payload, { format = "PRINT", toast } = {}) {
   const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "";
-  const html = buildReportPrintHtml(payload, {
-    logoUrl: origin ? `${origin}/logo.png` : "/logo.png",
-  });
+  const logoUrl = origin ? `${origin}/logo.png` : "/logo.png";
+  // Student result cards print as the card design, one card per page
+  const html = payload?.resultCards?.length
+    ? resultCardsDocument(payload.resultCards, { logoUrl })
+    : buildReportPrintHtml(payload, { logoUrl });
   const ok = await openManagedPrintWindow({ report: true,
     html,
     title: payload?.report?.title || "Concordia ERP Report",
@@ -621,8 +669,13 @@ export async function exportReportWorkbook(payload, { extraSheets = [], toast } 
     if (payload?.totalsRow) {
       detailRows.push(cols.map((c) => sanitizeValue(payload.totalsRow[c.key])));
     }
-    const detailSheet = XLSX.utils.aoa_to_sheet([detailHeader, ...detailRows]);
-    detailSheet["!cols"] = computeColWidths(detailHeader, detailRows);
+    // Student result cards: one block per card, separated by blank rows
+    const detailAoa = payload?.resultCards?.length ? resultCardsAoa(payload.resultCards) : [detailHeader, ...detailRows];
+    const detailSheet = XLSX.utils.aoa_to_sheet(detailAoa);
+    detailSheet["!cols"] = computeColWidths(
+      detailAoa.reduce((wide, r) => (r.length > wide.length ? r : wide), []),
+      detailAoa
+    );
     XLSX.utils.book_append_sheet(wb, detailSheet, "Report Details");
 
     // Sheet 2: Summary & Filters (structured metadata & audit trail)

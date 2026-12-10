@@ -1,4 +1,6 @@
 require('dotenv').config();
+// Login tokens are signed with secrets from .env; refuse to start without them
+require('./src/config/jwtSecrets').assertJwtSecrets();
 const express = require('express');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
@@ -80,6 +82,9 @@ app.get([
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', service: 'Concordia ERP Backend', timestamp: new Date() });
 });
+
+// Every API route below needs a signed-in user, apart from login / logout / token refresh and the ID card QR check
+app.use('/api', require('./src/middlewares/requireLogin').requireLogin);
 
 // Mount Routes
 app.use('/api/auth', authRoutes);

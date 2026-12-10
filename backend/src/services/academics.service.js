@@ -11,6 +11,7 @@ const {
   Exam,
 } = require('../models');
 const { toObjectIds, applyMultiIdFilter } = require('../utils/filterHelpers');
+const { getClassSubjects } = require('./studentSubjects');
 
 class AcademicsService {
   // Sessions
@@ -245,7 +246,7 @@ class AcademicsService {
         const cr = s.creditHours != null && s.creditHours !== '' && Number(s.creditHours) > 0
           ? Number(s.creditHours)
           : null;
-        return { subjectId: sId, creditHours: cr };
+        return { subjectId: sId, creditHours: cr, isOptional: s?.isOptional === true || s?.isOptional === 'true' };
       });
       data.subjectIds = data.subjects.map((s) => s.subjectId);
     } else if (data.subjectIds && Array.isArray(data.subjectIds)) {
@@ -290,7 +291,7 @@ class AcademicsService {
         const cr = s.creditHours != null && s.creditHours !== '' && Number(s.creditHours) > 0
           ? Number(s.creditHours)
           : null;
-        return { subjectId: sId, creditHours: cr };
+        return { subjectId: sId, creditHours: cr, isOptional: s?.isOptional === true || s?.isOptional === 'true' };
       });
       data.subjectIds = data.subjects.map((s) => s.subjectId);
     } else if (data.subjectIds && Array.isArray(data.subjectIds)) {
@@ -321,65 +322,9 @@ class AcademicsService {
   async getSubjectsForClassWithAssignments(classId, sessionId, sectionId) {
     if (!classId) return [];
 
-    const scmFilter = { classId };
-    if (sessionId && sessionId !== 'all' && sessionId !== 'none' && sessionId !== 'undefined') {
-      scmFilter.$or = [{ sessionId }, { sessionId: null }, { sessionId: { $exists: false } }];
-    }
-
-    const scms = await SubjectClassMapping.find(scmFilter)
-      .populate('subjects.subjectId')
-      .populate('subjectIds');
-
-    if (!scms || scms.length === 0) {
-      return [];
-    }
-
-    // Prefer exact session match if available
-    let scm = scms[0];
-    if (sessionId && sessionId !== 'all' && sessionId !== 'none') {
-      const exact = scms.find((s) => s.sessionId && s.sessionId.toString() === sessionId.toString());
-      if (exact) scm = exact;
-    }
-
-    const subjectsList = [];
-    if (Array.isArray(scm.subjects) && scm.subjects.length > 0) {
-      for (const entry of scm.subjects) {
-        const sub = entry.subjectId;
-        if (!sub) continue;
-        const subId = (sub._id || sub.id || sub).toString();
-        subjectsList.push({
-          id: subId,
-          name: typeof sub === 'object' && sub.name ? sub.name : '',
-          code: typeof sub === 'object' && sub.code ? sub.code : '',
-          creditHours: entry.creditHours ?? null,
-        });
-      }
-    } else if (Array.isArray(scm.subjectIds)) {
-      for (const sub of scm.subjectIds) {
-        if (!sub) continue;
-        const subId = (sub._id || sub.id || sub).toString();
-        subjectsList.push({
-          id: subId,
-          name: typeof sub === 'object' && sub.name ? sub.name : '',
-          code: typeof sub === 'object' && sub.code ? sub.code : '',
-          creditHours: null,
-        });
-      }
-    }
-
-    // Ensure all subjects have their name and code populated from the Subject collection
-    const missingNameIds = subjectsList.filter((s) => !s.name).map((s) => s.id);
-    if (missingNameIds.length > 0) {
-      const dbSubjects = await Subject.find({ _id: { $in: missingNameIds } });
-      const subMap = new Map(dbSubjects.map((s) => [s._id.toString(), s]));
-      for (const item of subjectsList) {
-        if (!item.name && subMap.has(item.id)) {
-          const dbSub = subMap.get(item.id);
-          item.name = dbSub.name || '';
-          item.code = dbSub.code || item.code || '';
-        }
-      }
-    }
+    const subjectsList = (await getClassSubjects(classId, sessionId))
+      .map((s) => ({ id: s.subjectId, name: s.name, code: s.code, creditHours: s.creditHours, isOptional: s.isOptional }));
+    if (subjectsList.length === 0) return [];
 
     // Find teacher assignments for this class/section/session
     const conditions = [{ classId, mappingType: 'SUBJECT' }];
@@ -418,6 +363,7 @@ class AcademicsService {
         name: item.name,
         code: item.code,
         creditHours: item.creditHours,
+        isOptional: item.isOptional,
         matchingTeachers: subjectSpecificTeachers,
         teachers: subjectSpecificTeachers,
         isClassTeacherFallback: false,

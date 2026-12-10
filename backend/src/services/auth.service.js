@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const { accessSecret, refreshSecret } = require('../config/jwtSecrets');
 const bcrypt = require('bcryptjs');
 const mongoose = require('mongoose');
 const { User, Staff } = require('../models');
@@ -118,8 +119,8 @@ class AuthService {
       role: user.role
     };
 
-    const accessToken = jwt.sign(tokenPayload, process.env.JWT_SECRET || 'supersecretjwtsecretkey_concordia_2026', { expiresIn: '1d' });
-    const refreshToken = jwt.sign(tokenPayload, process.env.JWT_REFRESH_SECRET || 'supersecretrefreshkey_concordia_2026', { expiresIn: '7d' });
+    const accessToken = jwt.sign(tokenPayload, accessSecret(), { expiresIn: '1d' });
+    const refreshToken = jwt.sign(tokenPayload, refreshSecret(), { expiresIn: '7d' });
 
     const enrichedUser = await this.getUserWho(user._id);
 
@@ -132,7 +133,7 @@ class AuthService {
       err.status = 401;
       throw err;
     }
-    const decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET || 'supersecretrefreshkey_concordia_2026');
+    const decoded = jwt.verify(refreshToken, refreshSecret());
     const user = await User.findById(decoded.id);
     if (!user) {
       const err = new Error('User not found');
@@ -175,7 +176,7 @@ class AuthService {
       role: user.role
     };
 
-    const accessToken = jwt.sign(tokenPayload, process.env.JWT_SECRET || 'supersecretjwtsecretkey_concordia_2026', { expiresIn: '1d' });
+    const accessToken = jwt.sign(tokenPayload, accessSecret(), { expiresIn: '1d' });
     const enrichedUser = await this.getUserWho(user._id);
     return { user: enrichedUser || user, accessToken };
   }

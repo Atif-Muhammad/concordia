@@ -16,6 +16,30 @@ axios.interceptors.request.use((config) => {
   return config;
 });
 
+// Every API call needs a signed-in user. When the 1-day login token has expired, renew it once with the 7-day
+// refresh token and repeat the request; if renewing fails the user has to sign in again.
+let refreshing = null;
+axios.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const config = error.config;
+    const url = String(config?.url || "");
+    const isAuthCall = /\/auth\/(login|refresh-tokens|logout)/.test(url);
+    if (error.response?.status !== 401 || !config || config._retriedAfterRefresh || isAuthCall) {
+      throw error;
+    }
+    try {
+      refreshing = refreshing || refreshTokens().finally(() => { refreshing = null; });
+      await refreshing;
+    } catch {
+      throw error;
+    }
+    config._retriedAfterRefresh = true;
+    if (config.headers) delete config.headers.Authorization; // the request interceptor adds the new token
+    return axios(config);
+  }
+);
+
 export const userWho = async () => {
   try {
     const response = await axios.get(`${base_url}/auth/user-who`, {
@@ -1863,7 +1887,7 @@ export const deleteStudent = async (studentID) => {
 };
 
 // promote
-export const promoteStudents = async (studentID, forcePromote = false, targetClassId = null, targetSectionId = null, targetProgramId = null, targetSession = null, targetSessionId = null) => {
+export const promoteStudents = async (studentID, forcePromote = false, targetClassId = null, targetSectionId = null, targetProgramId = null, targetSession = null, targetSessionId = null, subjectIds = null) => {
   try {
     let url = `${base_url}/student/promote?studentID=${studentID}`;
     if (forcePromote) url += '&forcePromote=true';
@@ -1875,7 +1899,7 @@ export const promoteStudents = async (studentID, forcePromote = false, targetCla
 
     const response = await axios.patch(
       url,
-      {},
+      { subjectIds },
       { withCredentials: true }
     );
     return response.data;
@@ -2549,10 +2573,10 @@ export const delInquiry = async (id) => {
     throw { message, status: error.response?.status || 500 };
   }
 };
-export const getInquiries = async (programId, page = 1, limit = 10) => {
+export const getInquiries = async (programId, page = 1, limit = 10, { sessionId = "", assignedOfficerId = "" } = {}) => {
   try {
     const { data } = await axios.get(
-      `${base_url}/front-office/get/inquiries?programId=${programId || ""}&page=${page}&limit=${limit}`,
+      `${base_url}/front-office/get/inquiries?programId=${programId || ""}&sessionId=${sessionId || ""}&assignedOfficerId=${assignedOfficerId || ""}&page=${page}&limit=${limit}`,
       {
         withCredentials: true,
       }
@@ -3389,6 +3413,15 @@ export const delMarks = async (id) => {
     throw { message, status: error.response?.status || 500 };
   }
 };
+/** Ids of the exams a student has marks in. */
+export const getStudentExamIds = async (studentId) => {
+  const { data } = await axios.get(`${base_url}/exams/marks?studentId=${encodeURIComponent(studentId)}`, {
+    withCredentials: true,
+  });
+  const list = Array.isArray(data) ? data : data?.marks || data?.data || [];
+  return [...new Set(list.map((m) => String(m.examId?._id || m.examId?.id || m.examId || "")).filter(Boolean))];
+};
+
 export const getMarks = async (examId, sectionId, sessionId, classId) => {
   try {
     let eId = examId;

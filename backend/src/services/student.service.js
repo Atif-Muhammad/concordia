@@ -23,6 +23,7 @@ const {
   buildStudentStatusCondition,
   isStudentActive,
 } = require('../utils/studentStatus');
+const { validateSubjectSelection, setClassSubjects, subjectsForClass, enrolledSet, badRequest } = require('./studentSubjects');
 const {
   buildFlexibleWhitespaceRegex,
   buildStudentSearchCondition,
@@ -289,6 +290,9 @@ class StudentService {
         });
       }
     }
+    const pickedSubjects = await validateSubjectSelection(data.classId, data.sessionId, data.subjectIds);
+    delete data.subjectIds;
+    setClassSubjects(data, data.classId, pickedSubjects);
     const student = await Student.create(data);
     return student;
   }
@@ -320,7 +324,27 @@ class StudentService {
         });
       }
     }
-    return Student.findByIdAndUpdate(id, data, { new: true });
+    // Subjects: a class change needs the new class's subjects; a changed list re-grades that class's exams
+    const current = await Student.findById(id).select('classId sessionId classSubjects').lean();
+    if (!current) return null;
+    const classId = String(data.classId || current.classId);
+    let subjectsChanged = false;
+    if (data.subjectIds !== undefined || classId !== String(current.classId)) {
+      if (data.subjectIds === undefined) throw badRequest("Select the student's subjects for the new class.");
+      const picked = await validateSubjectSelection(classId, data.sessionId || current.sessionId, data.subjectIds);
+      const before = subjectsForClass(current, classId);
+      subjectsChanged = !before || before.size !== picked.length || picked.some(sid => !before.has(sid));
+      data.classSubjects = setClassSubjects({ classSubjects: current.classSubjects || [] }, classId, picked).classSubjects;
+    }
+    delete data.subjectIds;
+    const updated = await Student.findByIdAndUpdate(id, data, { new: true });
+    if (subjectsChanged) {
+      const examinationService = require('./examination.service');
+      for (const examId of await Exam.find({ classId }).distinct('_id')) {
+        await examinationService.generateResults(examId, classId);
+      }
+    }
+    return updated;
   }
 
   async deleteStudent(id) {
@@ -340,6 +364,7 @@ class StudentService {
     targetProgramId,
     targetSession,
     targetSessionId,
+    subjectIds,
   ) {
     const student = await Student.findById(id)
       .populate('programId')
@@ -545,6 +570,10 @@ class StudentService {
       });
     }
 
+    // The subjects the student takes in the new class (picked in the promote dialog; no carry-over)
+    const pickedSubjects = await validateSubjectSelection(nextClass._id, effectiveSessionId, subjectIds);
+    setClassSubjects(student, nextClass._id, pickedSubjects);
+
     // Academic Record Management
     if (!student.academicRecords) student.academicRecords = [];
     student.academicRecords.forEach((ar) => { ar.isCurrent = false; });
@@ -638,6 +667,10 @@ class StudentService {
     }
 
     const prevClass = sortedClasses[curIdx - 1];
+    // Back to a class the student was in: that class's subject list must already exist (never invented)
+    if (!subjectsForClass(student, prevClass._id)) {
+      throw badRequest(`Subjects are not set for ${prevClass.name || 'the previous class'}. Set them before demoting.`);
+    }
     let matchingSection = null;
     if (student.sectionId?.name) {
       const sec = await Section.findOne({ classId: prevClass._id, name: student.sectionId.name }).lean();
@@ -930,6 +963,16 @@ class StudentService {
 
     const isSameClass = details.sameClass === true || details.sameClass === 'true';
 
+    // Subjects: the same class keeps its list (it must exist); a new class needs the picked subjects
+    let rejoinSubjects = null;
+    if (isSameClass) {
+      if (!subjectsForClass(student, student.classId)) {
+        throw badRequest(`Subjects are not set for ${student.classId?.name || 'the current class'}. Set them before re-joining.`);
+      }
+    } else if (details.programId && details.classId) {
+      rejoinSubjects = await validateSubjectSelection(details.classId, details.sessionId || student.sessionId, details.subjectIds);
+    }
+
     if (!student.statusHistory) student.statusHistory = [];
     student.statusHistory.push({
       previousStatus: student.status,
@@ -988,6 +1031,7 @@ class StudentService {
       student.programId = newProgId;
       student.classId = newClassId;
       student.sectionId = (details.sectionId && details.sectionId !== 'none') ? details.sectionId : null;
+      setClassSubjects(student, newClassId, rejoinSubjects);
       student.rollNumber = updatedRollNumber;
 
       // Update academic records
@@ -1256,8 +1300,9 @@ class StudentService {
       })
       .sort({ createdAt: -1 });
 
-    // 2. Fetch all ExamMarks for this student
-    const allMarks = await ExamMarks.find({ studentId })
+    // 2. Fetch all ExamMarks for this student (only subjects they take in each exam's class)
+    const studentDoc = await Student.findById(studentId).select('fName lName rollNumber classSubjects').lean();
+    const allMarksRaw = await ExamMarks.find({ studentId })
       .populate('subjectId')
       .populate({
         path: 'examId',
@@ -1268,6 +1313,7 @@ class StudentService {
           { path: 'schedule.subjectId' }
         ]
       });
+    const allMarks = allMarksRaw.filter(m => !m.examId?.classId || enrolledSet(studentDoc, m.examId.classId).has(String(m.subjectId?._id || m.subjectId)));
 
     // Group marks by examId
     const marksByExamId = new Map();
@@ -1342,19 +1388,12 @@ class StudentService {
       const firstMark = allMarks.find(m => (m.examId?._id || m.examId)?.toString() === eId);
       const examObj = firstMark?.examId && typeof firstMark.examId === 'object' ? firstMark.examId : null;
 
-      const totalMarks = marksList.reduce((sum, m) => sum + (Number(m.totalMarks) || 0), 0);
-      const obtainedMarks = marksList.reduce((sum, m) => sum + (m.isAbsent ? 0 : (Number(m.obtainedMarks) || 0)), 0);
-      const percentage = totalMarks > 0 ? (obtainedMarks / totalMarks) * 100 : 0;
-
-      let grade = 'F';
-      let gpa = 0.0;
-      if (percentage >= 90) { grade = 'A+'; gpa = 4.0; }
-      else if (percentage >= 80) { grade = 'A'; gpa = 3.7; }
-      else if (percentage >= 70) { grade = 'B+'; gpa = 3.3; }
-      else if (percentage >= 60) { grade = 'B'; gpa = 3.0; }
-      else if (percentage >= 50) { grade = 'C'; gpa = 2.5; }
-      else if (percentage >= 40) { grade = 'D'; gpa = 2.0; }
-      else if (percentage >= 33) { grade = 'E'; gpa = 1.0; }
+      // Same rules as official results (no built-in grade bands)
+      const examinationService = require('./examination.service');
+      const examMarks = allMarks.filter(m => (m.examId?._id || m.examId)?.toString() === eId);
+      const scheme = examObj ? await examinationService.resolveGradeSchemeForExam(examObj) : null;
+      const { totalMarks, obtainedMarks, percentage, grade, gpa } =
+        examinationService.evaluateStudentMarks(examMarks, examObj, scheme, examObj?.programId?.level || null);
 
       formattedResults.push({
         id: `synthetic-${eId}`,

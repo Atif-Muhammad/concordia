@@ -49,6 +49,8 @@ import {
 } from "lucide-react";
 import { getStudents, getPassedOutStudents, getAllStaff } from "../../../config/apis";
 import { getFeeStructures } from "@/services/api";
+import SubjectPicker, { useClassSubjects } from "@/components/students/SubjectPicker";
+import { subjectSelectionError } from "@/components/students/studentFormSteps";
 
 export const StudentPromotionDialog = ({
   open,
@@ -63,6 +65,10 @@ export const StudentPromotionDialog = ({
   initialSessionId = "all",
   onSubmitPromotion,
   isSubmitting = false,
+  // Promote / Demote need the Student Records "Promote / Demote" permission; pass out, expel, struck off and
+  // re-join need Edit
+  canPromote = true,
+  canChangeStatus = true,
 }) => {
   const { toast } = useToast();
   const [promotionAction, setPromotionAction] = useState(initialAction);
@@ -101,6 +107,15 @@ export const StudentPromotionDialog = ({
     scholarshipAuthority: "",
     scholarshipAuthorityOther: "",
   });
+
+  // Subjects the students take in the target class (null = not chosen yet; compulsory ones fill in on load)
+  const [promoSubjectIds, setPromoSubjectIds] = useState(null);
+  const [rejoinSubjectIds, setRejoinSubjectIds] = useState(null);
+  const promoSubjects = useClassSubjects(promoDetails.classId, promoDetails.sessionId, promoSubjectIds, setPromoSubjectIds);
+  const rejoinSubjects = useClassSubjects(rejoinDetails.sameClass ? "" : rejoinDetails.classId, rejoinDetails.sessionId, rejoinSubjectIds, setRejoinSubjectIds);
+  useEffect(() => setPromoSubjectIds(null), [promoDetails.classId, promoDetails.sessionId]);
+  useEffect(() => setRejoinSubjectIds(null), [rejoinDetails.classId, rejoinDetails.sessionId, rejoinDetails.sameClass]);
+  const subjectsInvalid = ({ ready, subjects }, selected) => !ready || subjectSelectionError(subjects, selected) !== "";
 
   const { data: staffList = [] } = useQuery({
     queryKey: ["allStaffActive"],
@@ -235,7 +250,10 @@ export const StudentPromotionDialog = ({
       targetProgramId: isPromoteAction ? promoDetails.programId : undefined,
       targetSessionId: isPromoteAction ? promoDetails.sessionId : undefined,
       targetSession: isPromoteAction ? academicSessions.find(s => extractId(s) === extractId(promoDetails.sessionId))?.name : undefined,
-      rejoinDetails: promotionAction === "rejoin" ? rejoinDetails : undefined,
+      subjectIds: isPromoteAction ? promoSubjectIds : undefined,
+      rejoinDetails: promotionAction === "rejoin"
+        ? { ...rejoinDetails, subjectIds: rejoinDetails.sameClass ? undefined : rejoinSubjectIds }
+        : undefined,
     };
 
     try {
@@ -252,6 +270,7 @@ export const StudentPromotionDialog = ({
           targetProgramId: result.targetProgramId,
           targetSessionId: result.targetSessionId,
           targetSession: result.targetSession,
+          subjectIds: result.subjectIds,
         });
       } else {
         onOpenChange(false);
@@ -383,6 +402,7 @@ export const StudentPromotionDialog = ({
             </div>
 
             <div className="flex flex-wrap gap-2">
+              {canPromote && (<>
               <Button
                 size="sm"
                 variant={promotionAction.includes("promote") ? "default" : "outline"}
@@ -397,6 +417,8 @@ export const StudentPromotionDialog = ({
               >
                 <TrendingDown className="w-4 h-4 mr-2" /> Demote
               </Button>
+              </>)}
+              {canChangeStatus && (<>
               <Button
                 size="sm"
                 variant={promotionAction === "passout" ? "default" : "outline"}
@@ -425,6 +447,7 @@ export const StudentPromotionDialog = ({
               >
                 <RotateCcw className="w-4 h-4 mr-2" /> Re-join
               </Button>
+              </>)}
             </div>
 
             <div className="border rounded-lg overflow-hidden max-h-60 overflow-y-auto">
@@ -603,8 +626,17 @@ export const StudentPromotionDialog = ({
                     </Select>
                   </div>
                 </div>
+                <SubjectPicker
+                  classId={promoDetails.classId}
+                  subjects={promoSubjects.subjects}
+                  isLoading={promoSubjects.isLoading}
+                  isError={promoSubjects.isError}
+                  selected={promoSubjectIds}
+                  onChange={setPromoSubjectIds}
+                  error={promoSubjects.ready ? subjectSelectionError(promoSubjects.subjects, promoSubjectIds) : ""}
+                />
                 <p className="text-[10px] text-orange-700 italic">
-                  Note: Manual promotion will override standard class sequence and regenerate the financial installment plan.
+                  Applies to every selected student. Note: Manual promotion will override standard class sequence and regenerate the financial installment plan.
                 </p>
               </div>
             )}
@@ -742,6 +774,18 @@ export const StudentPromotionDialog = ({
                       </Select>
                     </div>
                   </div>
+                )}
+
+                {!rejoinDetails.sameClass && (
+                  <SubjectPicker
+                    classId={rejoinDetails.classId}
+                    subjects={rejoinSubjects.subjects}
+                    isLoading={rejoinSubjects.isLoading}
+                    isError={rejoinSubjects.isError}
+                    selected={rejoinSubjectIds}
+                    onChange={setRejoinSubjectIds}
+                    error={rejoinSubjects.ready ? subjectSelectionError(rejoinSubjects.subjects, rejoinSubjectIds) : ""}
+                  />
                 )}
 
                 {/* Fee Structure & Agreed Tuition Fee Section */}
@@ -944,8 +988,8 @@ export const StudentPromotionDialog = ({
                   isSubmitting ||
                   selectedForPromotion.length === 0 ||
                   ((promotionAction === "expel" || promotionAction === "struck-off" || promotionAction === "rejoin") && !promotionReason.trim()) ||
-                  (promotionAction === "rejoin" && !rejoinDetails.sameClass && (!rejoinDetails.sessionId || !rejoinDetails.programId || !rejoinDetails.classId)) ||
-                  ((promotionAction === "promote_manual" || promotionAction === "promote") && (!promoDetails.sessionId || !promoDetails.programId || !promoDetails.classId))
+                  (promotionAction === "rejoin" && !rejoinDetails.sameClass && (!rejoinDetails.sessionId || !rejoinDetails.programId || !rejoinDetails.classId || subjectsInvalid(rejoinSubjects, rejoinSubjectIds))) ||
+                  ((promotionAction === "promote_manual" || promotionAction === "promote") && (!promoDetails.sessionId || !promoDetails.programId || !promoDetails.classId || subjectsInvalid(promoSubjects, promoSubjectIds)))
                 }
               >
                 {isSubmitting ? "Processing..." : `Apply (${selectedForPromotion.length} selected)`}
@@ -1020,6 +1064,7 @@ export const StudentPromotionDialog = ({
                     targetProgramId: arrearsConfirmDialog.targetProgramId,
                     targetSessionId: arrearsConfirmDialog.targetSessionId,
                     targetSession: arrearsConfirmDialog.targetSession,
+                    subjectIds: arrearsConfirmDialog.subjectIds,
                   });
                   toast({ title: "Student promoted" });
                   setArrearsConfirmDialog({ open: false, studentId: null, studentInfo: null, arrears: null, remainingIds: [] });

@@ -111,8 +111,9 @@ export const NAV_MODULES = [
     subModules: [
       { id: "exams", label: "Exams", path: "/examination/exams", icon: CalendarDays, description: "Schedule exams, terms, dates, and subject tests" },
       { id: "marks", label: "Marks Entry", path: "/examination/marks", icon: PenSquare, description: "Input and edit subject marks for examination terms" },
-      { id: "results", label: "Results", path: "/examination/results", icon: Award, description: "Compute results, grade sheets, and student transcripts" },
-      { id: "positions", label: "Positions", path: "/examination/positions", icon: Award, description: "Position holders and merit ranking lists" },
+      // Results and Positions open as cards inside Reports (showIn); they keep their own permissions
+      { id: "results", label: "Results", path: "/examination/results", icon: Award, showIn: "reports", description: "Compute results, grade sheets, and student transcripts" },
+      { id: "positions", label: "Positions", path: "/examination/positions", icon: Award, showIn: "reports", description: "Position holders and merit ranking lists" },
       { id: "grading", label: "Grading Setup", path: "/examination/grading", icon: Sliders, description: "Configure grading schemes, mark thresholds, and remarks" },
       { id: "reports", label: "Reports", path: "/examination/reports", icon: BarChart3, description: "Institutional exam analysis, gazettes, subject performance & grade distributions" },
     ],
@@ -409,6 +410,26 @@ export const getAllowedSubmodules = (user, module) => {
   const subModules = module?.subModules || [];
   if (!hasModuleAccess(user, module?.label)) return [];
   return subModules.filter((sub) => hasSubmoduleAccess(user, module.label, sub.id));
+};
+
+/**
+ * True when the user may open this section: they have it, or it hosts a section they have
+ * (e.g. Examination Reports, which shows the Results and Positions cards).
+ */
+export const canOpenSubmodule = (user, moduleLabel, subModuleId) => {
+  if (hasSubmoduleAccess(user, moduleLabel, subModuleId)) return true;
+  const module = MODULE_BY_LABEL[moduleLabel];
+  return (module?.subModules || []).some(
+    (sub) => sub.showIn === subModuleId && hasSubmoduleAccess(user, moduleLabel, sub.id)
+  );
+};
+
+/** Sections shown as cards on the module page (sections that live inside another one are left out). */
+export const getHubSubmodules = (user, module) => {
+  if (!hasModuleAccess(user, module?.label)) return [];
+  return (module?.subModules || []).filter(
+    (sub) => !sub.showIn && canOpenSubmodule(user, module.label, sub.id)
+  );
 };
 
 export const getFirstAllowedPath = (user) => {

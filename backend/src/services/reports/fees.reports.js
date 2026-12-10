@@ -1236,7 +1236,7 @@ const CATALOG = [
     rbacModule: 'Fee Management',
     rbacSubModule: 'pending-reports',
     title: 'Fees — Defaulters & Overdue Installments',
-    purpose: 'Identify overdue installment balances and prioritize follow-up.',
+    purpose: 'One row per defaulter: the fee challan to pay (it carries every older unpaid month), how long they have been overdue and what they owe, for follow-up.',
     signatures: ['Admin & Accounts Manager', 'Accounts Officer', 'Principal / Director'],
     inlineActions: [REMINDER_ACTION_DEF],
     filterSchema: [
@@ -2757,115 +2757,169 @@ async function buildInstallmentSchedule(query = {}, ctx = null) {
 }
 
 // Page 14: Defaulters & Overdue Installments
+// One row per defaulter. A student pays one fee challan: the open one, which already carries every older unpaid
+// month as arrears (those older challans are SUPERSEDED). So the row shows that challan, how far back the debt
+// goes (oldest unpaid month) and the total still owed. Fee challans only: extra and hostel challans are not
+// part of this report. Instalments whose challan was never generated are not counted: nothing was issued to pay.
 async function buildDefaultersOverdue(query = {}, ctx = null) {
   await normalizeContext(ctx, query);
   const asOfRef = query.asOfDate ? new Date(query.asOfDate) : new Date();
+  const asOfMs = toDayUtcMs(asOfRef);
   const minOverdueDays = Math.max(1, Number(query.minOverdueDays ?? 1));
   const minBalance = Math.max(0, Number(query.minBalance ?? 0));
 
   const { students, items } = await collectActiveStudentObligations(query, {
-    includeExtraChallans: true,
+    includeExtraChallans: false,
     asOfRefDate: asOfRef,
   });
 
-  const reminderCtx = await loadLatestReminderMap(students.map(s => s._id));
-
-  const overdueItems = [];
-  const commitmentFilterStr = query.commitmentDate ? toYmd(new Date(query.commitmentDate)) : null;
-
+  // Unpaid fee challan money per student
+  const openByStudent = new Map();
   for (const it of items) {
-    if (it.balance <= 0 || it.balance < minBalance) continue;
-    const daysOverdue = dayDiff(asOfRef, it.dueDate);
+    if (it.sourceType !== 'FeeChallan' || !it.challanId || it.balance <= 0) continue;
+    if (!openByStudent.has(it.studentId)) openByStudent.set(it.studentId, []);
+    openByStudent.get(it.studentId).push(it);
+  }
+
+  const reminderCtx = await loadLatestReminderMap(students.map(s => s._id));
+  const commitmentFilterStr = query.commitmentDate ? toYmd(new Date(query.commitmentDate)) : null;
+  const dueMs = (it) => toDayUtcMs(it.dueDate) ?? Number.MAX_SAFE_INTEGER;
+  const monthLabel = (it) => it.month || (it.dueDate ? formatDate(it.dueDate) : '—');
+
+  const defaulters = [];
+  for (const [studentId, open] of openByStudent) {
+    open.sort((a, b) => dueMs(a) - dueMs(b));
+    const oldest = open[0];
+    if (!oldest.dueDate) continue;
+    const daysOverdue = dayDiff(asOfRef, oldest.dueDate);
     if (daysOverdue < minOverdueDays) continue;
 
-    const studentLogs = reminderCtx.logsByStudent?.get(it.studentId) || [];
-    const latestReminder = pickLatestReminder(reminderCtx, it.studentId, it.challanId, it.installmentNumber);
+    // The challan to pay: the open (not carried forward) one; the newest if there were ever more than one
+    const payable = open.filter(it => !/^(SUPERSEDED|SETTLED)/i.test(String(it.status || '')));
+    const challanIds = new Set(open.map(it => it.challanId));
+    const payableItems = payable.length > 0 ? payable : [open[open.length - 1]];
+    const toPay = payableItems[payableItems.length - 1];
 
+    const amountDue = open.reduce((s, it) => s + it.amountDue, 0);
+    const paidAmount = open.reduce((s, it) => s + it.paidAmount, 0);
+    const balance = open.reduce((s, it) => s + it.balance, 0);
+    const overdueBalance = open.filter(it => dueMs(it) < asOfMs).reduce((s, it) => s + it.balance, 0);
+    if (balance < minBalance) continue;
+
+    const studentLogs = reminderCtx.logsByStudent?.get(studentId) || [];
     if (commitmentFilterStr) {
       const hasMatchingCommitment = studentLogs.some(
         l => l.rawCommitmentDate && toYmd(new Date(l.rawCommitmentDate)) === commitmentFilterStr
       );
       if (!hasMatchingCommitment) continue;
     }
+    // Reminders belong to the student, so a promise made before the newest challan was issued still shows
+    const latestReminder = studentLogs[0] || null;
+    const latestCommitment = studentLogs.find(l => l.rawCommitmentDate) || null;
 
-    overdueItems.push({
-      ...it,
+    defaulters.push({
+      studentId,
+      student: oldest.student,
+      toPay,
+      otherPayable: payableItems.slice(0, -1),
+      monthsUnpaid: open.length,
+      firstMonth: monthLabel(oldest),
+      lastMonth: monthLabel(open[open.length - 1]),
+      oldestDueDate: oldest.dueDate,
       daysOverdue,
+      amountDue,
+      paidAmount,
+      balance,
+      overdueBalance,
+      challanCount: challanIds.size,
       latestReminder,
+      latestCommitment,
       reminderHistory: studentLogs,
     });
   }
 
-  overdueItems.sort((a, b) => (b.daysOverdue - a.daysOverdue) || (b.balance - a.balance));
+  defaulters.sort((a, b) => (b.daysOverdue - a.daysOverdue) || (b.balance - a.balance));
 
-  const uniqueStudents = new Set(overdueItems.map(i => i.studentId));
   let totalDue = 0;
   let totalPaid = 0;
-  let totalOverdueBalance = 0;
+  let totalBalance = 0;
+  let totalOverdue = 0;
   let over30Count = 0;
-
-  for (const it of overdueItems) {
-    totalDue += it.amountDue;
-    totalPaid += it.paidAmount;
-    totalOverdueBalance += it.balance;
-    if (it.daysOverdue > 30) over30Count++;
+  for (const d of defaulters) {
+    totalDue += d.amountDue;
+    totalPaid += d.paidAmount;
+    totalBalance += d.balance;
+    totalOverdue += d.overdueBalance;
+    if (d.daysOverdue > 30) over30Count++;
   }
 
   const columns = [
     { key: 'studentName', label: 'Student', align: 'left' },
     { key: 'programName', label: 'Program', align: 'left' },
     { key: 'guardianPhone', label: 'Guardian contact', align: 'left' },
-    { key: 'dueDate', label: 'Due date', align: 'left' },
-    { key: 'commitmentDate', label: 'Commitment date', align: 'left' },
+    { key: 'challanToPay', label: 'Challan to pay', align: 'left' },
+    { key: 'unpaidMonths', label: 'Unpaid months', align: 'left' },
+    { key: 'overdueSince', label: 'Overdue since', align: 'left' },
     { key: 'daysOverdue', label: 'Days overdue', align: 'right' },
+    { key: 'commitmentDate', label: 'Commitment date', align: 'left' },
     { key: 'amountDue', label: 'Due', align: 'right' },
     { key: 'paidAmount', label: 'Paid', align: 'right' },
     { key: 'balance', label: 'Balance', align: 'right' },
   ];
 
-  const rows = overdueItems.map((it, idx) => ({
-    id: `${it.studentId}-${it.challanId || it.installmentNumber || idx}`,
-    studentName: formatStudentInfo(it.student),
-    programName: resolveProgramName(it.student),
-    guardianPhone: it.student?.parentOrGuardianPhone || '—',
-    dueDate: formatDate(it.dueDate),
-    commitmentDate: it.latestReminder?.commitmentDate || (it.latestReminder?.rawCommitmentDate ? formatDate(it.latestReminder.rawCommitmentDate) : '—'),
-    daysOverdue: it.daysOverdue,
-    amountDue: formatRs(it.amountDue),
-    paidAmount: formatRs(it.paidAmount),
-    balance: formatRs(it.balance),
+  const challanLabel = (it) => `#${it.challanNo || '—'}${it.dueDate ? ` · due ${formatDate(it.dueDate)}` : ''}`;
+  const rows = defaulters.map((d) => ({
+    id: `${d.studentId}-${d.toPay.challanId}`,
+    studentName: formatStudentInfo(d.student),
+    programName: resolveProgramName(d.student),
+    guardianPhone: d.student?.parentOrGuardianPhone || '—',
+    challanToPay: [d.toPay, ...d.otherPayable].map(challanLabel).join(' + '),
+    unpaidMonths: d.monthsUnpaid === 1 ? d.firstMonth : `${d.monthsUnpaid} (${d.firstMonth} – ${d.lastMonth})`,
+    overdueSince: formatDate(d.oldestDueDate),
+    dueDate: formatDate(d.oldestDueDate),
+    daysOverdue: d.daysOverdue,
+    commitmentDate: d.latestCommitment?.commitmentDate || (d.latestCommitment?.rawCommitmentDate ? formatDate(d.latestCommitment.rawCommitmentDate) : '—'),
+    amountDue: formatRs(d.amountDue),
+    paidAmount: formatRs(d.paidAmount),
+    balance: formatRs(d.balance),
     drilldownKey: 'fees-student-ledger',
-    drilldownFilters: { studentId: it.studentId },
+    drilldownFilters: { studentId: d.studentId },
     actionContext: {
-      studentId: it.studentId,
-      challanId: it.challanId,
-      installmentNumber: it.installmentNumber,
-      contactPhone: it.student?.parentOrGuardianPhone || '',
-      contactedPerson: it.student?.fatherOrguardian ? `Father (${it.student.fatherOrguardian})` : 'Guardian',
+      studentId: d.studentId,
+      // A reminder is about the challan the parent has to pay
+      challanId: d.toPay.challanId,
+      installmentNumber: d.toPay.installmentNumber,
+      contactPhone: d.student?.parentOrGuardianPhone || '',
+      contactedPerson: d.student?.fatherOrguardian ? `Father (${d.student.fatherOrguardian})` : 'Guardian',
       defaultChannel: 'CALL',
-      reminderHistory: it.reminderHistory || [],
+      reminderHistory: d.reminderHistory || [],
     },
     _raw: {
-      daysOverdue: it.daysOverdue,
-      amountDue: it.amountDue,
-      paidAmount: it.paidAmount,
-      balance: it.balance,
-      commitmentDate: it.latestReminder?.rawCommitmentDate || null,
-      latestReminderStatus: it.latestReminder?.status || 'NOT_SENT',
-      latestReminderChannel: it.latestReminder?.channel || '',
+      daysOverdue: d.daysOverdue,
+      monthsUnpaid: d.monthsUnpaid,
+      amountDue: d.amountDue,
+      paidAmount: d.paidAmount,
+      balance: d.balance,
+      overdueBalance: d.overdueBalance,
+      challanNo: d.toPay.challanNo,
+      commitmentDate: d.latestCommitment?.rawCommitmentDate || null,
+      latestReminderStatus: d.latestReminder?.status || 'NOT_SENT',
+      latestReminderChannel: d.latestReminder?.channel || '',
     },
   }));
 
   const totalsRow = {
     studentName: 'TOTAL',
-    programName: `${formatNum(uniqueStudents.size)} students`,
+    programName: `${formatNum(defaulters.length)} students`,
     guardianPhone: '',
-    dueDate: '',
-    commitmentDate: '',
+    challanToPay: '',
+    unpaidMonths: '',
+    overdueSince: '',
     daysOverdue: '',
+    commitmentDate: '',
     amountDue: formatRs(totalDue),
     paidAmount: formatRs(totalPaid),
-    balance: formatRs(totalOverdueBalance),
+    balance: formatRs(totalBalance),
   };
 
   const selectedFilters = await getFilterLabels(query, [
@@ -2880,9 +2934,9 @@ async function buildDefaultersOverdue(query = {}, ctx = null) {
     signatures: ['Admin & Accounts Manager', 'Accounts Officer', 'Principal / Director'],
     selectedFilters,
     kpis: [
-      { key: 'overdueInstallments', label: 'Overdue installments', value: formatNum(overdueItems.length), rawValue: overdueItems.length },
-      { key: 'overdueBalance', label: 'Overdue balance', value: formatRs(totalOverdueBalance), rawValue: totalOverdueBalance },
-      { key: 'studentsAffected', label: 'Students affected', value: formatNum(uniqueStudents.size), rawValue: uniqueStudents.size },
+      { key: 'defaulters', label: 'Defaulters', value: formatNum(defaulters.length), rawValue: defaulters.length },
+      { key: 'overdueBalance', label: 'Overdue balance', value: formatRs(totalOverdue), rawValue: totalOverdue },
+      { key: 'totalBalance', label: 'Total to collect', value: formatRs(totalBalance), rawValue: totalBalance },
       { key: 'over30Days', label: 'Over 30 days', value: formatNum(over30Count), rawValue: over30Count },
     ],
     columns,
@@ -2891,16 +2945,17 @@ async function buildDefaultersOverdue(query = {}, ctx = null) {
     secondaryTables: [],
     charts: [],
     insight: {
-      severity: overdueItems.length > 0 ? 'warning' : 'info',
-      message: overdueItems.length === 0
-        ? `No overdue installments found as of ${toYmd(asOfRef)} (>= ${minOverdueDays} days overdue).`
-        : `${formatNum(overdueItems.length)} overdue installment(s) totaling ${formatRs(totalOverdueBalance)} across ${uniqueStudents.size} student(s); ${over30Count} item(s) are overdue by more than 30 days.`,
+      severity: defaulters.length > 0 ? 'warning' : 'info',
+      message: defaulters.length === 0
+        ? `No defaulters as of ${toYmd(asOfRef)} (>= ${minOverdueDays} days overdue).`
+        : `${formatNum(defaulters.length)} defaulter(s) owe ${formatRs(totalBalance)} (${formatRs(totalOverdue)} of it past due); ${over30Count} have been overdue for more than 30 days.`,
     },
     rawExtra: {
       asOfDate: toYmd(asOfRef),
       commitmentDate: commitmentFilterStr,
-      totalOverdueBalance,
-      studentsAffected: uniqueStudents.size,
+      totalOverdueBalance: totalOverdue,
+      totalBalance,
+      studentsAffected: defaulters.length,
       over30Count,
     },
   };

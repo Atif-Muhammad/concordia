@@ -142,7 +142,7 @@ export const MODULE_REPORT_LISTS = {
     {
       key: "fees-defaulters-overdue",
       title: "Defaulters & Overdue Installments",
-      description: "Overdue balances, days overdue & guardian reminder follow-up logging.",
+      description: "One row per defaulter: challan to pay, months unpaid, days overdue & guardian reminder logging.",
       icon: AlertTriangle,
       badge: "#14",
     },
@@ -186,7 +186,7 @@ export const MODULE_REPORT_LISTS = {
     {
       key: "exam-institutional-analysis",
       title: "Institutional Examination Analysis",
-      description: "Cohort totals, appeared/absent separation & true student-level pass rate.",
+      description: "Present, absent, passed & failed counts per program; click a program for its class gazette.",
       icon: BarChart3,
       badge: "#19",
     },
@@ -228,14 +228,21 @@ export const MODULE_REPORT_LISTS = {
     {
       key: "exam-grade-distribution",
       title: "Grade Distribution",
-      description: "Student counts across configurable Grade Scheme bands.",
+      description: "Students per grade of the Grading Setup scheme; click a grade for its students.",
       icon: Layers,
       badge: "#25",
     },
     {
+      key: "exam-marks-verification",
+      title: "Marks Entry & Verification",
+      description: "Who entered and changed each mark, verification and exam locks, per paper.",
+      icon: ClipboardCheck,
+      badge: "#26",
+    },
+    {
       key: "exam-attendance-absenteeism",
       title: "Exam Attendance & Absenteeism",
-      description: "Registered vs appeared vs absent candidates per scheduled paper.",
+      description: "Students, present, absent and marks not entered per paper.",
       icon: CalendarOff,
       badge: "#27",
     },

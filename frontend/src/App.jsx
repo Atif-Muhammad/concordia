@@ -53,7 +53,7 @@ import {
   getFirstAllowedPath,
   getSubmoduleSegment,
   hasModuleAccess,
-  hasSubmoduleAccess,
+  canOpenSubmodule,
   getEffectiveNavModules,
   isTeachingOnly,
 } from "@/lib/navigation.jsx";
@@ -168,7 +168,7 @@ function PermissionRoute({ children, moduleName }) {
     );
   }
 
-  if (activeSubmoduleId && !hasSubmoduleAccess(currentUser, moduleName, activeSubmoduleId)) {
+  if (activeSubmoduleId && !canOpenSubmodule(currentUser, moduleName, activeSubmoduleId)) {
     return <Navigate to={allowedSubmodules[0]?.path || module.path} replace />;
   }
 

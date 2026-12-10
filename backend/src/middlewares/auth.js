@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const { accessSecret } = require('../config/jwtSecrets');
 
 const authMiddleware = (req, res, next) => {
   try {
@@ -7,7 +8,7 @@ const authMiddleware = (req, res, next) => {
       return res.status(401).json({ message: 'Authentication required' });
     }
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'supersecretjwtsecretkey_concordia_2026');
+    const decoded = jwt.verify(token, accessSecret());
     req.user = decoded;
     next();
   } catch (err) {
@@ -19,7 +20,7 @@ const optionalAuth = (req, res, next) => {
   try {
     const token = req.cookies?.accessToken || req.headers.authorization?.split(' ')[1];
     if (token) {
-      const decoded = jwt.verify(token, process.env.JWT_SECRET || 'supersecretjwtsecretkey_concordia_2026');
+      const decoded = jwt.verify(token, accessSecret());
       req.user = decoded;
     }
   } catch (err) {

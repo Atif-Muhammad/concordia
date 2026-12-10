@@ -238,19 +238,19 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     const examDoc = {
       _id: exId,
       examName: 'Mid Term 2026',
-      programId: { _id: prgId, name: 'FSc Pre-Medical' },
+      programId: { _id: prgId, name: 'FSc Pre-Medical', level: 'INTERMEDIATE' },
       classId: { _id: clsId, name: '1st Year' },
       sessionId: OID('ses1'),
       passPercentage: 40,
       resultLocked: false,
       schedule: [
-        { subjectId: { _id: sub1, name: 'Physics', code: 'PHY' }, totalMarks: 100, passMarks: 40 },
-        { subjectId: { _id: sub2, name: 'Chemistry', code: 'CHM' }, totalMarks: 100, passMarks: 40 },
+        { subjectId: { _id: sub1, name: 'Physics', code: 'PHY' }, totalMarks: 100, passingMarks: 40 },
+        { subjectId: { _id: sub2, name: 'Chemistry', code: 'CHM' }, totalMarks: 100, passingMarks: 40 },
       ],
     };
     const studentsList = [
-      { _id: s1, fName: 'Ayesha', lName: 'Khan', rollNumber: '101', programId: { _id: prgId, name: 'FSc Pre-Medical' }, classId: { _id: clsId, name: '1st Year' }, sectionId: { _id: secId, name: 'A' }, status: 'ACTIVE', gender: 'Female' },
-      { _id: s2, fName: 'Usman', lName: 'Ali', rollNumber: '102', programId: { _id: prgId, name: 'FSc Pre-Medical' }, classId: { _id: clsId, name: '1st Year' }, sectionId: { _id: secId, name: 'A' }, status: 'ACTIVE', gender: 'Male' },
+      { _id: s1, fName: 'Ayesha', lName: 'Khan', rollNumber: '101', programId: { _id: prgId, name: 'FSc Pre-Medical' }, classId: { _id: clsId, name: '1st Year' }, sectionId: { _id: secId, name: 'A' }, status: 'ACTIVE', classSubjects: [{ classId: clsId, subjectIds: [sub1, sub2] }], gender: 'Female' },
+      { _id: s2, fName: 'Usman', lName: 'Ali', rollNumber: '102', programId: { _id: prgId, name: 'FSc Pre-Medical' }, classId: { _id: clsId, name: '1st Year' }, sectionId: { _id: secId, name: 'A' }, status: 'ACTIVE', classSubjects: [{ classId: clsId, subjectIds: [sub1, sub2] }], gender: 'Male' },
     ];
     const marksList = [
       { _id: OID('m1'), examId: exId, studentId: s1, subjectId: sub1, totalMarks: 100, obtainedMarks: 92, verified: true, isAbsent: false },
@@ -281,6 +281,12 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     stubMethod(models.Attendance, 'find', () => makeChain([]));
     stubMethod(models.Leave, 'find', () => makeChain([]));
 
+    // P19 / P20 grade with the Grading Setup scheme of the program level (no fallback scheme)
+    stubMethod(models.GradeScheme, 'findOne', () => makeChain({
+      _id: OID('gs1'), name: 'Std', level: 'INTERMEDIATE', passPercentage: 40, isDefault: true,
+      bands: [{ grade: 'A', minPct: 80, maxPct: 100 }, { grade: 'C', minPct: 40, maxPct: 79 }, { grade: 'F', minPct: 0, maxPct: 39 }],
+    }));
+
     // P19 Institutional Analysis
     const p19 = await examReports.HANDLERS['exam-institutional-analysis']({ examId: String(exId) }, adminUser);
     assert.ok(Array.isArray(p19.rows) && p19.rows.length >= 1);
@@ -293,13 +299,18 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     // P20 Class/Section Gazette
     const p20 = await examReports.HANDLERS['exam-class-gazette']({ examId: String(exId) }, adminUser);
     assert.strictEqual(p20.rows.length, 2);
-    assert.strictEqual(p20.rows[0].rollNumber, '101');
+    assert.ok(p20.rows[0].student.startsWith('101\nAyesha Khan'));
 
     // P21 Student Result Card
-    const p21 = await examReports.HANDLERS['exam-student-result-card']({ studentId: String(s1), examId: String(exId) }, adminUser);
-    assert.strictEqual(p21.rows.length, 2);
-    assert.strictEqual(p21.kpis[0].label, 'Total marks');
-    assert.strictEqual(p21.kpis[0].value, '180 / 200');
+    stubMethod(models.ExamResult, 'findOne', () => makeChain({ position: 1 }));
+    stubMethod(models.ExamResult, 'countDocuments', async () => 2);
+    const p21 = await examReports.HANDLERS['exam-student-result-card']({ studentId: String(s1), examIds: String(exId) }, adminUser);
+    assert.strictEqual(p21.resultCards.length, 1);
+    assert.strictEqual(p21.resultCards[0].subjects.length, 2);
+    assert.deepStrictEqual(
+      [p21.resultCards[0].summary.obtainedMarks, p21.resultCards[0].summary.totalMarks, p21.resultCards[0].summary.position],
+      [180, 200, '1 / 2']
+    );
 
     // P22 Subject Performance (+ comma-separated teacherId)
     const p22 = await examReports.HANDLERS['exam-subject-performance']({ examId: String(exId), teacherId: String(tchId) }, adminUser);
@@ -310,7 +321,7 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     const p23 = await examReports.HANDLERS['exam-position-holders']({ examId: String(exId) }, adminUser);
     assert.strictEqual(p23.rows.length, 2);
     assert.strictEqual(p23.rows[0].position, 1);
-    assert.strictEqual(p23.rows[0].rollNumber, '101');
+    assert.ok(p23.rows[0].student.startsWith('101'));
 
     // P24 Failures & Supplementary (+ multi-select eligibility)
     const p24 = await examReports.HANDLERS['exam-failures-supplementary']({ examId: String(exId), eligibility: 'SUPPLEMENTARY,REPEAT' }, adminUser);
@@ -328,14 +339,16 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
 
     // P26 Marks Verification (+ actionContext)
     const p26 = await examReports.HANDLERS['exam-marks-verification']({ examId: String(exId) }, adminUser);
-    assert.strictEqual(p26.rows.length, 2);
+    // One row per class exam (all sections), with a students x subjects sheet behind it
+    assert.strictEqual(p26.rows.length, 1);
+    assert.strictEqual(p26.rows[0].subjects, 2);
     assert.strictEqual(p26.rows[0].actionContext.examId, String(exId));
 
     // P27 Exam Attendance & Absenteeism
     const p27 = await examReports.HANDLERS['exam-attendance-absenteeism']({ examId: String(exId) }, adminUser);
     assert.strictEqual(p27.rows.length, 2);
-    assert.strictEqual(p27.rows[0].registered, 2);
-    assert.strictEqual(p27.rows[0].appeared, 2);
+    assert.strictEqual(p27.rows[0].students, 2);
+    assert.strictEqual(p27.rows[0].present, 2);
   });
 
   it('Exam Actions: save-grade-scheme (presets, custom text, "false"), verify-subject-marks & toggle-exam-lock', async () => {

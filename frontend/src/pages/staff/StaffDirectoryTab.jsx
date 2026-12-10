@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo } from "react";
+import StepIndicator from "@/components/ui/step-indicator";
 import { validateCurrentTab } from "@/lib/staffValidation";
 import { FieldError } from "@/components/ui/field-error";
 import {
@@ -260,58 +261,19 @@ const isFinanceClosingSubmodule = (moduleLabel, subKey) => {
     return moduleLabel === "Finance" && subKey === "closing";
 };
 
+// Student Records has its own Promote / Demote permission, separate from Edit
+// Extra permission checkboxes beyond View / Add / Edit / Delete, per module + sub-module
+const EXTRA_ACTIONS = {
+    "Students:records": { key: "promote", label: "Promote / Demote", badge: "Promote" },
+    "Examination:marks": { key: "verify", label: "Verify & Lock Marks", badge: "Verify / Lock" },
+};
+export const extraActionFor = (moduleLabel, subKey) => EXTRA_ACTIONS[`${moduleLabel}:${subKey}`] || null;
+export const isStudentRecordsSubmodule = (moduleLabel, subKey) => moduleLabel === "Students" && subKey === "records";
+
 export const isApprovalSubmodule = (moduleLabel, subKey) => {
     return (moduleLabel === "Finance" && subKey === "expense") ||
            (moduleLabel === "HR & Payroll" && subKey === "leaves");
 };
-const DEFAULT_STEP_LABELS = ["Basic Info", "Employment", "Roles", "Account", "Role Details"];
-
-function StepIndicator({ currentStep, completedSteps, onStepClick, stepLabels }) {
-    const labels = stepLabels || DEFAULT_STEP_LABELS;
-    return (
-        <div className="flex items-center w-full mb-6 px-2">
-            {labels.map((label, i) => {
-                const step = i + 1;
-                const isActive = step === currentStep;
-                const isCompleted = completedSteps.has(step);
-
-                let circleClass = "flex items-center justify-center w-8 h-8 rounded-full text-sm font-semibold border-2 cursor-pointer select-none transition-colors duration-200 ";
-                if (isActive) {
-                    circleClass += "bg-primary text-primary-foreground border-primary";
-                } else if (isCompleted) {
-                    circleClass += "bg-green-500 text-white border-green-500";
-                } else {
-                    circleClass += "bg-muted text-muted-foreground border-muted";
-                }
-
-                return (
-                    <React.Fragment key={step}>
-                        <div className="flex flex-col items-center gap-1">
-                            <div
-                                className={circleClass}
-                                onClick={() => onStepClick(step)}
-                                data-step={step}
-                                data-state={isActive ? "active" : isCompleted ? "completed" : "upcoming"}
-                            >
-                                {step}
-                            </div>
-                            <span className="text-xs text-muted-foreground whitespace-nowrap">{label}</span>
-                        </div>
-                        {i < labels.length - 1 && (
-                            <div className="flex-1 h-0.5 mx-1 mb-4 bg-muted overflow-hidden rounded">
-                                <div
-                                    className="h-full bg-green-500 transition-all duration-300"
-                                    style={{ width: isCompleted ? "100%" : "0%" }}
-                                />
-                            </div>
-                        )}
-                    </React.Fragment>
-                );
-            })}
-        </div>
-    );
-}
-
 const formatTime12h = (timeStr) => {
     if (!timeStr) return "-";
     const parts = String(timeStr).split(":");
@@ -796,6 +758,8 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
                                                                                     {Boolean(act.payFee || act.pay) && <Badge className="h-4 px-1 text-[10px] bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-950 dark:text-purple-300">Pay Fee</Badge>}
                                                                                     {Boolean(act.discount) && <Badge className="h-4 px-1 text-[10px] bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-950 dark:text-purple-300">Discount</Badge>}
                                                                                     {Boolean(act.reversePayment) && <Badge className="h-4 px-1 text-[10px] bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-950 dark:text-purple-300">Reverse</Badge>}
+                                                                                    {Boolean(act.promote) && <Badge className="h-4 px-1 text-[10px] bg-sky-100 text-sky-800 border-sky-200 dark:bg-sky-950 dark:text-sky-300">Promote</Badge>}
+                                                                                    {Boolean(act.verify) && <Badge className="h-4 px-1 text-[10px] bg-sky-100 text-sky-800 border-sky-200 dark:bg-sky-950 dark:text-sky-300">Verify / Lock</Badge>}
                                                                                     {Boolean(act.approvals || act.approve) && <Badge className="h-4 px-1 text-[10px] bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-950 dark:text-indigo-300">Approvals</Badge>}
                                                                                     {Boolean(act.closing || act.close) && <Badge className="h-4 px-1 text-[10px] bg-teal-100 text-teal-800 border-teal-200 dark:bg-teal-950 dark:text-teal-300">Closing</Badge>}
                                                                                 </div>
@@ -1603,6 +1567,9 @@ export default function StaffDirectoryTab() {
                                     discount: Boolean(modSavedActions[subId].discount),
                                     reversePayment: Boolean(modSavedActions[subId].reversePayment),
                                 } : {}),
+                                ...(extraActionFor(mod.label, subId) ? {
+                                    [extraActionFor(mod.label, subId).key]: Boolean(modSavedActions[subId][extraActionFor(mod.label, subId).key]),
+                                } : {}),
                                 ...(isApprovalAction ? {
                                     approvals: Boolean(modSavedActions[subId].approvals ?? modSavedActions[subId].approve),
                                     approve: Boolean(modSavedActions[subId].approvals ?? modSavedActions[subId].approve),
@@ -1628,6 +1595,7 @@ export default function StaffDirectoryTab() {
                                     delete: false,
                                     ...(isFeeChallan ? { payFee: false, pay: false } : {}),
                                     ...(isFeeChallan && subId === "challans" ? { discount: false, reversePayment: false } : {}),
+                                    ...(extraActionFor(mod.label, subId) ? { [extraActionFor(mod.label, subId).key]: false } : {}),
                                     ...(isApprovalAction ? { approvals: false, approve: false } : {}),
                                     ...(isFinanceClosing ? { closing: false, close: false } : {}),
                                 };
@@ -1819,6 +1787,9 @@ export default function StaffDirectoryTab() {
                 discount: Boolean(current.discount),
                 reversePayment: Boolean(current.reversePayment),
             } : {}),
+            ...(extraActionFor(moduleLabel, subModuleKey) ? {
+                [extraActionFor(moduleLabel, subModuleKey).key]: Boolean(current[extraActionFor(moduleLabel, subModuleKey).key]),
+            } : {}),
             ...(isApprovalAction ? {
                 approvals: Boolean(current.approvals ?? current.approve),
                 approve: Boolean(current.approvals ?? current.approve),
@@ -1926,7 +1897,7 @@ export default function StaffDirectoryTab() {
             ? Boolean(cur.read && (cur.closing || cur.close))
             : (cur.read && cur.create && cur.update && cur.delete
                 && (!isFeeChallan || (cur.payFee && cur.pay))
-                && (!(isFeeChallan && subModuleKey === "challans") || (cur.discount && cur.reversePayment))
+                && (!(isFeeChallan && subModuleKey === "challans") || (cur.discount && cur.reversePayment)) && (!extraActionFor(moduleLabel, subModuleKey) || cur[extraActionFor(moduleLabel, subModuleKey).key])
                 && (!isApprovalAction || (cur.approvals && cur.approve)));
         const target = !allChecked;
 
@@ -1937,6 +1908,7 @@ export default function StaffDirectoryTab() {
             delete: (isReadOnly || isFinanceClosing) ? false : target,
             ...(isFeeChallan ? { payFee: target, pay: target } : {}),
             ...(isFeeChallan && subModuleKey === "challans" ? { discount: target, reversePayment: target } : {}),
+            ...(extraActionFor(moduleLabel, subModuleKey) ? { [extraActionFor(moduleLabel, subModuleKey).key]: target } : {}),
             ...(isApprovalAction ? { approvals: target, approve: target } : {}),
             ...(isFinanceClosing ? { closing: target, close: target } : {}),
         };
@@ -2011,6 +1983,7 @@ export default function StaffDirectoryTab() {
                     delete: (!isReadOnly && !isFinanceClosing),
                     ...(isFeeChallan ? { payFee: true, pay: true } : {}),
                     ...(isFeeChallan && key === "challans" ? { discount: true, reversePayment: true } : {}),
+                    ...(extraActionFor(module.label, key) ? { [extraActionFor(module.label, key).key]: true } : {}),
                     ...(isApprovalAction ? { approvals: true, approve: true } : {}),
                     ...(isFinanceClosing ? { closing: true, close: true } : {}),
                 };
@@ -2022,6 +1995,7 @@ export default function StaffDirectoryTab() {
                     delete: false,
                     ...(isFeeChallan ? { payFee: false, pay: false } : {}),
                     ...(isFeeChallan && key === "challans" ? { discount: false, reversePayment: false } : {}),
+                    ...(extraActionFor(module.label, key) ? { [extraActionFor(module.label, key).key]: false } : {}),
                     ...(isApprovalAction ? { approvals: false, approve: false } : {}),
                     ...(isFinanceClosing ? { closing: false, close: false } : {}),
                 };
@@ -2033,6 +2007,7 @@ export default function StaffDirectoryTab() {
                     delete: false,
                     ...(isFeeChallan ? { payFee: false, pay: false } : {}),
                     ...(isFeeChallan && key === "challans" ? { discount: false, reversePayment: false } : {}),
+                    ...(extraActionFor(module.label, key) ? { [extraActionFor(module.label, key).key]: false } : {}),
                     ...(isApprovalAction ? { approvals: false, approve: false } : {}),
                     ...(isFinanceClosing ? { closing: false, close: false } : {}),
                 };
@@ -2092,6 +2067,7 @@ export default function StaffDirectoryTab() {
                         delete: (!isReadOnly && !isFinanceClosing),
                         ...(isFeeChallan ? { payFee: true, pay: true } : {}),
                         ...(isFeeChallan && subId === "challans" ? { discount: true, reversePayment: true } : {}),
+                        ...(extraActionFor(mod.label, subId) ? { [extraActionFor(mod.label, subId).key]: true } : {}),
                         ...(isApprovalAction ? { approvals: true, approve: true } : {}),
                         ...(isFinanceClosing ? { closing: true, close: true } : {}),
                     };
@@ -3536,7 +3512,7 @@ export default function StaffDirectoryTab() {
                                                         const isApprovalAction = isApprovalSubmodule(module.label, cid);
                                                         return a && a.read && a.create && a.update && a.delete
                                                             && (!isFeeChallan || (a.payFee || a.pay))
-                                                            && (!(isFeeChallan && cid === "challans") || (a.discount && a.reversePayment))
+                                                            && (!(isFeeChallan && cid === "challans") || (a.discount && a.reversePayment)) && (!extraActionFor(module.label, cid) || a[extraActionFor(module.label, cid).key])
                                                             && (!isApprovalAction || (a.approvals || a.approve));
                                                     }));
                                                 const isModuleActive = activeSubs > 0;
@@ -3703,7 +3679,7 @@ export default function StaffDirectoryTab() {
                                                                             ? Boolean(actions.read && (actions.closing || actions.close))
                                                                             : (actions.read && actions.create && actions.update && actions.delete
                                                                                 && (!isFeeChallan || (actions.payFee || actions.pay))
-                                                                                && (!(isFeeChallan && subKey === "challans") || (actions.discount && actions.reversePayment))
+                                                                                && (!(isFeeChallan && subKey === "challans") || (actions.discount && actions.reversePayment)) && (!extraActionFor(module.label, subKey) || actions[extraActionFor(module.label, subKey).key])
                                                                                 && (!isApprovalAction || (actions.approvals || actions.approve)));
 
                                                                         return (
@@ -3801,6 +3777,18 @@ export default function StaffDirectoryTab() {
                                                                                                 className="data-[state=checked]:bg-purple-600 data-[state=checked]:border-purple-600"
                                                                                             />
                                                                                             <span>Reverse Payment</span>
+                                                                                        </label>
+                                                                                    )}
+                                                                                    {extraActionFor(module.label, subKey) && (
+                                                                                        <label className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs cursor-pointer select-none transition-colors border ${
+                                                                                            Boolean(actions[extraActionFor(module.label, subKey).key]) ? "bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800" : "bg-background text-muted-foreground border-border hover:bg-muted/50"
+                                                                                        }`}>
+                                                                                            <Checkbox
+                                                                                                checked={Boolean(actions[extraActionFor(module.label, subKey).key])}
+                                                                                                onCheckedChange={(checked) => handleActionToggle(module.label, subKey, extraActionFor(module.label, subKey).key, Boolean(checked))}
+                                                                                                className="data-[state=checked]:bg-sky-600 data-[state=checked]:border-sky-600"
+                                                                                            />
+                                                                                            <span>{extraActionFor(module.label, subKey).label}</span>
                                                                                         </label>
                                                                                     )}
                                                                                     {isApprovalSubmodule(module.label, subKey) && (

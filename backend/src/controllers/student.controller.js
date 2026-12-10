@@ -2,6 +2,15 @@ const mongoose = require('mongoose');
 const studentService = require('../services/student.service');
 const { saveProfileImage, deleteProfileImage } = require('../utils/profileStorage');
 
+// Subjects come as a JSON list in the multipart form; the stored per-class list is only written by the service
+function parseSubjectIds(body) {
+  delete body.classSubjects;
+  if (typeof body.subjectIds !== 'string') return;
+  try { body.subjectIds = JSON.parse(body.subjectIds); } catch (e) {
+    throw Object.assign(new Error('Invalid subject list.'), { status: 400 });
+  }
+}
+
 function sanitizeInstallments(installments, body = {}) {
   if (!Array.isArray(installments)) return [];
   return installments.map((inst, index) => {
@@ -102,6 +111,7 @@ class StudentController {
       if (typeof body.documents === 'string') {
         try { body.documents = JSON.parse(body.documents); } catch (e) {}
       }
+      parseSubjectIds(body);
       if (!body.sectionId || body.sectionId === '' || body.sectionId === 'none') {
         delete body.sectionId;
       }
@@ -140,6 +150,7 @@ class StudentController {
       if (typeof body.documents === 'string') {
         try { body.documents = JSON.parse(body.documents); } catch (e) {}
       }
+      parseSubjectIds(body);
       if (!body.sectionId || body.sectionId === '' || body.sectionId === 'none') {
         body.sectionId = null;
       }
@@ -190,6 +201,7 @@ class StudentController {
         targetProgramId,
         targetSession,
         targetSessionId,
+        req.body.subjectIds,
       );
       res.json(result);
     } catch (err) {

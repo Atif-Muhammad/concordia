@@ -168,6 +168,10 @@ function buildReportEnvelope({
   insight = { severity: 'info', message: '' },
   rawExtra = null,
   studentProfile = null,
+  kpiLimit = 4,
+  resultCards = undefined,
+  cellNotesLabel = undefined,
+  blankSheetKeys = undefined,
 }) {
   return {
     meta,
@@ -185,7 +189,8 @@ function buildReportEnvelope({
     },
     tableTitle: tableTitle || null,
     studentProfile: studentProfile || rawExtra?.studentProfile || null,
-    kpis: kpis.slice(0, 4),
+    kpis: kpis.slice(0, kpiLimit),
+    kpiLimit,
     columns,
     rows,
     totalsRow,
@@ -193,6 +198,10 @@ function buildReportEnvelope({
     charts,
     insight,
     rawExtra,
+    // Report-specific content the page renders itself
+    ...(resultCards ? { resultCards } : {}),
+    ...(cellNotesLabel ? { cellNotesLabel } : {}),
+    ...(blankSheetKeys ? { blankSheetKeys } : {}),
   };
 }
 

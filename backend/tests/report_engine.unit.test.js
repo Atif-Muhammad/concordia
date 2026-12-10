@@ -340,20 +340,24 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
 
   it('P19 & P23: computes weighted institution pass rate from student totals and excludes absent/withheld from merit rank', async () => {
     stubEngineCommon();
-    const progA = { _id: OID('p010'), name: 'Prog Alpha' };
-    const progB = { _id: OID('p011'), name: 'Prog Beta' };
+    const progA = { _id: OID('p010'), name: 'Prog Alpha', level: 'INTERMEDIATE' };
+    const progB = { _id: OID('p011'), name: 'Prog Beta', level: 'INTERMEDIATE' };
+    const scheme = {
+      _id: OID('gs10'), name: 'Std', level: 'INTERMEDIATE', passPercentage: 50, isDefault: true,
+      bands: [{ grade: 'A', minPct: 80, maxPct: 100 }, { grade: 'C', minPct: 50, maxPct: 79 }, { grade: 'F', minPct: 0, maxPct: 49 }],
+    };
     const cls1 = { _id: OID('c010'), name: 'Class 1' };
     const exA = { _id: OID('e010'), examName: 'Mid Term A', programId: progA, classId: cls1, passPercentage: 50, schedule: [] };
     const exB = { _id: OID('e011'), examName: 'Mid Term B', programId: progB, classId: cls1, passPercentage: 50, schedule: [] };
 
     const students = [
-      { _id: OID('s1'), fName: 'Topper', lName: 'A', rollNumber: '01', status: 'ACTIVE', programId: progA, classId: cls1 },
-      { _id: OID('s2'), fName: 'Fail', lName: 'B1', rollNumber: '02', status: 'ACTIVE', programId: progB, classId: cls1 },
-      { _id: OID('s3'), fName: 'Fail', lName: 'B2', rollNumber: '03', status: 'ACTIVE', programId: progB, classId: cls1 },
-      { _id: OID('s4'), fName: 'Fail', lName: 'B3', rollNumber: '04', status: 'ACTIVE', programId: progB, classId: cls1 },
-      { _id: OID('s5'), fName: 'Fail', lName: 'B4', rollNumber: '05', status: 'ACTIVE', programId: progB, classId: cls1 },
-      { _id: OID('s6'), fName: 'Withheld', lName: 'A2', rollNumber: '06', status: 'ACTIVE', programId: progA, classId: cls1 },
-      { _id: OID('s7'), fName: 'Absent', lName: 'A3', rollNumber: '07', status: 'ACTIVE', programId: progA, classId: cls1 },
+      { _id: OID('s1'), fName: 'Topper', lName: 'A', rollNumber: '01', status: 'ACTIVE', programId: progA, classId: cls1, classSubjects: [{ classId: cls1._id, subjectIds: [OID('sub1')] }] },
+      { _id: OID('s2'), fName: 'Fail', lName: 'B1', rollNumber: '02', status: 'ACTIVE', programId: progB, classId: cls1, classSubjects: [{ classId: cls1._id, subjectIds: [OID('sub1')] }] },
+      { _id: OID('s3'), fName: 'Fail', lName: 'B2', rollNumber: '03', status: 'ACTIVE', programId: progB, classId: cls1, classSubjects: [{ classId: cls1._id, subjectIds: [OID('sub1')] }] },
+      { _id: OID('s4'), fName: 'Fail', lName: 'B3', rollNumber: '04', status: 'ACTIVE', programId: progB, classId: cls1, classSubjects: [{ classId: cls1._id, subjectIds: [OID('sub1')] }] },
+      { _id: OID('s5'), fName: 'Fail', lName: 'B4', rollNumber: '05', status: 'ACTIVE', programId: progB, classId: cls1, classSubjects: [{ classId: cls1._id, subjectIds: [OID('sub1')] }] },
+      { _id: OID('s6'), fName: 'Withheld', lName: 'A2', rollNumber: '06', status: 'ACTIVE', programId: progA, classId: cls1, classSubjects: [{ classId: cls1._id, subjectIds: [OID('sub1')] }] },
+      { _id: OID('s7'), fName: 'Absent', lName: 'A3', rollNumber: '07', status: 'ACTIVE', programId: progA, classId: cls1, classSubjects: [{ classId: cls1._id, subjectIds: [OID('sub1')] }] },
     ];
     const marks = [
       { _id: OID('m1'), examId: exA._id, studentId: students[0]._id, subjectId: { _id: OID('sub1'), name: 'Math' }, obtainedMarks: 90, totalMarks: 100, isAbsent: false },
@@ -367,26 +371,66 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
 
     stubMethod(models.Exam, 'find', () => makeChain([exA, exB]));
     stubMethod(models.GradeScheme, 'findById', () => makeChain(null));
-    stubMethod(models.GradeScheme, 'findOne', () => makeChain(null));
+    stubMethod(models.GradeScheme, 'findOne', () => makeChain(scheme));
     stubMethod(models.Student, 'find', () => makeChain(students));
     stubMethod(models.ExamMarks, 'find', () => makeChain(marks));
 
     const instRes = await reportEngineService.runReport('exam-institutional-analysis', {}, superUser);
-    // Prog A has 1 pass, 1 withheld, 1 absent (appeared = 2); Prog B has 4 failed (appeared = 4) -> total appeared = 6, passed = 1 -> 16.7% (NOT average of program pass %)
-    assert.strictEqual(instRes.totalsRow.appeared, 6);
-    assert.strictEqual(instRes.totalsRow.passed, 1);
-    assert.strictEqual(instRes.totalsRow.passPct, '16.7%');
+    // Prog A: topper and the withheld-flag student pass (official results count their marks), 1 absent (fails);
+    // Prog B: 4 failed -> 6 present, 2 passed, 5 failed -> 2 / 7 = 28.6% (weighted, NOT an average of program pass %)
+    assert.strictEqual(instRes.totalsRow.present, 6);
+    assert.strictEqual(instRes.totalsRow.passed, 2);
+    assert.strictEqual(instRes.totalsRow.failed, 5);
+    assert.strictEqual(instRes.totalsRow.passPct, '28.6%');
 
     stubMethod(models.Exam, 'find', () => makeChain([exA]));
     stubMethod(models.Student, 'find', () => makeChain([students[0], students[5], students[6]]));
     stubMethod(models.ExamMarks, 'find', () => makeChain([marks[0], marks[5], marks[6]]));
 
+    // Official positions: passed first by % (withheld flag does not change marks), the absent student last
+    const examinationService = require('../src/services/examination.service');
+    stubMethod(examinationService, 'getExamAttendanceWindow', async () => ({ sessionStartDate: null, examStartDate: null }));
+    stubMethod(examinationService, 'getStudentAbsenteesMap', async () => new Map());
     const meritRes = await reportEngineService.runReport('exam-position-holders', { examId: String(exA._id) }, superUser);
-    const ranked = meritRes.rows.filter((r) => r.position !== '—');
-    assert.strictEqual(ranked.length, 1);
-    assert.strictEqual(ranked[0].studentName, 'Topper A');
-    const excluded = meritRes.rows.filter((r) => r.position === '—');
-    assert.strictEqual(excluded.length, 2); // Withheld + Absent excluded from rank
+    assert.deepStrictEqual(
+      meritRes.rows.map((r) => [r.position, r.student.split('\n')[1], r.result]),
+      [[1, 'Withheld A2', 'Pass'], [2, 'Topper A', 'Pass'], [3, 'Absent A3', 'Fail (Absent)']]
+    );
+  });
+
+  it('Exam reports reach the page whole: result cards, teacher-name label and all summary cards', async () => {
+    stubEngineCommon();
+    const prog = { _id: OID('p020'), name: 'Prog', level: 'INTERMEDIATE' };
+    const cls = { _id: OID('c020'), name: 'Class 1' };
+    const sub = { _id: OID('sb20'), name: 'Math' };
+    const ex = { _id: OID('e020'), examName: 'Mid', programId: prog, classId: cls, schedule: [{ subjectId: sub, totalMarks: 100 }] };
+    const st = { _id: OID('s020'), fName: 'Ali', lName: 'K', rollNumber: '01', status: 'ACTIVE', programId: prog, classId: cls, sectionId: null, classSubjects: [{ classId: cls._id, subjectIds: [sub._id] }] };
+    const scheme = {
+      _id: OID('gs20'), name: 'Std', level: 'INTERMEDIATE', passPercentage: 50, isDefault: true,
+      bands: [{ grade: 'A', minPct: 80, maxPct: 100 }, { grade: 'C', minPct: 50, maxPct: 79 }, { grade: 'F', minPct: 0, maxPct: 49 }],
+    };
+    const marks = [{ _id: OID('mk20'), examId: ex._id, studentId: st._id, subjectId: sub._id, obtainedMarks: 40, totalMarks: 100 }];
+    stubMethod(models.Exam, 'find', () => makeChain([ex]));
+    stubMethod(models.GradeScheme, 'findById', () => makeChain(null));
+    stubMethod(models.GradeScheme, 'findOne', () => makeChain(scheme));
+    stubMethod(models.Student, 'find', () => makeChain([st]));
+    stubMethod(models.Student, 'findById', () => makeChain(st));
+    stubMethod(models.ExamMarks, 'find', () => makeChain(marks));
+    stubMethod(models.TeacherMapping, 'find', () => makeChain([]));
+    stubMethod(models.ExamResult, 'findOne', () => makeChain({ position: 1 }));
+    stubMethod(models.ExamResult, 'countDocuments', async () => 1);
+
+    const card = await reportEngineService.runReport('exam-student-result-card', { studentId: String(st._id) }, superUser);
+    assert.strictEqual(card.resultCards.length, 1, 'result cards are not dropped on the way to the page');
+    assert.strictEqual(card.resultCards[0].summary.grade, 'F');
+
+    const gazette = await reportEngineService.runReport('exam-class-gazette', {}, superUser);
+    assert.strictEqual(gazette.cellNotesLabel, 'teacher names');
+    assert.deepStrictEqual(gazette.kpis.map((k) => k.label), ['Students', 'Present', 'Absent', 'Passed', 'Failed', 'Pass rate (%)']);
+    assert.strictEqual(gazette.rows[0]._tone, 'danger');
+
+    const inst = await reportEngineService.runReport('exam-institutional-analysis', {}, superUser);
+    assert.strictEqual(inst.kpis.length, 5);
   });
 
   it('P41: computes onHand = opening + receipts + adjustments - issues', async () => {
@@ -699,11 +743,20 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
     }
   });
 
-  it('Exam report filterSchema combines Exam and Program into a single searchable examId filter across all 9 exam reports', () => {
+  it('Exam report filterSchema combines Exam and Program into a single searchable examId filter (except the program/class result reports)', () => {
+    // Institutional and Gazette use one "Exam & Program" filter covering all classes of the program
+    const BY_NAME = ['exam-institutional-analysis', 'exam-class-gazette', 'exam-attendance-absenteeism'];
     const examCatalog = REPORT_CATALOG.filter((r) => r.categoryKey === 'examination');
 
     assert.strictEqual(examCatalog.length, 9);
-    for (const def of examCatalog) {
+    for (const def of examCatalog.filter((d) => BY_NAME.includes(d.key))) {
+      const keys = (def.filterSchema || []).map((f) => f.key);
+      assert.ok(keys.includes('examProgram') && !keys.includes('examName') && !keys.includes('programId') && !keys.includes('examId'), def.key);
+    }
+    // Student result card picks the student, then that student's exams (checkboxes)
+    const card = examCatalog.find((d) => d.key === 'exam-student-result-card');
+    assert.deepStrictEqual(card.filterSchema.map((f) => f.key), ['studentId', 'examIds']);
+    for (const def of examCatalog.filter((d) => !BY_NAME.includes(d.key) && d.key !== 'exam-student-result-card')) {
       const schema = def.filterSchema || [];
       assert.strictEqual(
         schema.some((f) => f.key === 'programId'),

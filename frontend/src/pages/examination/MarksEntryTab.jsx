@@ -76,6 +76,7 @@ import { isStudentActive } from "@/lib/studentStatus";
 import { formatNormalizedFullName, matchesSearchTokens } from "@/lib/studentSearch";
 import { sanitizeMarksInput, finalizeMarksInput, roundMarksValue } from "@/lib/inputValidation";
 import usePermissions from "@/hooks/usePermissions";
+import { takenSubjects, buildBulkMarksRecords } from "./marksGrid";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 
 const formatDateDisplay = (dateString) => {
@@ -600,6 +601,9 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
     enabled: bulkMarksDialog && !!selectedExamForMarks,
   });
 
+  // A locked exam takes no marks from anyone (the server refuses too); verified marks are tagged in the grid
+  const isExamLocked = Boolean(selectedExamForMarks?.resultLocked);
+
   const { data: existingMarksForBulk = [], isLoading: isLoadingExistingMarks } = useQuery({
     queryKey: ["marks", "bulk-entry", bulkExamId, bulkSectionId],
     queryFn: () => getMarks(bulkExamId, isBulkSectionApplicable && bulkSectionId && bulkSectionId !== "*" ? bulkSectionId : undefined),
@@ -629,29 +633,8 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
     const marksData = {};
     const absenteesData = {};
 
-    const studentsList = Array.isArray(studentsForMarksEntry)
-      ? studentsForMarksEntry
-      : studentsForMarksEntry?.students || [];
-    const exam = exams.find((e) => extractId(e) === bulkExamId);
-    const scheduleList = exam?.schedule || exam?.schedules || [];
-
-    // 1. Initialize all active students and exam subjects with "0" as fallback
-    studentsList.forEach((st) => {
-      const sId = extractId(st.id || st._id || st);
-      if (!sId || sId === "[object Object]") return;
-      if (!marksData[sId]) marksData[sId] = {};
-      if (!absenteesData[sId]) absenteesData[sId] = {};
-
-      scheduleList.forEach((sc) => {
-        const subId = extractId(sc.subjectId || sc.subject || sc.id || sc._id);
-        if (subId) {
-          marksData[sId][subId] = "0";
-          absenteesData[sId][subId] = false;
-        }
-      });
-    });
-
-    // 2. Overwrite with any existing marks from server
+    // Cells start empty; only saved marks fill them (no "0" seed, which used to save marks for every subject)
+    // Existing marks from the server
     if (Array.isArray(existingMarksForBulk) && existingMarksForBulk.length > 0) {
       existingMarksForBulk.forEach((mark) => {
         const sId = extractId(mark.studentId || mark.student);
@@ -673,7 +656,7 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
         marksData[sId][key] =
           mark.obtainedMarks !== undefined && mark.obtainedMarks !== null
             ? mark.obtainedMarks.toString()
-            : "0";
+            : "";
         absenteesData[sId][key] = !!mark.isAbsent;
       });
     }
@@ -1021,6 +1004,11 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
               <p className="text-xs sm:text-sm text-muted-foreground">
                 Enter or edit student marks. Saving automatically calculates class results and merit rankings in one step.
               </p>
+              {isExamLocked && (
+                <div className="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                  Locked — marks entry is closed for this exam. Ask the examination in-charge to unlock it.
+                </div>
+              )}
             </DialogHeader>
             <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
               {!bulkMarksEditMode && (
@@ -1130,18 +1118,6 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                           };
                         });
 
-                      if (examSubjects.length === 0 && subjects.length > 0) {
-                        examSubjects = subjects.map((sub) => {
-                          const subId = extractId(sub.id || sub._id);
-                          return {
-                            id: subId,
-                            subjectId: subId,
-                            name: sub.name || "Subject",
-                            totalMarks: 100,
-                          };
-                        });
-                      }
-
                       if (isTeacher) {
                         const assignedSubSet = getTeacherAssignedSubjectsForClass(
                           extractId(exam.classId || exam.class),
@@ -1233,6 +1209,7 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                                 <TableBody>
                                   {visibleStudents.map((student) => {
                               const sId = extractId(student);
+                              const taken = takenSubjects(student, extractId(exam.classId || exam.class));
                               return (
                                 <React.Fragment key={sId}>
                                 <TableRow
@@ -1243,13 +1220,36 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                                     <div className="text-[10px] text-muted-foreground font-mono">
                                       {student.rollNumber}
                                     </div>
+                                    {!taken && (
+                                      <Badge variant="destructive" className="mt-1 text-[9px] px-1 py-0">
+                                        Subjects not set
+                                      </Badge>
+                                    )}
                                   </TableCell>
                                   {examSubjects.map((s) => {
+                                    if (!taken || !taken.has(String(s.id))) {
+                                      return (
+                                        <TableCell
+                                          key={s.id}
+                                          className="p-2 border-r text-center text-muted-foreground bg-muted/20"
+                                          title={taken ? "Subject not taken" : "Set this student's subjects in Students > Edit > Academic"}
+                                        >
+                                          —
+                                        </TableCell>
+                                      );
+                                    }
                                     const subjectKey = `${sId}-${s.id}`;
                                     const enteredVal = bulkMarksData[sId]?.[s.id];
                                     const isAbsent =
                                       bulkAbsentees[sId]?.[s.id] ?? false;
 
+                                    const savedMark = Array.isArray(existingMarksForBulk)
+                                      ? existingMarksForBulk.find(
+                                          (m) =>
+                                            extractId(m.studentId || m.student) === sId &&
+                                            (extractId(m.subjectId) === s.id || m.subject === s.name)
+                                        )
+                                      : null;
                                     let marksValue = enteredVal;
                                     if (marksValue === undefined) {
                                       const existingMark = marks.find(
@@ -1261,7 +1261,7 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                                       if (existingMark && existingMark.obtainedMarks !== undefined && existingMark.obtainedMarks !== null) {
                                         marksValue = existingMark.obtainedMarks.toString();
                                       } else {
-                                        marksValue = "0";
+                                        marksValue = "";
                                       }
                                     }
 
@@ -1286,8 +1286,8 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                                             className={`h-8 w-20 text-center no-spinners font-medium ${
                                               isAbsent ? "opacity-30" : ""
                                             }`}
-                                            value={marksValue ?? "0"}
-                                            disabled={isAbsent}
+                                            value={marksValue ?? ""}
+                                            disabled={isAbsent || isExamLocked}
                                             onFocus={(e) => {
                                               e.target.select();
                                             }}
@@ -1324,10 +1324,16 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                                               }));
                                             }}
                                           />
+                                          {savedMark?.verified && (
+                                            <span className="text-[9px] font-bold uppercase tracking-wide text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-1">
+                                              Verified
+                                            </span>
+                                          )}
                                           <div className="flex items-center gap-1">
                                             <Checkbox
                                               id={`absent-${subjectKey}`}
                                               checked={isAbsent}
+                                              disabled={isExamLocked}
                                               className="h-3 w-3"
                                               onCheckedChange={(checked) => {
                                                 setBulkAbsentees((prev) => ({
@@ -1408,11 +1414,13 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                   Cancel
                 </Button>
                 <Button
-                  disabled={!bulkExamId || bulkMarksMutation.isPending || isLoadingExistingMarks}
+                  disabled={!bulkExamId || bulkMarksMutation.isPending || isLoadingExistingMarks || isExamLocked}
                   onClick={() => {
                     const exam = exams.find((e) => extractId(e) === bulkExamId);
                     const scheduleList = exam?.schedule || exam?.schedules || [];
-                    const examSubjects = scheduleList.map((s) => {
+                    const examSubjects = scheduleList
+                      .filter((s) => s && (s.included === undefined || s.included === true))
+                      .map((s) => {
                       const subId = extractId(s.subjectId || s.subject || s.id || s._id);
                       const sub =
                         subjects.find((sub) => extractId(sub.id || sub._id) === subId) ||
@@ -1457,148 +1465,25 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                     const studentsList = Array.isArray(studentsForMarksEntry)
                       ? studentsForMarksEntry
                       : studentsForMarksEntry?.students || [];
-                    const sectionStudents = studentsList
-                      .filter(isStudentActive)
-                      .sort((a, b) => (a.rollNumber || "").localeCompare(b.rollNumber || ""));
-                    const activeStudentIds = new Set(
-                      sectionStudents.map((s) => extractId(s.id || s._id || s))
-                    );
-
-                    const payload = [];
-                    const processedPairs = new Set();
-
-                    // Process all students and subjects in the active grid
-                    sectionStudents.forEach((student) => {
-                      const studentId = extractId(student.id || student._id || student);
-                      if (!studentId || studentId === "[object Object]") return;
-
-                      filteredExamSubjects.forEach((subj) => {
-                        const cleanSubId = extractId(subj.subjectId || subj.id);
-                        if (!cleanSubId) return;
-
-                        const pairKey = `${studentId}-${cleanSubId}`;
-                        if (processedPairs.has(pairKey)) return;
-                        processedPairs.add(pairKey);
-
-                        const existingMark =
-                          (Array.isArray(existingMarksForBulk) &&
-                            existingMarksForBulk.find(
-                              (m) =>
-                                extractId(m.studentId || m.student) === studentId &&
-                                extractId(m.examId || m.exam) === extractId(bulkExamId) &&
-                                (extractId(m.subjectId) === cleanSubId || m.subject === subj.name)
-                            )) ||
-                          marks.find(
-                            (m) =>
-                              extractId(m.studentId || m.student) === studentId &&
-                              extractId(m.examId || m.exam) === extractId(bulkExamId) &&
-                              (extractId(m.subjectId) === cleanSubId || m.subject === subj.name)
-                          );
-
-                        const hasEnteredAbs =
-                          bulkAbsentees[studentId]?.[cleanSubId] !== undefined ||
-                          bulkAbsentees[studentId]?.[subj.name] !== undefined ||
-                          bulkAbsentees[studentId]?.[subj.id] !== undefined;
-
-                        const isAbs = hasEnteredAbs
-                          ? !!(
-                              bulkAbsentees[studentId]?.[cleanSubId] ||
-                              bulkAbsentees[studentId]?.[subj.name] ||
-                              bulkAbsentees[studentId]?.[subj.id]
-                            )
-                          : !!existingMark?.isAbsent;
-
-                        const enteredVal =
-                          bulkMarksData[studentId]?.[cleanSubId] ??
-                          bulkMarksData[studentId]?.[subj.name] ??
-                          bulkMarksData[studentId]?.[subj.id];
-
-                        let finalMarks = enteredVal;
-                        if (finalMarks === undefined || finalMarks === "") {
-                          if (existingMark && existingMark.obtainedMarks !== undefined && existingMark.obtainedMarks !== null) {
-                            finalMarks = existingMark.obtainedMarks;
-                          } else {
-                            finalMarks = 0;
-                          }
-                        }
-
-                        const obtainedMarks = isAbs ? 0 : (Number(finalMarks) || 0);
-
-                        payload.push({
-                          examId: extractId(bulkExamId),
-                          studentId: studentId,
-                          subjectId: cleanSubId,
-                          subject: subj.name,
-                          classId: extractId(exam?.classId || exam?.class),
-                          sectionId: isBulkSectionApplicable && bulkSectionId && bulkSectionId !== "*" ? extractId(bulkSectionId) : null,
-                          totalMarks: Number(subj.totalMarks) || 100,
-                          passingMarks: subj.passingMarks !== undefined && subj.passingMarks !== null ? Number(subj.passingMarks) : 0,
-                          obtainedMarks,
-                          isAbsent: isAbs,
-                        });
-                      });
-                    });
-
-                    // Include any other student marks stored in bulkMarksData
-                    Object.entries(bulkMarksData).forEach(([rawStudentId, subjectMarks]) => {
-                      const studentId = extractId(rawStudentId);
-                      if (!studentId || studentId === "[object Object]" || !activeStudentIds.has(studentId)) return;
-
-                      Object.entries(subjectMarks || {}).forEach(([subjId, mVal]) => {
-                        const subj = filteredExamSubjects.find((es) => es.id === subjId || es.name === subjId);
-                        if (!subj) return;
-
-                        const cleanSubId = extractId(subj.subjectId || subj.id);
-                        const pairKey = `${studentId}-${cleanSubId}`;
-                        if (processedPairs.has(pairKey)) return;
-                        processedPairs.add(pairKey);
-
-                        const isAbs = !!(bulkAbsentees[rawStudentId]?.[subjId] || bulkAbsentees[studentId]?.[subjId]);
-                        const finalVal = mVal !== undefined && mVal !== "" ? mVal : "0";
-                        const obtainedMarks = isAbs ? 0 : (Number(finalVal) || 0);
-
-                        payload.push({
-                          examId: extractId(bulkExamId),
-                          studentId: studentId,
-                          subjectId: cleanSubId,
-                          subject: subj.name,
-                          classId: extractId(exam?.classId || exam?.class),
-                          sectionId: isBulkSectionApplicable && bulkSectionId && bulkSectionId !== "*" ? extractId(bulkSectionId) : null,
-                          totalMarks: Number(subj.totalMarks) || 100,
-                          passingMarks: subj.passingMarks !== undefined && subj.passingMarks !== null ? Number(subj.passingMarks) : 0,
-                          obtainedMarks,
-                          isAbsent: isAbs,
-                        });
-                      });
-                    });
-
-                    // Include any other absentees
-                    Object.entries(bulkAbsentees).forEach(([rawStudentId, subjectAbs]) => {
-                      const studentId = extractId(rawStudentId);
-                      if (!studentId || studentId === "[object Object]" || !activeStudentIds.has(studentId)) return;
-
-                      Object.entries(subjectAbs || {}).forEach(([subjId, isAbsent]) => {
-                        if (!isAbsent) return;
-                        const subj = filteredExamSubjects.find((es) => es.id === subjId || es.name === subjId);
-                        if (!subj) return;
-
-                        const cleanSubId = extractId(subj.subjectId || subj.id);
-                        const pairKey = `${studentId}-${cleanSubId}`;
-                        if (processedPairs.has(pairKey)) return;
-                        processedPairs.add(pairKey);
-
-                        payload.push({
-                          examId: extractId(bulkExamId),
-                          studentId: studentId,
-                          subjectId: cleanSubId,
-                          subject: subj.name,
-                          classId: extractId(exam?.classId || exam?.class),
-                          sectionId: isBulkSectionApplicable && bulkSectionId && bulkSectionId !== "*" ? extractId(bulkSectionId) : null,
-                          totalMarks: Number(subj.totalMarks) || 100,
-                          obtainedMarks: 0,
-                          isAbsent: true,
-                        });
-                      });
+                    const examClassId = extractId(exam?.classId || exam?.class);
+                    const sameMark = (m, studentId, subjectId) =>
+                      extractId(m.studentId || m.student) === studentId &&
+                      extractId(m.examId || m.exam) === extractId(bulkExamId) &&
+                      extractId(m.subjectId) === subjectId;
+                    const payload = buildBulkMarksRecords({
+                      students: studentsList.filter(isStudentActive),
+                      examSubjects: filteredExamSubjects,
+                      classId: examClassId,
+                      marksData: bulkMarksData,
+                      absentees: bulkAbsentees,
+                      existingMarkFor: (studentId, subjectId) =>
+                        (Array.isArray(existingMarksForBulk) && existingMarksForBulk.find((m) => sameMark(m, studentId, subjectId))) ||
+                        marks.find((m) => sameMark(m, studentId, subjectId)),
+                      base: {
+                        examId: extractId(bulkExamId),
+                        classId: examClassId,
+                        sectionId: isBulkSectionApplicable && bulkSectionId && bulkSectionId !== "*" ? extractId(bulkSectionId) : null,
+                      },
                     });
 
                     if (payload.length === 0) {

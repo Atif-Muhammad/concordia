@@ -44,8 +44,14 @@ import {
   getWallets,
   getGradeSchemes,
   searchStudents,
+  getStudentExamIds,
+  userWho,
 } from "../../../config/apis";
+import { hasPermission } from "@/lib/navigation.jsx";
+import ResultCardsView from "./ResultCardsView";
 import {
+  applyCellNotes,
+  blankMarksSheet,
   exportReportWorkbook,
   printOrExportPdfReport,
 } from "./reportExport";
@@ -185,6 +191,9 @@ export const OPTIONS_SOURCE_MAP = {
   subject: "subject",
   exams: "exam",
   exam: "exam",
+  examNames: "examName",
+  examPrograms: "examProgram",
+  studentExams: "studentExam",
   departments: "department",
   department: "department",
   teachers: "teacher",
@@ -212,11 +221,16 @@ const SINGLE_SELECT_KEYS = new Set([
   "gradeSchemeId",
   "studentId",
   "examId",
+  "examProgram",
 ]);
 
 const CASCADE_DOWNSTREAM = {
   departmentId: ["programId", "classId", "sectionId", "subjectId", "examId", "teacherId", "staffId"],
-  sessionId: ["examId"],
+  sessionId: ["examId", "examName", "examProgram"],
+  examName: ["classId"],
+  // A program passed in from a drilldown is replaced by the program of the picked exam
+  examProgram: ["programId", "classId", "sectionId"],
+  studentId: ["examIds"],
   programId: ["classId", "sectionId", "subjectId", "examId"],
   classId: ["sectionId", "subjectId", "examId"],
 };
@@ -548,6 +562,11 @@ export const ReportEngineView = ({
   const [sortConfig, setSortConfig] = useState({ key: null, dir: "asc" });
   const [studentQuery, setStudentQuery] = useState("");
   const [actionModal, setActionModal] = useState({ open: false, action: null, row: null, form: {} });
+  // Export of a report with notes in its cells (e.g. teacher names): asks whether to include them
+  const [pendingExport, setPendingExport] = useState(null);
+  const { data: currentUser } = useQuery({ queryKey: ["currentUser"], queryFn: userWho, staleTime: 60_000, retry: false });
+  // Row details shown in a dialog (row.dialog = { title, columns, rows })
+  const [rowDialog, setRowDialog] = useState(null);
   const [childScreen, setChildScreen] = useState(null);
   const [childSearch, setChildSearch] = useState("");
 
@@ -613,14 +632,16 @@ export const ReportEngineView = ({
         programId: filters.programId || undefined,
         classId: filters.classId || undefined,
       }).then((r) => toArray(r)),
-    enabled: schemaTypes.has("exam"),
+    enabled: schemaTypes.has("exam") || schemaTypes.has("examName") || schemaTypes.has("examProgram") || schemaTypes.has("studentExam"),
     staleTime: 60_000,
   });
   const selectedExam = useMemo(
     () => exams.find((e) => getId(e) === String(filters.examId || "")) || null,
     [exams, filters.examId]
   );
-  const effectiveProgramId = filters.programId || getId(selectedExam?.programId);
+  // "Exam & Program" value is "<exam name>||<programId>"
+  const effectiveProgramId =
+    filters.programId || getId(selectedExam?.programId) || String(filters.examProgram || "").split("||")[1] || "";
   const effectiveClassId = filters.classId || getId(selectedExam?.classId);
   const effectiveSessionId = filters.sessionId || getId(selectedExam?.sessionId);
 
@@ -746,6 +767,22 @@ export const ReportEngineView = ({
     staleTime: 30_000,
   });
 
+  // Searchable student dropdown (filter.searchable): the full student list, searched in the dropdown
+  const hasSearchableStudent = (payload?.report?.filterSchema || []).some((f) => resolveFilterKind(f) === "student" && f.searchable);
+  const { data: allStudents = [], isLoading: allStudentsLoading } = useQuery({
+    queryKey: ["ref-students-all"],
+    queryFn: () => searchStudents("", { status: "all", limit: 5000 }).then((r) => toArray(r, "students")),
+    enabled: hasSearchableStudent,
+    staleTime: 5 * 60_000,
+  });
+  // Exams the chosen student has marks in (student-exams filter)
+  const { data: studentExamIds = [] } = useQuery({
+    queryKey: ["ref-student-exams", filters.studentId || ""],
+    queryFn: () => getStudentExamIds(filters.studentId),
+    enabled: schemaTypes.has("studentExam") && Boolean(filters.studentId),
+    staleTime: 60_000,
+  });
+
   const actionMutation = useMutation({
     mutationFn: ({ action, body }) => runReportInlineAction(reportKey, action, body),
     onSuccess: (res) => {
@@ -815,6 +852,10 @@ export const ReportEngineView = ({
           if (childKey in next) delete next[childKey];
         });
       }
+      // A filter that needs others first (filter.requires) is cleared while any of them is empty
+      (payload?.report?.filterSchema || []).forEach((f) => {
+        if (f.requires?.some((r) => !next[r])) delete next[f.key];
+      });
       return next;
     });
   };
@@ -906,13 +947,47 @@ export const ReportEngineView = ({
       case "program":
         return programs.map((p) => ({ value: getId(p), label: p.name }));
       case "class":
-        return classes.map((c) => ({ value: getId(c), label: c.name }));
+        // "1st Year (FSc Pre-Medical)": class names repeat across programs
+        return classes.map((c) => {
+          const prog = c.programId?.name || c.program?.name || programs.find((p) => getId(p) === String(c.programId?._id || c.programId || ""))?.name || "";
+          return { value: getId(c), label: prog ? `${c.name} (${prog})` : c.name, keywords: `${c.name} ${prog}` };
+        });
       case "section":
         return sections.map((s) => ({ value: getId(s), label: s.name }));
       case "subject":
         return subjects.map((s) => ({ value: getId(s), label: s.name }));
       case "exam":
         return exams.map((e) => buildExamOption(e));
+      case "studentExam": {
+        // Exam name only; the class is added when the student has two exams with the same name
+        const own = exams
+          .filter((e) => studentExamIds.includes(getId(e)))
+          .sort((a, b) => String(a.startDate || "").localeCompare(String(b.startDate || "")));
+        const nameCount = own.reduce((m, e) => m.set(e.examName, (m.get(e.examName) || 0) + 1), new Map());
+        return own.map((e) => ({
+          value: getId(e),
+          label: nameCount.get(e.examName) > 1 ? `${e.examName} (${e.classId?.name || e.class?.name || "class"})` : e.examName,
+        }));
+      }
+      case "examProgram": {
+        const seen = new Map();
+        exams.forEach((e) => {
+          const value = `${e.examName}||${getId(e.programId)}`;
+          if (!e.examName || seen.has(value)) return;
+          const prog = e.programId?.name || e.program?.name || "";
+          const sess = e.sessionId?.name || e.session || "";
+          seen.set(value, {
+            value,
+            label: `${e.examName}${prog ? ` — ${prog}` : ""}${sess ? ` [${sess}]` : ""}`,
+            keywords: [e.examName, prog, e.programId?.code, sess].filter(Boolean).join(" "),
+          });
+        });
+        return [...seen.values()].sort((a, b) => a.label.localeCompare(b.label));
+      }
+      case "examName":
+        return [...new Set(exams.map((e) => e.examName).filter(Boolean))]
+          .sort((a, b) => a.localeCompare(b))
+          .map((name) => ({ value: name, label: name }));
       case "department":
         return departments.map((d) => ({ value: getId(d), label: d.name }));
       case "teacher":
@@ -1030,6 +1105,24 @@ export const ReportEngineView = ({
         />
       );
     }
+    if (kind === "student" && f.searchable) {
+      return (
+        <SearchableSelect
+          value={val || ""}
+          onChange={(next) => setFilterValue(f.key, next)}
+          options={allStudents.map((s) => ({
+            value: getId(s),
+            label: formatStudentOptionLabel(s),
+            keywords: [s.rollNumber, s.fName, s.lName, s.fatherOrguardian].filter(Boolean).join(" "),
+          }))}
+          placeholder="Select student"
+          allowAll={false}
+          isLoading={allStudentsLoading}
+          searchPlaceholder="Search roll no, name, father name..."
+          className="w-full"
+        />
+      );
+    }
     if (kind === "student") {
       const selectedInMatches = studentMatches.some((s) => getId(s) === val);
       const selectedFilterObj = (payload?.selectedFilters || []).find((sf) => sf.label === "Student" || sf.key === f.key);
@@ -1141,6 +1234,12 @@ export const ReportEngineView = ({
     );
   };
 
+  const runExport = (exportFn) => {
+    const hasNotes = (payload?.rows || []).some((r) => r.cellNotes && Object.keys(r.cellNotes).length > 0);
+    if (hasNotes) setPendingExport(() => exportFn);
+    else exportFn(payload);
+  };
+
   const openActionDialog = (actionDef, row = null) => {
     setActionModal({
       open: true,
@@ -1151,7 +1250,9 @@ export const ReportEngineView = ({
   };
 
   const handleRowClick = (row) => {
-    if (row?.childScreen) {
+    if (row?.dialog) {
+      setRowDialog(row.dialog);
+    } else if (row?.childScreen) {
       setChildScreen(row.childScreen);
       setChildSearch("");
     } else if (row?.drilldownKey && onDrillDown) {
@@ -1212,8 +1313,10 @@ export const ReportEngineView = ({
   const insight = payload?.insight || {};
   const charts = payload?.charts || [];
   const secondaryTables = payload?.secondaryTables || [];
+  // Actions that need a permission (action.requires) are shown only to staff who have it
   const reportActions = (rep.inlineActions || []).filter(
-    (a) => a.key !== "save-grade-scheme" && a.label?.toLowerCase() !== "grading setup"
+    (a) => a.key !== "save-grade-scheme" && a.label?.toLowerCase() !== "grading setup" &&
+      (!a.requires || hasPermission(currentUser, a.requires.module, a.requires.subModule, a.requires.action))
   );
 
   if (childScreen) {
@@ -1431,6 +1534,9 @@ export const ReportEngineView = ({
                               } ${col.align === "right" ? "text-right font-medium" : "text-left"}`}
                             >
                               {r[col.key] ?? "—"}
+                              {r.cellNotes?.[col.key] ? (
+                                <span className="block text-[10px] leading-tight italic text-muted-foreground mt-0.5">{r.cellNotes[col.key]}</span>
+                              ) : null}
                             </TableCell>
                           );
                         })}
@@ -1504,7 +1610,7 @@ export const ReportEngineView = ({
                 size="sm"
                 className="h-8 text-xs gap-1.5 border-primary/30 text-foreground hover:bg-primary/10 hover:text-primary"
                 disabled={isLoading || !payload}
-                onClick={() => printOrExportPdfReport(payload, { format: "PDF", toast })}
+                onClick={() => runExport((p) => printOrExportPdfReport(p, { format: "PDF", toast }))}
               >
                 <FileDown className="w-3.5 h-3.5 text-primary" />
                 Export PDF
@@ -1514,7 +1620,7 @@ export const ReportEngineView = ({
                 size="sm"
                 className="h-8 text-xs gap-1.5 border-emerald-300 text-foreground hover:bg-emerald-50 hover:text-emerald-900"
                 disabled={isLoading || !payload}
-                onClick={() => exportReportWorkbook(payload, { extraSheets, toast })}
+                onClick={() => runExport((p) => exportReportWorkbook(p, { extraSheets, toast }))}
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
                 Export Excel
@@ -1524,11 +1630,24 @@ export const ReportEngineView = ({
                 size="sm"
                 className="h-8 text-xs gap-1.5 border-border text-foreground hover:bg-muted/50 hover:text-foreground"
                 disabled={isLoading || !payload}
-                onClick={() => printOrExportPdfReport(payload, { format: "PRINT", toast })}
+                onClick={() => runExport((p) => printOrExportPdfReport(p, { format: "PRINT", toast }))}
               >
                 <Printer className="w-3.5 h-3.5" />
                 Print
               </Button>
+              {payload?.blankSheetKeys && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 text-xs gap-1.5 border-border text-foreground hover:bg-muted/50 hover:text-foreground"
+                  disabled={isLoading || !payload}
+                  onClick={() => printOrExportPdfReport(blankMarksSheet(payload), { format: "PRINT", toast })}
+                  title="Print / save as PDF with empty marks cells for hand entry"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Blank Marks Sheet
+                </Button>
+              )}
             </div>
           </div>
         </CardHeader>
@@ -1549,7 +1668,18 @@ export const ReportEngineView = ({
                       }
                     >
                       <Label className="text-[11px] font-medium text-slate-600">{f.label}</Label>
-                      {renderFilterControl(f)}
+                      {f.requires?.some((r) => !filters[r]) ? (
+                        <div
+                          aria-disabled="true"
+                          className="h-9 px-3 flex items-center rounded-md border border-dashed bg-muted/40 text-[11px] text-muted-foreground"
+                        >
+                          Select {f.requires
+                            .map((r) => (rep.filterSchema || []).find((x) => x.key === r)?.label || r)
+                            .join(" and ")} first
+                        </div>
+                      ) : (
+                        renderFilterControl(f)
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1664,8 +1794,8 @@ export const ReportEngineView = ({
               <div className="text-[11px] font-bold tracking-wider uppercase text-primary mb-2">
                 AT-A-GLANCE SUMMARY
               </div>
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                {kpis.slice(0, 4).map((kpi, idx) => (
+              <div className={`grid grid-cols-2 gap-3 ${kpis.length > 4 ? "lg:grid-cols-3 xl:grid-cols-6" : "lg:grid-cols-4"}`}>
+                {kpis.slice(0, payload?.kpiLimit || 4).map((kpi, idx) => (
                   <Card
                     key={`${kpi.label}-${idx}`}
                     className="border-t-2 border-t-primary shadow-xs"
@@ -1861,7 +1991,10 @@ export const ReportEngineView = ({
           {/* Preserved Custom Visualizations Hook (e.g. Fee Analytics / Finance YoY / Boarding Charts) */}
           {typeof renderExtraContent === "function" ? renderExtraContent(payload) : null}
 
-          {/* REPORT DETAILS Data Table */}
+          {/* Student result cards replace the details table */}
+          {payload?.resultCards ? (
+            <ResultCardsView cards={payload.resultCards} />
+          ) : (
           <Card className="shadow-sm">
             <CardHeader className="py-3 px-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b">
               <div className="flex items-center gap-2">
@@ -1928,8 +2061,8 @@ export const ReportEngineView = ({
                       <TableRow
                         key={row.id || row._id || idx}
                         onClick={() => handleRowClick(row)}
-                        className={`${idx % 2 === 1 ? "bg-primary/5" : ""} ${
-                          row.childScreen || row.drilldownKey ? "cursor-pointer hover:bg-primary/10 transition-colors" : ""
+                        className={`${row._tone === "danger" ? "bg-red-50 dark:bg-red-950/30" : idx % 2 === 1 ? "bg-primary/5" : ""} ${
+                          row.childScreen || row.drilldownKey || row.dialog ? "cursor-pointer hover:bg-primary/10 transition-colors" : ""
                         }`}
                       >
                         {visibleColumns.map((col) => {
@@ -1956,6 +2089,9 @@ export const ReportEngineView = ({
                               }`}
                             >
                               {row[col.key] ?? "—"}
+                              {row.cellNotes?.[col.key] ? (
+                                <span className="ml-1 text-[10px] italic text-muted-foreground">({row.cellNotes[col.key]})</span>
+                              ) : null}
                             </TableCell>
                           );
                         })}
@@ -2024,6 +2160,7 @@ export const ReportEngineView = ({
               </Table>
             </CardContent>
           </Card>
+          )}
 
           {/* Optional Secondary Audit / Breakdown Tables */}
           {secondaryTables.map((st, sIdx) => (
@@ -2097,6 +2234,66 @@ export const ReportEngineView = ({
       )}
 
       {/* Inline Operational Action Modal */}
+      <Dialog open={Boolean(rowDialog)} onOpenChange={(open) => !open && setRowDialog(null)}>
+        <DialogContent className="sm:max-w-4xl max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{rowDialog?.title}</DialogTitle>
+          </DialogHeader>
+          <div className="border rounded-md overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow className="bg-muted/50">
+                  {(rowDialog?.columns || []).map((c) => (
+                    <TableHead key={c.key} className={`text-xs ${c.align === "right" ? "text-right" : ""}`}>{c.label}</TableHead>
+                  ))}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {(rowDialog?.rows || []).length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={(rowDialog?.columns || []).length || 1} className="text-center text-xs text-muted-foreground py-6">
+                      No students.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  (rowDialog?.rows || []).map((r, i) => (
+                    <TableRow key={i}>
+                      {(rowDialog?.columns || []).map((c) => (
+                        <TableCell key={c.key} className={`text-xs whitespace-pre-line ${c.align === "right" ? "text-right" : ""}`}>
+                          {r[c.key] ?? "—"}
+                        </TableCell>
+                      ))}
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(pendingExport)} onOpenChange={(open) => !open && setPendingExport(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Include {payload?.cellNotesLabel || "cell notes"}?</DialogTitle>
+          </DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            Export the report with {payload?.cellNotesLabel || "the notes"} next to the marks, or without them.
+          </p>
+          <DialogFooter className="gap-2">
+            <Button
+              variant="outline"
+              onClick={() => { pendingExport(applyCellNotes(payload, false)); setPendingExport(null); }}
+            >
+              Without
+            </Button>
+            <Button onClick={() => { pendingExport(applyCellNotes(payload, true)); setPendingExport(null); }}>
+              With {payload?.cellNotesLabel || "notes"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog
         open={actionModal.open}
         onOpenChange={(open) => !open && setActionModal({ open: false, action: null, row: null, form: {} })}

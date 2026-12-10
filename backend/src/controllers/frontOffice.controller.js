@@ -5,8 +5,8 @@ class FrontOfficeController {
   async getInquiries(req, res, next) {
     try {
       const programInterest = req.query.programInterest || req.query.programId;
-      const { page, limit } = req.query;
-      const result = await frontOfficeService.getInquiries({ programInterest, page, limit });
+      const { page, limit, sessionId, assignedOfficerId } = req.query;
+      const result = await frontOfficeService.getInquiries({ programInterest, sessionId, assignedOfficerId, page, limit });
       res.json(result);
     } catch (err) {
       next(err);

@@ -1,22 +1,24 @@
 import React from "react";
-import { useLocation } from "react-router-dom";
+import { Navigate, useLocation } from "react-router-dom";
 import DashboardLayout from "@/components/DashboardLayout";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { FileText, BookOpen, Award, Trophy, Sliders } from "lucide-react";
+import { FileText, BookOpen, Sliders } from "lucide-react";
 import { getRouteSubmoduleId } from "@/lib/navigation.jsx";
 import {
   ExamsTab,
   MarksEntryTab,
-  ResultsTab,
-  PositionsTab,
   GradingSetupTab,
+  ExamReportsTab,
 } from "./examination/index.js";
-import ModuleReportsHub from "@/components/reports/ModuleReportsHub";
-import { MODULE_REPORT_LISTS } from "@/components/reports/moduleReportConfigs";
 
 const Examination = () => {
   const location = useLocation();
   const routeTab = getRouteSubmoduleId(location.pathname, "Examination", "exams");
+
+  // Results and Positions now open as cards inside Reports; keep old links working
+  if (routeTab === "results" || routeTab === "positions") {
+    return <Navigate to={`/examination/reports?report=${routeTab}`} replace />;
+  }
 
   return (
     <DashboardLayout>
@@ -41,12 +43,6 @@ const Examination = () => {
             <TabsTrigger value="marks" className="gap-2">
               <FileText className="w-4 h-4" />Marks Entry
             </TabsTrigger>
-            <TabsTrigger value="results" className="gap-2">
-              <Award className="w-4 h-4" />Results
-            </TabsTrigger>
-            <TabsTrigger value="positions" className="gap-2">
-              <Trophy className="w-4 h-4" />Positions
-            </TabsTrigger>
             <TabsTrigger value="grading" className="gap-2">
               <Sliders className="w-4 h-4" />Grading Setup
             </TabsTrigger>
@@ -63,20 +59,12 @@ const Examination = () => {
             <MarksEntryTab />
           </TabsContent>
 
-          <TabsContent value="results">
-            <ResultsTab />
-          </TabsContent>
-
-          <TabsContent value="positions">
-            <PositionsTab />
-          </TabsContent>
-
           <TabsContent value="grading">
             <GradingSetupTab />
           </TabsContent>
 
           <TabsContent value="reports">
-            <ModuleReportsHub reports={MODULE_REPORT_LISTS.Examination} />
+            <ExamReportsTab />
           </TabsContent>
         </Tabs>
       </div>

@@ -77,6 +77,14 @@ const StudentSchema = new mongoose.Schema({
   scholarshipAuthorityOther: { type: String, default: '' },
   installments: [StudentInstallmentSchema],
   academicRecords: [AcademicRecordSchema],
+  // Subjects the student takes, one entry per class (the entry for classId is the current list). Kept for past
+  // classes so old exam results stay right after promotion.
+  // ponytail: keyed by class only; a student repeating a class keeps that class's list. Add sessionId if needed.
+  classSubjects: [{
+    _id: false,
+    classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class', required: true },
+    subjectIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Subject' }],
+  }],
   statusHistory: [StatusHistorySchema],
   documents: { type: Map, of: Boolean, default: {} },
   admissionFormNumber: { type: String, default: '' },

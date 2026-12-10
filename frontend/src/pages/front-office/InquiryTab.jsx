@@ -140,6 +140,7 @@ export default function InquiryTab() {
   const [editingInquiry, setEditingInquiry] = useState(null);
   const [selectedProgram, setSelectedProgram] = useState("");
   const [selectedOfficer, setSelectedOfficer] = useState("");
+  const [selectedSession, setSelectedSession] = useState("");
   const [inquiryNameSearch, setInquiryNameSearch] = useState(urlSearch || "");
 
   const [deleteDialog, setDeleteDialog] = useState({ open: false, id: "" });
@@ -252,9 +253,17 @@ export default function InquiryTab() {
     hasNextPage,
     isFetchingNextPage,
   } = useInfiniteQuery({
-    queryKey: ["inquiries", selectedProgram],
+    queryKey: ["inquiries", selectedProgram, selectedSession, selectedOfficer],
     queryFn: ({ pageParam = 1 }) =>
-      getInquiries(selectedProgram === "*" ? undefined : selectedProgram || undefined, pageParam, 15),
+      getInquiries(
+        selectedProgram === "*" ? undefined : selectedProgram || undefined,
+        pageParam,
+        15,
+        {
+          sessionId: selectedSession === "*" ? undefined : selectedSession || undefined,
+          assignedOfficerId: selectedOfficer === "*" ? undefined : selectedOfficer || undefined,
+        }
+      ),
     getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.page + 1 : undefined),
     initialPageParam: 1,
   });
@@ -262,6 +271,15 @@ export default function InquiryTab() {
   const inquiries = useMemo(() => {
     return inquiriesData?.pages.flatMap((page) => page.data) || [];
   }, [inquiriesData]);
+
+  // Session name: populated by the API; falls back to the loaded sessions list
+  const inquirySessionName = (inquiry) => {
+    const s = inquiry.sessionId;
+    if (s && typeof s === "object" && s.name) return s.name;
+    const id = s && typeof s === "object" ? s._id || s.id : s;
+    if (!id) return "—";
+    return academicSessions?.find((x) => String(x.id || x._id) === String(id))?.name || "—";
+  };
 
   const nameMatches = (value, query) =>
     !query.trim() || String(value || "").toLowerCase().includes(query.trim().toLowerCase());
@@ -273,14 +291,9 @@ export default function InquiryTab() {
           nameMatches(inquiry.studentName, inquiryNameSearch) ||
           nameMatches(inquiry.fatherName, inquiryNameSearch) ||
           nameMatches(inquiry.contactNumber, inquiryNameSearch);
-        if (!matchesQuery) return false;
-        if (selectedOfficer && selectedOfficer !== "*") {
-          const offId = inquiry.assignedOfficerId?._id || inquiry.assignedOfficerId;
-          if (String(offId) !== String(selectedOfficer)) return false;
-        }
-        return true;
+        return matchesQuery;
       }),
-    [inquiries, inquiryNameSearch, selectedOfficer]
+    [inquiries, inquiryNameSearch]
   );
 
   useEffect(() => {
@@ -921,6 +934,19 @@ export default function InquiryTab() {
               ))}
             </SelectContent>
           </Select>
+          <Select value={selectedSession} onValueChange={setSelectedSession}>
+            <SelectTrigger className="w-full sm:w-[160px] text-xs sm:text-sm h-8 sm:h-9">
+              <SelectValue placeholder="Filter by session" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="*">All Sessions</SelectItem>
+              {academicSessions?.map((s) => (
+                <SelectItem key={s.id || s._id} value={String(s.id || s._id)}>
+                  {s.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
           <div className="w-full sm:w-[200px]">
             <SearchableSelect
               options={staffOptions}
@@ -1414,10 +1440,10 @@ export default function InquiryTab() {
               <TableHeader>
                 <TableRow className="bg-muted/50 hover:bg-muted/50">
                   <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold hidden md:table-cell">Date</TableHead>
-                  <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold">Student</TableHead>
-                  <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold hidden lg:table-cell">Father Name</TableHead>
+                  <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold">Student / Father</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold hidden lg:table-cell">Phone</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold">Program</TableHead>
+                  <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold hidden lg:table-cell">Session</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold hidden xl:table-cell">Assigned Officer</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold">Status</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-semibold hidden md:table-cell">Actions</TableHead>
@@ -1461,12 +1487,10 @@ export default function InquiryTab() {
                         </TableCell>
                         <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-medium">
                           <div className="font-semibold text-foreground">{inquiry.studentName}</div>
-                          <div className="md:hidden text-[10px] text-muted-foreground font-normal mt-0.5">
-                            {inquiry.fatherName}{inquiry.contactNumber ? ` • ${inquiry.contactNumber}` : ''}
+                          <div className="text-[10px] sm:text-xs text-muted-foreground font-normal mt-0.5">
+                            {inquiry.fatherName ? `Father: ${inquiry.fatherName}` : "Father: —"}
+                            <span className="lg:hidden">{inquiry.contactNumber ? ` • ${inquiry.contactNumber}` : ''}</span>
                           </div>
-                        </TableCell>
-                        <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm hidden lg:table-cell">
-                          {inquiry.fatherName}
                         </TableCell>
                         <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm hidden lg:table-cell">
                           {inquiry.contactNumber}
@@ -1479,6 +1503,9 @@ export default function InquiryTab() {
                           <div className="xl:hidden text-[10px] text-muted-foreground font-normal mt-0.5">
                             Officer: {inquiry.assignedOfficerName || inquiry.assignedOfficerId?.name || "Unassigned"}
                           </div>
+                        </TableCell>
+                        <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm hidden lg:table-cell">
+                          {inquirySessionName(inquiry)}
                         </TableCell>
                         <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm hidden xl:table-cell">
                           {inquiry.assignedOfficerName || inquiry.assignedOfficerId?.name || "Unassigned"}
@@ -2030,13 +2057,13 @@ export default function InquiryTab() {
 
       {/* Accept Inquiry Dialog */}
       <Dialog open={acceptInquiryDialog} onOpenChange={setAcceptInquiryDialog}>
-        <DialogContent className="w-full sm:w-[92vw] md:w-[94vw] lg:w-[95vw] xl:w-[96vw] overflow-y-auto">
+        <DialogContent className="w-full sm:w-[92vw] md:w-[94vw] lg:w-[95vw] xl:w-[96vw]">
           <DialogHeader>
             <DialogTitle>Accept Inquiry - Create Student</DialogTitle>
           </DialogHeader>
 
           {selectedInquiryForAccept && (
-            <div className="bg-muted/50 p-4 rounded-lg mb-6 border border-border">
+            <div className="bg-muted/50 p-4 rounded-lg mb-6 border border-border shrink-0">
               <div className="flex items-center gap-2 mb-2 text-primary font-semibold">
                 <Users className="w-5 h-5" />
                 <h3>Inquiry Details</h3>

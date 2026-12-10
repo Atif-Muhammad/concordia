@@ -111,7 +111,9 @@ const Students = () => {
   const location = useLocation();
   const navigate = useNavigate();
 
-  const { canCreate, canUpdate, canDelete } = usePermissions("Students");
+  // Student Records permissions: add / edit / delete, plus a separate Promote / Demote permission
+  const { canCreate, canUpdate, canDelete, hasAction } = usePermissions("Students", "records");
+  const canPromote = hasAction("promote");
   const activeSubmodule = getRouteSubmoduleId(location.pathname, "Students", "records");
 
   const [selectedStatus, setSelectedStatus] = useState(() => {
@@ -347,6 +349,7 @@ const Students = () => {
       targetProgramId,
       targetSession,
       targetSessionId,
+      subjectIds,
       rejoinDetails,
     }) => {
       const fn =
@@ -372,7 +375,8 @@ const Students = () => {
             targetSectionId,
             targetProgramId,
             targetSession,
-            targetSessionId
+            targetSessionId,
+            subjectIds
           );
 
           if (response.requiresConfirmation) {
@@ -387,6 +391,7 @@ const Students = () => {
               targetProgramId,
               targetSessionId,
               targetSession,
+              subjectIds,
             };
           }
         }
@@ -402,7 +407,8 @@ const Students = () => {
             targetSectionId,
             targetProgramId,
             targetSession,
-            targetSessionId
+            targetSessionId,
+            subjectIds
           );
         }
         return fn(id, reason || forcePromote);
@@ -629,9 +635,9 @@ const Students = () => {
             setIsNewlyCreatedProfile(false);
             setProfilePrintOpen(true);
           }}
-          onPromote={canUpdate ? () => {
+          onPromote={canPromote || canUpdate ? () => {
             setPromotionDialogConfig({
-              initialAction: "promote_manual",
+              initialAction: canPromote ? "promote_manual" : "passout",
               initialSelectedIds: [],
               initialRejoinDetails: null,
               initialSessionId: defaultRollSessionId || "all",
@@ -713,6 +719,8 @@ const Students = () => {
             initialSelectedIds={promotionDialogConfig.initialSelectedIds}
             initialRejoinDetails={promotionDialogConfig.initialRejoinDetails}
             initialSessionId={promotionDialogConfig.initialSessionId}
+            canPromote={canPromote}
+            canChangeStatus={canUpdate}
             onSubmitPromotion={(payload) => bulkPromotionMut.mutateAsync(payload)}
             isSubmitting={bulkPromotionMut.isPending}
           />

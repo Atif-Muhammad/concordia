@@ -35,6 +35,9 @@ import { getFeeStructures, getLatestRollNumbersBatch } from "@/services/api";
 import { getAllStaff } from "../../../config/apis";
 import { resolveFileUrl } from "@/lib/utils";
 import { getRequiredDocumentsForLevel } from "@/pages/students/studentDocumentUtils";
+import StepIndicator, { VerticalStepIndicator } from "@/components/ui/step-indicator";
+import SubjectPicker, { useClassSubjects } from "./SubjectPicker";
+import { STUDENT_FORM_STEPS, STUDENT_FORM_STEP_META, errorsForStep, firstErrorStep, savedSubjectsFor, subjectSelectionError } from "./studentFormSteps";
 
 const extractId = (val) => {
     if (!val) return "";
@@ -158,6 +161,8 @@ const StudentForm = ({
             previousBoardRollNumber: initialData.previousBoardRollNumber || "",
             obtainedMarks: initialData.obtainedMarks?.toString() || "",
             totalMarks: initialData.totalMarks?.toString() || "",
+            // Subjects the student takes in the selected class (null = not chosen yet)
+            subjectIds: savedSubjectsFor(initialData, extractId(initialData.classId)),
         };
     });
 
@@ -235,9 +240,13 @@ const StudentForm = ({
             previousBoardRollNumber: initialData.previousBoardRollNumber || "",
             obtainedMarks: initialData.obtainedMarks?.toString() || "",
             totalMarks: initialData.totalMarks?.toString() || "",
+            // Subjects the student takes in the selected class (null = not chosen yet)
+            subjectIds: savedSubjectsFor(initialData, extractId(initialData.classId)),
         });
         setImagePreview(initialData.photo_url || "");
         setImageFile(null);
+        setStep(1);
+        setCompletedSteps(new Set());
     }, [initialData]);
 
     const [imageFile, setImageFile] = useState(null);
@@ -255,6 +264,10 @@ const StudentForm = ({
         setFormData(prev => ({ ...prev, [field]: value }));
         clearFieldError(field);
     }, [clearFieldError]);
+
+    const [step, setStep] = useState(1);
+    const [completedSteps, setCompletedSteps] = useState(() => new Set());
+    const classSubjects = useClassSubjects(formData.classId, formData.sessionId, formData.subjectIds, (ids) => updateField("subjectIds", ids));
 
     const { data: fetchedRollNumberBatch = {} } = useQuery({
         queryKey: ['latest-roll-numbers-batch', formData.sessionId],
@@ -725,7 +738,7 @@ const StudentForm = ({
         }));
     };
 
-    const internalSubmit = () => {
+    const collectErrors = () => {
         const prog = Array.isArray(programs) ? programs.find(p => extractId(p) === extractId(formData.programId)) : null;
         const clsWithFee = (Array.isArray(prog?.classes) ? prog.classes.find(c => extractId(c) === extractId(formData.classId)) : null)
             || (Array.isArray(classes) ? classes.find(c => extractId(c) === extractId(formData.classId)) : null);
@@ -764,6 +777,11 @@ const StudentForm = ({
             previousBoardRollNumber: validateMaxLength(formData.previousBoardRollNumber, INPUT_LIMITS.roll, "Previous board roll number"),
             obtainedMarks: validateNonNegativeNumber(formData.obtainedMarks, "Obtained marks"),
             totalMarks: validateNonNegativeNumber(formData.totalMarks, "Total marks"),
+            subjectIds: !formData.classId
+                ? ""
+                : classSubjects.ready
+                    ? subjectSelectionError(classSubjects.subjects, formData.subjectIds)
+                    : "The class subjects are not loaded yet.",
             photo: validateImageFile(imageFile),
             feePlan: !fee ? "Installment plan is required for the selected class." : "",
             installments: !formData.installments?.length
@@ -777,14 +795,34 @@ const StudentForm = ({
         Object.keys(validationErrors).forEach(key => {
             if (!validationErrors[key]) delete validationErrors[key];
         });
+        return validationErrors;
+    };
+
+    const showErrors = (errors) => {
+        setFieldErrors(errors);
+        toast({ title: "Validation Error", description: "Please fix the highlighted fields.", variant: "destructive" });
+    };
+
+    // Back any time; forward only to a step already reached (any step when editing)
+    const jumpToStep = (n) => {
+        if (n < 1 || n > STUDENT_FORM_STEPS.length) return;
+        if (n < step || isEditing || completedSteps.has(n - 1)) { setFieldErrors({}); setStep(n); }
+    };
+
+    // Next checks only this step's fields; Submit checks everything and opens the first step with an error
+    const goNext = () => {
+        const errors = errorsForStep(collectErrors(), step);
+        if (Object.keys(errors).length > 0) return showErrors(errors);
+        setFieldErrors({});
+        setCompletedSteps(prev => new Set(prev).add(step));
+        setStep(step + 1);
+    };
+
+    const internalSubmit = () => {
+        const validationErrors = collectErrors();
         if (Object.keys(validationErrors).length > 0) {
-            setFieldErrors(validationErrors);
-            toast({
-                title: "Validation Error",
-                description: "Please fix the highlighted fields.",
-                variant: "destructive"
-            });
-            return;
+            setStep(firstErrorStep(validationErrors));
+            return showErrors(validationErrors);
         }
         setFieldErrors({});
 
@@ -798,12 +836,14 @@ const StudentForm = ({
             'isScholarship100', 'scholarshipStaffId', 'scholarshipStaffName', 'scholarshipAuthority', 'scholarshipAuthorityOther',
             'installments', 'documents', 'status', 'session', 'sessionId', 'studentCnic',
             'admissionFormNumber', 'previousBoardName', 'previousBoardRollNumber',
-            'obtainedMarks', 'totalMarks',
+            'obtainedMarks', 'totalMarks', 'subjectIds',
         ];
 
         const submissionData = new FormData();
         allowedFields.forEach(key => {
-            if (key === 'installments' || key === 'documents') {
+            if (key === 'subjectIds') {
+                submissionData.append(key, JSON.stringify(formData.subjectIds || []));
+            } else if (key === 'installments' || key === 'documents') {
                 submissionData.append(key, JSON.stringify(key === 'installments' ? normalizedInstallments : (formData[key] || {})));
             } else if (key === 'sectionId') {
                 const secVal = classAllowsSections ? (formData.sectionId || '') : '';
@@ -836,10 +876,34 @@ const StudentForm = ({
     };
 
     return (
-        <div className="space-y-6">
+        <div className="flex-1 min-h-0 flex flex-col gap-6">
             {headerExtra}
 
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-6 md:gap-10">
+            {/* Steps: side column on wide screens, a row on small ones */}
+            <div className="hidden md:block w-60 shrink-0 pt-14 pb-6 border-r pr-8 overflow-y-auto">
+                <VerticalStepIndicator
+                    currentStep={step}
+                    completedSteps={completedSteps}
+                    onStepClick={jumpToStep}
+                    steps={STUDENT_FORM_STEP_META}
+                />
+            </div>
+            <div className="md:hidden">
+                <StepIndicator currentStep={step} completedSteps={completedSteps} onStepClick={jumpToStep} stepLabels={STUDENT_FORM_STEPS} />
+            </div>
+
+            <div className="flex-1 min-w-0 min-h-0 flex flex-col py-2 text-[13px] [&_label]:text-[13px] [&_label]:mb-1.5 [&_input]:h-10 [&_input]:text-[13px] [&_button[role=combobox]]:h-10 [&_button[role=combobox]]:text-[13px]">
+            {/* Only the step content scrolls; the steps and the buttons stay in place */}
+            <div className="flex-1 min-h-0 overflow-y-auto pr-2">
+            {step <= 2 && (
+                <h3 className="!text-xl font-semibold text-primary mb-6">
+                    {step === 1 ? "Personal Details" : "Academic Details"}
+                </h3>
+            )}
+
+            {step === 1 && (
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-x-6 gap-y-6">
                 {/* LEFT — PHOTO */}
                 <div className="md:col-span-1 space-y-2">
                     <Label>Photo *</Label>
@@ -896,7 +960,7 @@ const StudentForm = ({
 
                 {/* RIGHT — FORM */}
                 <div className="md:col-span-3">
-                    <div className="grid grid-cols-3 gap-4">
+                    <div className="grid grid-cols-3 gap-x-6 gap-y-6">
                         {/* Names */}
                         <div>
                             <Label>First Name *</Label>
@@ -919,6 +983,79 @@ const StudentForm = ({
                             <FieldError message={fieldErrors.lName} />
                         </div>
                         <div>
+                            <Label>Father/Guardian *</Label>
+                            <Input
+                                value={formData.fatherOrguardian}
+                                onChange={(e) => updateField("fatherOrguardian", e.target.value)}
+                                placeholder="Father's name"
+                                className={fieldErrors.fatherOrguardian ? "border-destructive" : ""}
+                            />
+                            <FieldError message={fieldErrors.fatherOrguardian} />
+                        </div>
+
+                        {/* Parent Info & Demo */}
+                        <div>
+                            <Label>Parent Email <span className="text-muted-foreground text-xs">(optional)</span></Label>
+                            <Input type="email" value={formData.parentOrGuardianEmail} onChange={e => updateField("parentOrGuardianEmail", e.target.value)} className={fieldErrors.parentOrGuardianEmail ? "border-destructive" : ""} />
+                            <FieldError message={fieldErrors.parentOrGuardianEmail} />
+                        </div>
+                        <div>
+                            <Label>Parent Phone *</Label>
+                            <Input autoComplete="off" value={formData.parentOrGuardianPhone} onChange={e => updateField("parentOrGuardianPhone", e.target.value)} className={fieldErrors.parentOrGuardianPhone ? "border-destructive" : ""} placeholder="0300-1234567" />
+                            <FieldError message={fieldErrors.parentOrGuardianPhone} />
+                        </div>
+                        <div>
+                            <Label>Parent CNIC <span className="text-muted-foreground text-xs">(optional)</span></Label>
+                            <Input value={formData.parentCNIC} onChange={e => updateField("parentCNIC", formatCnic(e.target.value))} placeholder="e.g. 12345-6789012-3" className={fieldErrors.parentCNIC ? "border-destructive" : ""} />
+                            <FieldError message={fieldErrors.parentCNIC} />
+                        </div>
+                        <div>
+                            <Label>Student CNIC <span className="text-muted-foreground text-xs">(optional)</span></Label>
+                            <Input value={formData.studentCnic} onChange={e => updateField("studentCnic", formatCnic(e.target.value))} placeholder="e.g. 12345-6789012-3" className={fieldErrors.studentCnic ? "border-destructive" : ""} />
+                            <FieldError message={fieldErrors.studentCnic} />
+                        </div>
+                        <div>
+                            <Label>Gender *</Label>
+                            <Select value={formData.gender} onValueChange={v => updateField("gender", v)}>
+                                <SelectTrigger className={fieldErrors.gender ? "border-destructive" : ""}><SelectValue placeholder="Select" /></SelectTrigger>
+                                <SelectContent>
+                                    <SelectItem value="Male">Male</SelectItem>
+                                    <SelectItem value="Female">Female</SelectItem>
+                                    <SelectItem value="Other">Other</SelectItem>
+                                </SelectContent>
+                            </Select>
+                            <FieldError message={fieldErrors.gender} />
+                        </div>
+                        <div>
+                            <Label>Religion <span className="text-muted-foreground text-xs">(optional)</span></Label>
+                            <Input
+                                value={formData.religion}
+                                onChange={(e) => updateField("religion", e.target.value)}
+                                placeholder="e.g. Islam"
+                                className={fieldErrors.religion ? "border-destructive" : ""}
+                            />
+                            <FieldError message={fieldErrors.religion} />
+                        </div>
+                        <div>
+                            <Label>Date of Birth *</Label>
+                            <Input type="date" value={formData.dob} onChange={e => updateField("dob", e.target.value)} className={fieldErrors.dob ? "border-destructive" : ""} />
+                            <FieldError message={fieldErrors.dob} />
+                        </div>
+                        <div className="col-span-1">
+                            <Label>Address <span className="text-muted-foreground text-xs">(optional)</span></Label>
+                            <Input value={formData.address} onChange={e => updateField("address", e.target.value)} placeholder="Full address" className={fieldErrors.address ? "border-destructive" : ""} />
+                            <FieldError message={fieldErrors.address} />
+                        </div>
+
+                    </div>
+                </div>
+            </div>
+            )}
+
+            {step === 2 && (
+            <div className="space-y-5">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-x-6 gap-y-6">
+                        <div>
                             <Label>Session *</Label>
                             <Select
                                 value={formData.sessionId ? formData.sessionId.toString() : ""}
@@ -929,6 +1066,7 @@ const StudentForm = ({
                                         ...prev,
                                         sessionId: v,
                                         session: sessionRecord?.name || "",
+                                        subjectIds: null,
                                         installments: (prev.installments || []).map(inst => ({
                                             ...inst,
                                             session: sessionRecord?.name || "",
@@ -962,7 +1100,7 @@ const StudentForm = ({
                             <Select
                                 value={formData.programId ? formData.programId.toString() : ""}
                                 onValueChange={(v) => {
-                                    setFormData(prev => ({ ...prev, programId: v, classId: "", sectionId: "" }));
+                                    setFormData(prev => ({ ...prev, programId: v, classId: "", sectionId: "", subjectIds: null }));
                                     clearFieldError("programId");
                                     clearFieldError("classId");
                                 }}
@@ -1012,6 +1150,7 @@ const StudentForm = ({
                                             ...prev,
                                             classId: v,
                                             sectionId: "",
+                                            subjectIds: savedSubjectsFor(initialData, v),
                                             tuitionFee: newTuitionFee,
                                             numberOfInstallments: newNumInst,
                                             installments: !isEditing
@@ -1107,75 +1246,10 @@ const StudentForm = ({
                             <FieldError message={fieldErrors.rollNumber} />
                         </div>
                         <div>
-                            <Label>Father/Guardian *</Label>
-                            <Input
-                                value={formData.fatherOrguardian}
-                                onChange={(e) => updateField("fatherOrguardian", e.target.value)}
-                                placeholder="Father's name"
-                                className={fieldErrors.fatherOrguardian ? "border-destructive" : ""}
-                            />
-                            <FieldError message={fieldErrors.fatherOrguardian} />
-                        </div>
-
-                        {/* Parent Info & Demo */}
-                        <div>
-                            <Label>Parent Email <span className="text-muted-foreground text-xs">(optional)</span></Label>
-                            <Input type="email" value={formData.parentOrGuardianEmail} onChange={e => updateField("parentOrGuardianEmail", e.target.value)} className={fieldErrors.parentOrGuardianEmail ? "border-destructive" : ""} />
-                            <FieldError message={fieldErrors.parentOrGuardianEmail} />
-                        </div>
-                        <div>
-                            <Label>Parent Phone *</Label>
-                            <Input autoComplete="off" value={formData.parentOrGuardianPhone} onChange={e => updateField("parentOrGuardianPhone", e.target.value)} className={fieldErrors.parentOrGuardianPhone ? "border-destructive" : ""} placeholder="0300-1234567" />
-                            <FieldError message={fieldErrors.parentOrGuardianPhone} />
-                        </div>
-                        <div>
-                            <Label>Parent CNIC <span className="text-muted-foreground text-xs">(optional)</span></Label>
-                            <Input value={formData.parentCNIC} onChange={e => updateField("parentCNIC", formatCnic(e.target.value))} placeholder="e.g. 12345-6789012-3" className={fieldErrors.parentCNIC ? "border-destructive" : ""} />
-                            <FieldError message={fieldErrors.parentCNIC} />
-                        </div>
-                        <div>
-                            <Label>Student CNIC <span className="text-muted-foreground text-xs">(optional)</span></Label>
-                            <Input value={formData.studentCnic} onChange={e => updateField("studentCnic", formatCnic(e.target.value))} placeholder="e.g. 12345-6789012-3" className={fieldErrors.studentCnic ? "border-destructive" : ""} />
-                            <FieldError message={fieldErrors.studentCnic} />
-                        </div>
-                        <div>
-                            <Label>Gender *</Label>
-                            <Select value={formData.gender} onValueChange={v => updateField("gender", v)}>
-                                <SelectTrigger className={fieldErrors.gender ? "border-destructive" : ""}><SelectValue placeholder="Select" /></SelectTrigger>
-                                <SelectContent>
-                                    <SelectItem value="Male">Male</SelectItem>
-                                    <SelectItem value="Female">Female</SelectItem>
-                                    <SelectItem value="Other">Other</SelectItem>
-                                </SelectContent>
-                            </Select>
-                            <FieldError message={fieldErrors.gender} />
-                        </div>
-                        <div>
-                            <Label>Religion <span className="text-muted-foreground text-xs">(optional)</span></Label>
-                            <Input
-                                value={formData.religion}
-                                onChange={(e) => updateField("religion", e.target.value)}
-                                placeholder="e.g. Islam"
-                                className={fieldErrors.religion ? "border-destructive" : ""}
-                            />
-                            <FieldError message={fieldErrors.religion} />
-                        </div>
-                        <div>
-                            <Label>Date of Birth *</Label>
-                            <Input type="date" value={formData.dob} onChange={e => updateField("dob", e.target.value)} className={fieldErrors.dob ? "border-destructive" : ""} />
-                            <FieldError message={fieldErrors.dob} />
-                        </div>
-                        <div>
                             <Label>Admission Date *</Label>
                             <Input type="date" value={formData.admissionDate} onChange={e => updateField("admissionDate", e.target.value)} className={fieldErrors.admissionDate ? "border-destructive" : ""} />
                             <FieldError message={fieldErrors.admissionDate} />
                         </div>
-                        <div className="col-span-1">
-                            <Label>Address <span className="text-muted-foreground text-xs">(optional)</span></Label>
-                            <Input value={formData.address} onChange={e => updateField("address", e.target.value)} placeholder="Full address" className={fieldErrors.address ? "border-destructive" : ""} />
-                            <FieldError message={fieldErrors.address} />
-                        </div>
-
                         {/* Previous Academic Info */}
                         <div>
                             <Label>Admission Form # <span className="text-muted-foreground text-xs">(optional)</span></Label>
@@ -1200,16 +1274,26 @@ const StudentForm = ({
                             </div>
                             <FieldError message={fieldErrors.obtainedMarks || fieldErrors.totalMarks} />
                         </div>
-                    </div>
                 </div>
+                <SubjectPicker
+                    classId={formData.classId}
+                    subjects={classSubjects.subjects}
+                    isLoading={classSubjects.isLoading}
+                    isError={classSubjects.isError}
+                    selected={formData.subjectIds}
+                    onChange={(ids) => updateField("subjectIds", ids)}
+                    error={fieldErrors.subjectIds}
+                />
             </div>
+            )}
 
+            {step === 3 && (<>
             {/* FEE INSTALLMENT PLAN SECTION */}
-            <div className="mt-4 pt-6 border-t">
+            <div>
                 <div className="flex items-center justify-between mb-4">
                     <div className="flex items-center gap-2">
                         <TrendingUp className="w-5 h-5 text-primary" />
-                        <h3 className="text-lg font-semibold text-primary">Fee Installment Plan</h3>
+                        <h3 className="!text-xl font-semibold text-primary">Fee Installment Plan</h3>
                     </div>
                     <Button type="button" variant="outline" size="sm" onClick={handleAddInstallment} className="gap-1">
                         <Plus className="w-4 h-4" /> Add Installment
@@ -1515,13 +1599,15 @@ const StudentForm = ({
                     </div>
                 )}
             </div>
+            </>)}
 
+            {step === 4 && (<>
             {/* DOCUMENTS */}
-            <div className="mt-4 pt-4 border-t">
+            <div>
                 <div className="flex items-center justify-between mb-3">
-                    <Label className="text-base font-semibold text-primary block">
+                    <h3 className="!text-xl font-semibold text-primary">
                         Required Documents ({activeRequiredDocuments.length})
-                    </Label>
+                    </h3>
                     {selectedProgram?.level && (
                         <span className="text-xs text-muted-foreground font-medium bg-muted/60 px-2 py-0.5 rounded border">
                             Level: {selectedProgram.level}
@@ -1552,13 +1638,29 @@ const StudentForm = ({
                     })}
                 </div>
             </div>
+            </>)}
 
-            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-3 sm:pt-4 border-t mt-4 shrink-0">
-                <Button variant="outline" onClick={onCancel} disabled={isSubmitting} className="w-full sm:w-auto">Cancel</Button>
-                <Button onClick={internalSubmit} disabled={isSubmitting} className="w-full sm:w-auto">
-                    {isSubmitting && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
-                    {isEditing ? "Update" : "Create"} Student
-                </Button>
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center gap-2 pt-4 border-t shrink-0 [&_button]:text-[14px]">
+                <Button variant="ghost" onClick={onCancel} disabled={isSubmitting} className="w-full sm:w-auto text-muted-foreground">Cancel</Button>
+                <div className="flex items-center justify-end gap-1 sm:ml-auto">
+                    <Button variant="ghost" onClick={() => jumpToStep(step - 1)} disabled={isSubmitting || step === 1} className="text-muted-foreground">Prev</Button>
+                    {step < STUDENT_FORM_STEPS.length && (
+                        <>
+                            <span aria-hidden className="h-5 w-px bg-border" />
+                            <Button variant="ghost" onClick={goNext} disabled={isSubmitting} className="text-primary">Next</Button>
+                        </>
+                    )}
+                </div>
+                {(isEditing || step === STUDENT_FORM_STEPS.length) && (
+                    <Button onClick={internalSubmit} disabled={isSubmitting} className="w-full sm:w-auto">
+                        {isSubmitting && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                        {isEditing ? "Update" : "Create"} Student
+                    </Button>
+                )}
+            </div>
+            </div>
             </div>
         </div>
     );

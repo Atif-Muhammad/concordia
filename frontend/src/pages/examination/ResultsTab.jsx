@@ -27,11 +27,9 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Award, PlusCircle, Printer, SlidersHorizontal, Loader2, Search, PenSquare } from "lucide-react";
+import { Award, FileText, PlusCircle, Printer, SlidersHorizontal, Loader2, Search, PenSquare } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
-import { StudentResultsTab } from "../StudentResultsTab";
 import { CheckboxMultiSelect } from "@/components/ui/CheckboxMultiSelect";
 import {
   getExams,
@@ -39,17 +37,13 @@ import {
   getSections,
   getProgramNames,
   getResults,
-  getStudents,
   generateResults,
-  getStudentResult,
   getDefaultReportCardTemplate,
   getTeacherClasses,
   getAcademicSessions,
-  getSubjects,
 } from "@/services/api";
 import { getGradeSchemes } from "../../../config/apis";
 import { extractId } from "@/lib/utils.jsx";
-import { isStudentActive } from "@/lib/studentStatus";
 import { formatNormalizedFullName, matchesSearchTokens } from "@/lib/studentSearch";
 import { hasExplicitModuleAccess, isDualRoleStaff } from "@/lib/navigation.jsx";
 import usePermissions from "@/hooks/usePermissions";
@@ -90,14 +84,6 @@ export const ResultsTab = () => {
   const [resultsStudentSearch, setResultsStudentSearch] = useState("");
   const [showResultsFilters, setShowResultsFilters] = useState(true);
   const sessionInitializedRef = React.useRef(false);
-
-  // Student Results filters
-  const [studentResultProgramIds, setStudentResultProgramIds] = useState([]);
-  const [studentResultClassIds, setStudentResultClassIds] = useState([]);
-  const [studentResultSectionIds, setStudentResultSectionIds] = useState([]);
-  const [studentResultStudent, setStudentResultStudent] = useState("");
-  const [studentResultExam, setStudentResultExam] = useState("");
-  const [studentResultData, setStudentResultData] = useState(null);
 
   const [resultForm, setResultForm] = useState({
     studentId: "",
@@ -150,35 +136,6 @@ export const ResultsTab = () => {
     setSelectedExamIds([]);
   };
 
-  // Student Results cascading resets
-  const handleStudentProgramsChange = (newProgIds) => {
-    setStudentResultProgramIds(newProgIds);
-    setStudentResultClassIds((prev) =>
-      prev.filter((cId) => {
-        const cls = classesData.find((c) => extractId(c.id || c._id) === cId);
-        const pId = extractId(cls?.programId || cls?.program);
-        return newProgIds.includes(pId);
-      })
-    );
-    setStudentResultStudent("");
-    setStudentResultExam("");
-    setStudentResultData(null);
-  };
-
-  const handleStudentClassesChange = (newClassIds) => {
-    setStudentResultClassIds(newClassIds);
-    setStudentResultSectionIds((prev) =>
-      prev.filter((sId) => {
-        const sec = sectionsData.find((s) => extractId(s.id || s._id) === sId);
-        const cId = extractId(sec?.classId || sec?.class);
-        return newClassIds.includes(cId);
-      })
-    );
-    setStudentResultStudent("");
-    setStudentResultExam("");
-    setStudentResultData(null);
-  };
-
   // Role checking
   const currentUser = queryClient.getQueryData(["currentUser"]);
   const isTeacherRole =
@@ -206,21 +163,6 @@ export const ResultsTab = () => {
   const { data: exams = [], isLoading: isLoadingExams } = useQuery({
     queryKey: ["exams"],
     queryFn: () => getExams(),
-  });
-
-  const { data: rawStudents = [] } = useQuery({
-    queryKey: ["students", "ACTIVE"],
-    queryFn: () => getStudents({ status: "ACTIVE", limit: 1000 }),
-  });
-
-  const students = useMemo(() => {
-    const list = Array.isArray(rawStudents) ? rawStudents : (rawStudents?.students || []);
-    return list.filter(isStudentActive);
-  }, [rawStudents]);
-
-  const { data: allSubjects = [] } = useQuery({
-    queryKey: ["subjects"],
-    queryFn: getSubjects,
   });
 
   const { data: gradeSchemes = [] } = useQuery({
@@ -381,24 +323,6 @@ export const ResultsTab = () => {
     return null;
   }, [exams, gradeSchemes, programs]);
 
-  const computeGradeWithScheme = useCallback((pct, scheme, academicLevel) => {
-    const numPct = Number(pct || 0);
-    if (!scheme || !Array.isArray(scheme.bands) || scheme.bands.length === 0) {
-      return { grade: "N/A", gpa: null, remarks: "" };
-    }
-    const isUg = (academicLevel === "UNDERGRADUATE") || (scheme.level === "UNDERGRADUATE");
-    const sortedBands = [...scheme.bands].sort((a, b) => Number(b.minPct) - Number(a.minPct));
-    const matched =
-      sortedBands.find((b) => numPct >= Number(b.minPct) && numPct <= Number(b.maxPct ?? 100)) ||
-      sortedBands.find((b) => numPct >= Number(b.minPct)) ||
-      sortedBands[sortedBands.length - 1];
-
-    const grade = matched?.grade || "F";
-    const gpa = isUg && matched?.gpa !== null && matched?.gpa !== undefined ? Number(matched.gpa) : null;
-    const remarks = matched?.interpretation || "";
-    return { grade, gpa, remarks };
-  }, []);
-
   const generateResultsMutation = useMutation({
     mutationFn: ({ examId, classId }) => generateResults(examId, classId),
     onSuccess: (data) => {
@@ -416,17 +340,6 @@ export const ResultsTab = () => {
         description: err.message || "An error occurred",
         variant: "destructive",
       });
-    },
-  });
-
-  const studentResultMutation = useMutation({
-    mutationFn: () => getStudentResult(studentResultStudent, studentResultExam),
-    onSuccess: (data) => {
-      setStudentResultData(data);
-      toast({ title: "Result fetched successfully" });
-    },
-    onError: (error) => {
-      toast({ title: error.message || "Failed to fetch result", variant: "destructive" });
     },
   });
 
@@ -760,387 +673,8 @@ export const ResultsTab = () => {
     printWin?.print();
   };
 
-  const printStudentResult = async () => {
-    if (!studentResultData) {
-      toast({ title: "No result to print", variant: "destructive" });
-      return;
-    }
-
-    const { student, exam, marks, result, position } = studentResultData;
-
-    try {
-      const examId = extractId(exam?.id || exam?._id || exam);
-      const examObj = exams.find((e) => extractId(e.id || e._id) === examId);
-      const scheme = resolveGradeSchemeForExam(examObj);
-      const progId = extractId(examObj?.programId?._id || examObj?.programId || examObj?.program?._id || examObj?.program || student?.programId || student?.program?.id || student?.program?._id);
-      const progObj = programs.find((p) => extractId(p.id || p._id) === progId);
-      const academicLevel = progObj?.level || scheme?.level;
-      const isUgExam = academicLevel === "UNDERGRADUATE";
-
-      const subjectsData = marks.map((mark) => {
-        const subId = extractId(mark.subjectId || mark.subject);
-        const foundSub = allSubjects.find((s) => extractId(s.id || s._id) === subId);
-        const sName =
-          (mark.subject && !mark.subject.startsWith("Subject #") && !/^[0-9a-fA-F]{24}$/.test(mark.subject))
-            ? mark.subject
-            : (foundSub?.name || "Subject");
-        const tot = Number(mark.totalMarks) || 100;
-        const obt = mark.isAbsent ? 0 : Number(mark.obtainedMarks ?? 0);
-        const schedItem = examObj?.schedule?.find((s) => extractId(s.subjectId) === subId);
-        const passMarks = mark.passingMarks !== undefined && mark.passingMarks !== null
-          ? Number(mark.passingMarks)
-          : (schedItem && schedItem.passingMarks !== undefined && schedItem.passingMarks !== null
-            ? Number(schedItem.passingMarks)
-            : 0);
-        const isPassed = !mark.isAbsent && obt >= passMarks;
-        const statusText = mark.isAbsent ? "F (Absent)" : (isPassed ? "P" : "F");
-
-        return {
-          name: sName,
-          totalMarks: tot,
-          obtainedMarks: obt,
-          passingMarks: passMarks,
-          isPassed,
-          statusText,
-          isAbsent: mark.isAbsent || false,
-        };
-      });
-
-      const marksRowsHtml = subjectsData
-        .map(
-          (subject, index) => `
-          <tr style="${subject.isAbsent ? 'background-color: #fef2f2;' : (index % 2 === 1 ? 'background-color: #f8fafc;' : '')}">
-            <td style="text-align: center; border: 1px solid #cbd5e1; padding: 6px 8px;">${index + 1}</td>
-            <td style="border: 1px solid #cbd5e1; padding: 6px 8px; font-weight: 500;">${subject.name}</td>
-            <td style="text-align: center; border: 1px solid #cbd5e1; padding: 6px 8px;">${subject.totalMarks}</td>
-            <td style="text-align: center; border: 1px solid #cbd5e1; padding: 6px 8px; font-weight: 700; ${subject.isAbsent ? 'color: #dc2626;' : ''}">
-              ${subject.isAbsent ? "ABSENT" : subject.obtainedMarks}
-            </td>
-            <td style="text-align: center; border: 1px solid #cbd5e1; padding: 6px 8px; color: #64748b; font-weight: 600;">${subject.passingMarks}</td>
-            <td style="text-align: center; border: 1px solid #cbd5e1; padding: 6px 8px; font-weight: 700; ${!subject.isPassed ? 'color: #dc2626;' : 'color: #047857;'}">
-              ${subject.statusText}
-            </td>
-          </tr>`
-        )
-        .join("");
-
-      const hasSubjects = subjectsData.length > 0;
-      const totalMarks = hasSubjects
-        ? subjectsData.reduce((acc, s) => acc + (Number(s.totalMarks) || 0), 0)
-        : Number(result?.totalMarks || 0);
-      const obtainedMarks = hasSubjects
-        ? subjectsData.reduce((acc, s) => acc + (Number(s.obtainedMarks) || 0), 0)
-        : Number(result?.obtainedMarks || 0);
-      const roundedTotal = Math.round(totalMarks * 100) / 100;
-      const roundedObtained = Math.round(obtainedMarks * 100) / 100;
-      const percentage = roundedTotal > 0 ? (roundedObtained / roundedTotal) * 100 : 0;
-
-      const failedSubjects = subjectsData.filter((s) => !s.isPassed);
-      const failedCount = result?.failedSubjectsCount ?? failedSubjects.length;
-
-      let isFail = false;
-      let overallGrade = "F";
-      let overallGpa = isUgExam ? 0.0 : null;
-
-      if (failedCount > 0) {
-        isFail = true;
-        overallGrade = "F";
-        overallGpa = isUgExam ? 0.0 : null;
-      } else {
-        const overallEval = computeGradeWithScheme(percentage, scheme, academicLevel);
-        isFail = overallEval.grade === "F";
-        overallGrade = isFail ? "F" : overallEval.grade;
-        overallGpa = isFail ? (isUgExam ? 0.0 : null) : overallEval.gpa;
-      }
-      const className = exam?.class?.name || student?.class?.name || "Class";
-      const programName = exam?.program?.name || student?.program?.name || "";
-      const sectionName = student?.section?.name || "";
-
-      const reportHtml = `
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <meta charset="utf-8" />
-          <title>${getFullName(student)} - Report Card</title>
-          <link rel="preconnect" href="https://fonts.googleapis.com">
-          <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-          <link href="https://fonts.googleapis.com/css2?family=Alex+Brush&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-          <style>
-            @page {
-              size: A4 portrait;
-              margin: 12mm 10mm;
-            }
-            * {
-              box-sizing: border-box;
-              -webkit-print-color-adjust: exact !important;
-              print-color-adjust: exact !important;
-            }
-            body {
-              font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-              margin: 0;
-              padding: 10px;
-              color: #0f172a;
-              background: #fff;
-              font-size: 11px;
-              line-height: 1.4;
-            }
-            .header-container {
-              display: flex;
-              align-items: center;
-              justify-content: flex-start;
-              gap: 16px;
-              border-bottom: 2px solid #0f172a;
-              padding-bottom: 12px;
-              margin-bottom: 14px;
-            }
-            .logo-box {
-              width: 72px;
-              height: 72px;
-              flex-shrink: 0;
-              display: flex;
-              align-items: center;
-              justify-content: center;
-            }
-            .logo-box img {
-              max-width: 100%;
-              max-height: 100%;
-              object-fit: contain;
-            }
-            .header-text {
-              text-align: left;
-            }
-            .college-title {
-              font-size: 20px;
-              font-weight: 800;
-              letter-spacing: 0.8px;
-              color: #0f172a;
-              text-transform: uppercase;
-              margin: 0;
-              line-height: 1.2;
-            }
-            .report-subtitle {
-              font-family: 'Alex Brush', cursive;
-              font-size: 32px;
-              color: #334155;
-              margin: 2px 0 0 0;
-              line-height: 1.1;
-              font-weight: normal;
-            }
-            .student-form-table {
-              width: 100%;
-              border-collapse: collapse;
-              margin-bottom: 16px;
-            }
-            .student-form-table td {
-              border: none;
-              border-bottom: 1px solid #cbd5e1;
-              padding: 5px 8px;
-              font-size: 11px;
-              vertical-align: middle;
-            }
-            .student-form-table .form-label {
-              width: 110px;
-              font-weight: 600;
-              color: #64748b;
-              white-space: nowrap;
-            }
-            .student-form-table .form-value {
-              font-weight: 600;
-              color: #0f172a;
-            }
-            .student-form-table .photo-cell {
-              width: 75px;
-              padding: 0 0 0 10px;
-              border-bottom: none !important;
-              text-align: right;
-              vertical-align: top;
-            }
-            .student-photo {
-              width: 70px;
-              height: 80px;
-              border: 1px solid #cbd5e1;
-              border-radius: 2px;
-              overflow: hidden;
-              background: #f8fafc;
-              display: flex;
-              align-items: center;
-              justify-content: center;
-              font-size: 9px;
-              color: #94a3b8;
-              margin-left: auto;
-            }
-            .student-photo img {
-              width: 100%;
-              height: 100%;
-              object-fit: cover;
-            }
-            table {
-              width: 100%;
-              border-collapse: collapse;
-              margin-bottom: 14px;
-              font-size: 11px;
-            }
-            th {
-              background-color: #f1f5f9;
-              color: #0f172a;
-              font-weight: 700;
-              text-transform: uppercase;
-              font-size: 10px;
-              letter-spacing: 0.3px;
-              border: 1px solid #cbd5e1;
-              padding: 6px 8px;
-            }
-            td {
-              border: 1px solid #cbd5e1;
-              padding: 6px 8px;
-            }
-            .result-summary-text {
-              display: flex;
-              justify-content: space-between;
-              align-items: center;
-              padding: 8px 14px;
-              border-top: 1.5px solid #0f172a;
-              border-bottom: 1.5px solid #0f172a;
-              font-size: 11px;
-              margin-top: 6px;
-              margin-bottom: 24px;
-              background: #f8fafc;
-            }
-            .result-summary-text span {
-              color: #475569;
-            }
-            .result-summary-text span strong {
-              color: #0f172a;
-              margin-left: 4px;
-              font-size: 12px;
-            }
-            .signatures {
-              display: flex;
-              justify-content: space-between;
-              margin-top: 36px;
-              padding-top: 10px;
-            }
-            .sign-col {
-              text-align: center;
-              width: 180px;
-            }
-            .sign-line {
-              border-top: 1px dashed #64748b;
-              margin-bottom: 6px;
-            }
-            .sign-title {
-              font-size: 10px;
-              font-weight: 600;
-              color: #475569;
-              text-transform: uppercase;
-            }
-          </style>
-        </head>
-        <body>
-          <div class="header-container">
-            <div class="logo-box">
-              <img src="/logo.png" alt="Concordia College Peshawar" onerror="this.style.display='none'" />
-            </div>
-            <div class="header-text">
-              <div class="college-title">Concordia College Peshawar</div>
-              <div class="report-subtitle">Student Examination Report Card</div>
-            </div>
-          </div>
-
-          <table class="student-form-table">
-            <tbody>
-              <tr>
-                <td class="form-label">Student Name:</td>
-                <td class="form-value">${getFullName(student)}</td>
-                <td class="form-label">Class & Program:</td>
-                <td class="form-value">${className}${programName ? ` (${programName})` : ""}</td>
-                <td rowspan="3" class="photo-cell">
-                  <div class="student-photo">
-                    ${student.photo_url ? `<img src="${student.photo_url}" alt="Photo" />` : 'No Photo'}
-                  </div>
-                </td>
-              </tr>
-              <tr>
-                <td class="form-label">Father Name:</td>
-                <td class="form-value">${student.fatherOrguardian || student.fatherName || "—"}</td>
-                <td class="form-label">Section:</td>
-                <td class="form-value">${sectionName || "N/A"}</td>
-              </tr>
-              <tr>
-                <td class="form-label">Roll Number:</td>
-                <td class="form-value" style="font-family: monospace;">${student.rollNumber || "—"}</td>
-                <td class="form-label">Exam & Session:</td>
-                <td class="form-value">${exam.examName || "—"} (${exam.session || "—"})</td>
-              </tr>
-            </tbody>
-          </table>
-
-          <table>
-            <thead>
-              <tr>
-                <th style="width: 40px; text-align: center;">#</th>
-                <th style="text-align: left;">Subject</th>
-                <th style="width: 90px; text-align: center;">Total Marks</th>
-                <th style="width: 100px; text-align: center;">Obtained Marks</th>
-                <th style="width: 95px; text-align: center;">Passing Marks</th>
-                <th style="width: 80px; text-align: center;">Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${marksRowsHtml}
-            </tbody>
-          </table>
-
-          <div class="result-summary-text">
-            <span>Total Marks: <strong>${roundedTotal}</strong></span>
-            <span>Obtained Marks: <strong>${roundedObtained}</strong></span>
-            <span>Percentage: <strong>${percentage.toFixed(2)}%</strong></span>
-            <span>Grade: <strong style="color: ${isFail ? '#b91c1c' : '#047857'};">${overallGrade}</strong></span>
-            ${isUgExam && overallGpa !== null && overallGpa !== undefined ? `<span>GPA: <strong>${Number(overallGpa).toFixed(2)}</strong></span>` : ''}
-            <span>Position: <strong>${position || result?.position || "—"}</strong></span>
-          </div>
-
-          <div class="signatures">
-            <div class="sign-col">
-              <div class="sign-line"></div>
-              <div class="sign-title">Class Incharge</div>
-            </div>
-            <div class="sign-col">
-              <div class="sign-line"></div>
-              <div class="sign-title">Controller of Examinations</div>
-            </div>
-            <div class="sign-col">
-              <div class="sign-line"></div>
-              <div class="sign-title">Principal</div>
-            </div>
-          </div>
-        </body>
-        </html>
-      `;
-
-      const printWin = window.open("", "_blank");
-      printWin?.document.write(reportHtml);
-      printWin?.document.close();
-      printWin?.print();
-    } catch (error) {
-      console.error("Print error:", error);
-      toast({
-        title: "Failed to print result card",
-        description: error.message || "An error occurred",
-        variant: "destructive",
-      });
-    }
-  };
-
   return (
-    <Tabs defaultValue="class-results" className="space-y-6">
-      <TabsList className="grid w-full grid-cols-2">
-        <TabsTrigger value="class-results">Examination Results</TabsTrigger>
-        <TabsTrigger value="student-results">Student Results</TabsTrigger>
-      </TabsList>
-
-      {/* Class/Section Results Tab */}
-      <TabsContent value="class-results">
+    <div className="space-y-6">
         <Card>
           <CardHeader>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
@@ -1149,6 +683,15 @@ export const ResultsTab = () => {
                 Examination Results by Class
               </CardTitle>
               <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="gap-2"
+                  onClick={() => navigate("/examination/reports?report=exam-student-result-card")}
+                >
+                  <FileText className="w-4 h-4" />
+                  Student Result Cards
+                </Button>
                 <Button
                   variant="outline"
                   size="sm"
@@ -1605,33 +1148,7 @@ export const ResultsTab = () => {
             )}
           </CardContent>
         </Card>
-      </TabsContent>
-
-      {/* Student Results Tab */}
-      <TabsContent value="student-results">
-        <StudentResultsTab
-          programs={programs}
-          classesData={classesData}
-          students={students}
-          exams={exams}
-          isLoadingExams={isLoadingExams}
-          studentResultProgramIds={studentResultProgramIds}
-          setStudentResultProgramIds={handleStudentProgramsChange}
-          studentResultClassIds={studentResultClassIds}
-          setStudentResultClassIds={handleStudentClassesChange}
-          studentResultSectionIds={studentResultSectionIds}
-          setStudentResultSectionIds={setStudentResultSectionIds}
-          studentResultStudent={studentResultStudent}
-          setStudentResultStudent={setStudentResultStudent}
-          studentResultExam={studentResultExam}
-          setStudentResultExam={setStudentResultExam}
-          studentResultData={studentResultData}
-          studentResultMutation={studentResultMutation}
-          printStudentResult={printStudentResult}
-          getFullName={getFullName}
-        />
-      </TabsContent>
-    </Tabs>
+    </div>
   );
 };
 

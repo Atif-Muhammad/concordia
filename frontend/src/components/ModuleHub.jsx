@@ -2,7 +2,7 @@ import { useState, useMemo } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, Search, ShieldAlert, X } from "lucide-react";
-import { getAllowedSubmodules } from "@/lib/navigation.jsx";
+import { getHubSubmodules } from "@/lib/navigation.jsx";
 import { userWho, refreshTokens } from "../../config/apis";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
@@ -159,7 +159,7 @@ const ModuleHub = ({ module }) => {
   });
 
   const allowedSubmodules = useMemo(() => {
-    return getAllowedSubmodules(currentUser, module);
+    return getHubSubmodules(currentUser, module);
   }, [currentUser, module]);
 
   const filteredSubmodules = useMemo(() => {

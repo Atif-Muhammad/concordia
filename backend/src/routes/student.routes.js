@@ -5,30 +5,34 @@ const upload = require('../middlewares/upload');
 const { authMiddleware } = require('../middlewares/auth');
 const { checkPermission } = require('../middlewares/rbac');
 
-router.get('/get/all', studentController.getStudents);
-router.get('/get/all/passout', studentController.getStudents);
-router.get('/search', studentController.search);
-router.get('/roll-number/latest', studentController.getLatestRollNumber);
-router.get('/roll-number/latest/batch', studentController.getLatestRollNumbersBatch);
-router.get('/admission-conversion-report', studentController.getAdmissionConversionReport);
+// Every read needs a signed-in user (student records hold CNIC, phone and address)
+router.get('/get/all', authMiddleware, studentController.getStudents);
+router.get('/get/all/passout', authMiddleware, studentController.getStudents);
+router.get('/search', authMiddleware, studentController.search);
+router.get('/roll-number/latest', authMiddleware, studentController.getLatestRollNumber);
+router.get('/roll-number/latest/batch', authMiddleware, studentController.getLatestRollNumbersBatch);
+router.get('/admission-conversion-report', authMiddleware, studentController.getAdmissionConversionReport);
 
-router.get('/attendance/:studentId', studentController.getAttendance);
-router.get('/attendance-report/:studentId', studentController.getAttendance);
-router.get('/results/:studentId', studentController.getResults);
-router.get('/result-report/:studentId', studentController.getResults);
+router.get('/attendance/:studentId', authMiddleware, studentController.getAttendance);
+router.get('/attendance-report/:studentId', authMiddleware, studentController.getAttendance);
+router.get('/results/:studentId', authMiddleware, studentController.getResults);
+router.get('/result-report/:studentId', authMiddleware, studentController.getResults);
+// Public on purpose: the ID card QR code opens this. It returns only what is printed on the card
+// (name, father name, roll number, program / class / session, photo, status).
 router.get('/verify/:studentId', studentController.verifyStudent);
-router.get('/:studentId', studentController.getStudentById);
+router.get('/:studentId', authMiddleware, studentController.getStudentById);
 
-router.post('/create', authMiddleware, checkPermission('Students', '_root', 'create'), upload.single('photo'), studentController.createStudent);
-router.patch('/update', authMiddleware, checkPermission('Students', '_root', 'update'), upload.single('photo'), studentController.updateStudent);
-router.delete('/remove', authMiddleware, checkPermission('Students', '_root', 'delete'), studentController.deleteStudent);
+router.post('/create', authMiddleware, checkPermission('Students', 'records', 'create'), upload.single('photo'), studentController.createStudent);
+router.patch('/update', authMiddleware, checkPermission('Students', 'records', 'update'), upload.single('photo'), studentController.updateStudent);
+router.delete('/remove', authMiddleware, checkPermission('Students', 'records', 'delete'), studentController.deleteStudent);
 
-// Lifecycle actions
-router.patch('/promote', authMiddleware, checkPermission('Students', '_root', 'update'), studentController.promoteStudents);
-router.patch('/demote', authMiddleware, checkPermission('Students', '_root', 'update'), studentController.demoteStudents);
-router.patch('/expel', authMiddleware, checkPermission('Students', '_root', 'update'), studentController.expelStudents);
-router.patch('/passout', authMiddleware, checkPermission('Students', '_root', 'update'), studentController.passoutStudents);
-router.patch('/rejoin', authMiddleware, checkPermission('Students', '_root', 'update'), studentController.rejoinStudent);
-router.patch('/struck-off', authMiddleware, checkPermission('Students', '_root', 'update'), studentController.struckOffStudents);
+// Lifecycle actions. Permissions live on Student Records: promote / demote have their own "Promote / Demote"
+// permission; pass out, expel, struck off and re-join need Edit (update).
+router.patch('/promote', authMiddleware, checkPermission('Students', 'records', 'promote'), studentController.promoteStudents);
+router.patch('/demote', authMiddleware, checkPermission('Students', 'records', 'promote'), studentController.demoteStudents);
+router.patch('/expel', authMiddleware, checkPermission('Students', 'records', 'update'), studentController.expelStudents);
+router.patch('/passout', authMiddleware, checkPermission('Students', 'records', 'update'), studentController.passoutStudents);
+router.patch('/rejoin', authMiddleware, checkPermission('Students', 'records', 'update'), studentController.rejoinStudent);
+router.patch('/struck-off', authMiddleware, checkPermission('Students', 'records', 'update'), studentController.struckOffStudents);
 
 module.exports = router;

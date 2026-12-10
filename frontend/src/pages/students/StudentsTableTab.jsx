@@ -75,7 +75,8 @@ export const StudentsTableTab = ({
   onAddStudent,
 }) => {
   const navigate = useNavigate();
-  const { canCreate, canUpdate, canDelete } = usePermissions("Students");
+  const { canCreate, canUpdate, canDelete, hasAction } = usePermissions("Students", "records");
+  const canPromote = hasAction("promote");
   const [showFilters, setShowFilters] = useState(false);
 
   const activeSessionId = useMemo(() => {
@@ -287,7 +288,7 @@ export const StudentsTableTab = ({
               <TrendingUp className="w-4 h-4 text-indigo-600" /> Conversion Report
             </Button>
           )}
-          {status === "ACTIVE" && canUpdate && onPromote && (
+          {status === "ACTIVE" && (canPromote || canUpdate) && onPromote && (
             <Button size="sm" onClick={onPromote} variant="outline" className="gap-2">
               <TrendingUp className="w-4 h-4" /> Promote
             </Button>

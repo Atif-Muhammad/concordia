@@ -2,15 +2,21 @@ const express = require('express');
 const router = express.Router();
 const examinationController = require('../controllers/examination.controller');
 const { authMiddleware } = require('../middlewares/auth');
+const { teacherScope } = require('../middlewares/teacherScope');
 
 // Marks (MUST be defined before /:id so /marks is not matched as an exam :id)
-router.get('/marks', examinationController.getMarks);
-router.get('/marks/all', examinationController.getMarks);
-router.post('/marks', authMiddleware, examinationController.createMarks);
-router.post('/marks/bulk', authMiddleware, examinationController.bulkMarks);
-router.patch('/marks/:id', authMiddleware, examinationController.updateMarks);
-router.delete('/marks/delete', authMiddleware, examinationController.deleteMarks);
-router.delete('/marks/:id', authMiddleware, examinationController.deleteMarks);
+// Staff with the permission reach every mark; a teacher only the subjects / classes assigned to them.
+// Reading stays open to other signed-in staff (the student profile lists a student's exams from it).
+const MARKS_READ = teacherScope([['Examination', 'marks', 'read']], { othersUnlimited: true });
+const MARKS_WRITE = teacherScope([['Examination', 'marks', 'create'], ['Examination', 'marks', 'update']]);
+const MARKS_DELETE = teacherScope([['Examination', 'marks', 'delete']]);
+router.get('/marks', authMiddleware, MARKS_READ, examinationController.getMarks);
+router.get('/marks/all', authMiddleware, MARKS_READ, examinationController.getMarks);
+router.post('/marks', authMiddleware, MARKS_WRITE, examinationController.createMarks);
+router.post('/marks/bulk', authMiddleware, MARKS_WRITE, examinationController.bulkMarks);
+router.patch('/marks/:id', authMiddleware, MARKS_WRITE, examinationController.updateMarks);
+router.delete('/marks/delete', authMiddleware, MARKS_DELETE, examinationController.deleteMarks);
+router.delete('/marks/:id', authMiddleware, MARKS_DELETE, examinationController.deleteMarks);
 
 // Results & Positions (MUST be defined before /:id)
 router.get('/result/all', examinationController.getResults);

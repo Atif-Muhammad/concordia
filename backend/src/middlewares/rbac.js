@@ -105,4 +105,25 @@ const checkPermission = (moduleLabel, subModuleId = '_root', action = 'read') =>
   };
 };
 
-module.exports = { checkPermission, hasPermission };
+/**
+ * Like checkPermission, but passes when the user holds any one of the [module, subModule, action] rules
+ * (e.g. a report reached from several report cards, each with its own sub-permission).
+ */
+const anyPermission = (rules) => {
+  return async (req, res, next) => {
+    try {
+      let noUser = false;
+      for (const [moduleLabel, subModuleId, action = 'read'] of rules) {
+        const result = await resolvePermission(req.user, moduleLabel, subModuleId, action);
+        if (result === 'ALLOW') return next();
+        if (result === 'NO_USER') { noUser = true; break; }
+      }
+      if (noUser) return res.status(401).json({ message: req.user ? 'User not found' : 'Authentication required' });
+      return res.status(403).json({ message: 'Forbidden: You do not have permission to view this report.' });
+    } catch (err) {
+      next(err);
+    }
+  };
+};
+
+module.exports = { checkPermission, hasPermission, anyPermission };

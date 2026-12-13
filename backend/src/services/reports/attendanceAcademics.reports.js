@@ -1,9 +1,6 @@
 const mongoose = require('mongoose');
 const {
   Attendance,
-  Holiday,
-  AttendanceSkip,
-  Leave,
   Student,
   Program,
   Class,
@@ -14,8 +11,24 @@ const {
   SyllabusPlan,
   Staff,
   ActivityLog,
+  User,
+  GuardianContact,
 } = require('../../models');
 const { ACTIVE_STUDENT_FILTER, isStudentActive } = require('../../utils/studentStatus');
+const { loadCalendar, sessionForDate } = require('../workingDays');
+const { httpError, resyncFines } = require('../studentLeaves');
+const { STATUS, STUDENT_STATUSES, tally } = require('../../utils/attendanceStatus');
+const { hasPermission } = require('../../middlewares/rbac');
+const { loadStudentsAndRecords: loadForReport, placedNames, recordsByStudentDate, loadClassTeachers, loadMarkerNames } = require('../attendanceReportData');
+
+// The template reports filter by program / class / section (records are not limited by session)
+// The template reports filter by program / class / section, and by session when the report has a session filter
+const loadStudentsAndRecords = (query, from, to) => loadForReport({
+  programId: query.programId,
+  classId: query.classId,
+  sectionId: query.sectionId,
+  sessionId: query.sessionId && !['all', '*'].includes(query.sessionId) ? query.sessionId : undefined,
+}, from, to);
 const {
   parseMulti,
   applyMultiIdFilter,
@@ -47,9 +60,13 @@ function getReqUser(ctx) {
   return ctx.id || ctx._id ? ctx : null;
 }
 
+// Dates and times are Pakistan time (the school's), whatever the server's time zone
+const PKT_DATE = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi', year: 'numeric', month: '2-digit', day: '2-digit' });
+const PKT_TIME = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Karachi', hour: 'numeric', minute: '2-digit', hour12: true });
 function todayYmd() {
-  return new Date().toISOString().slice(0, 10);
+  return PKT_DATE.format(new Date());
 }
+const timePkt = (d) => PKT_TIME.format(new Date(d));
 
 function normalizeYmd(input, fallback = todayYmd()) {
   if (!input) return fallback;
@@ -57,77 +74,17 @@ function normalizeYmd(input, fallback = todayYmd()) {
   return /^\d{4}-\d{2}-\d{2}$/.test(str) ? str : fallback;
 }
 
-function expandYmdRange(fromStr, toStr) {
-  const dates = [];
-  const start = normalizeYmd(fromStr, '');
-  const end = normalizeYmd(toStr || fromStr, start);
-  if (!start || !end || start > end) return dates;
-  const [sy, sm, sd] = start.split('-').map(Number);
-  const [ey, em, ed] = end.split('-').map(Number);
-  const cur = new Date(sy, sm - 1, sd, 12, 0, 0);
-  const last = new Date(ey, em - 1, ed, 12, 0, 0);
-  while (cur <= last) {
-    const y = cur.getFullYear();
-    const m = String(cur.getMonth() + 1).padStart(2, '0');
-    const d = String(cur.getDate()).padStart(2, '0');
-    dates.push(`${y}-${m}-${d}`);
-    cur.setDate(cur.getDate() + 1);
-  }
-  return dates;
-}
+/** Status counts for a cell, one per line: "P = 12\nA = 3" (zero counts left out), or '—' when nothing was counted. */
+const countsCell = (t) => {
+  const parts = [['P', t.present], ['A', t.absent], ['LV', t.leave], ['SL', t.shortLeave]].filter(([, n]) => n > 0);
+  return parts.length ? parts.map(([c, n]) => `${c} = ${n}`).join('\n') : '—';
+};
+const countsLine = (t) => `P = ${t.present}, A = ${t.absent}, LV = ${t.leave}, SL = ${t.shortLeave}`;
 
-async function loadHolidayAndSkipMaps(startStr, endStr, classIds = []) {
-  const holidayFilter = {
-    $or: [
-      { date: { $gte: startStr, $lte: endStr } },
-      { date: { $lte: endStr }, endDate: { $gte: startStr } },
-    ],
-  };
-  const skipFilter = { date: { $gte: startStr, $lte: endStr } };
-  if (classIds.length > 0) skipFilter.classId = { $in: classIds };
-
-  const [holidays, skips] = await Promise.all([
-    Holiday.find(holidayFilter).lean(),
-    AttendanceSkip.find(skipFilter).lean(),
-  ]);
-
-  const holidayMap = new Map();
-  holidays.forEach(h => {
-    const dates = expandYmdRange(h.date, h.endDate || h.date);
-    dates.forEach(d => {
-      if (d >= startStr && d <= endStr) holidayMap.set(d, h.title || 'Holiday');
-    });
-  });
-
-  const skipMap = new Map();
-  skips.forEach(sk => {
-    const cId = extractId(sk.classId);
-    const secId = sk.sectionId ? extractId(sk.sectionId) : '*';
-    skipMap.set(`${cId}_${secId}_${sk.date}`, sk.reason || 'Class Skip');
-  });
-
-  const isSkipForStudent = (student, dateStr) => {
-    const cId = extractId(student.classId);
-    const secId = extractId(student.sectionId);
-    return skipMap.get(`${cId}_*_${dateStr}`) || (secId ? skipMap.get(`${cId}_${secId}_${dateStr}`) : null) || null;
-  };
-
-  return { holidayMap, skipMap, isSkipForStudent };
-}
-
-async function fetchActiveStudents(query = {}) {
-  const filter = { ...ACTIVE_STUDENT_FILTER };
-  applyMultiIdFilter(filter, 'programId', query.programId);
-  applyMultiIdFilter(filter, 'classId', query.classId);
-  applyMultiIdFilter(filter, 'sectionId', query.sectionId);
-
-  return Student.find(filter)
-    .populate('programId', 'name code')
-    .populate('classId', 'name allowSections')
-    .populate('sectionId', 'name')
-    .sort({ rollNumber: 1 })
-    .lean();
-}
+const DAY_CODE = { PRESENT: 'P', LATE: 'L', HALF_DAY: 'HF', ABSENT: 'A', LEAVE: 'LV', SHORT_LEAVE: 'SL' };
+const CODES_TEXT = 'P=Present, L=Late, A=Absent, LV=Leave, SL=Short leave, H=Holiday, S=Class holiday, —=Not marked';
+const RATE_TEXT = 'Attendance % = Present ÷ (Present + Absent + Leave); short leave, holidays and unmarked days are not counted';
+const pctText = (rate) => (rate === null ? '—' : `${rate.toFixed(1)}%`);
 
 // ---------------------------------------------------------------------------
 // 10. Page 28 — Daily Student Attendance
@@ -135,120 +92,60 @@ async function fetchActiveStudents(query = {}) {
 
 async function buildDailyStudentAttendance(query = {}) {
   const targetDate = normalizeYmd(query.asOfDate, todayYmd());
-  const students = await fetchActiveStudents(query);
-  const studentIds = students.map(s => s._id);
-  const classIds = [...new Set(students.map(s => s.classId?._id || s.classId).filter(Boolean))];
-
-  const [attRecords, approvedLeaves, { holidayMap, isSkipForStudent }] = await Promise.all([
-    studentIds.length
-      ? Attendance.find({ role: 'STUDENT', date: targetDate, studentId: { $in: studentIds } })
-          .sort({ updatedAt: -1, markedAt: -1 })
-          .lean()
-      : [],
-    studentIds.length
-      ? Leave.find({
-          applicantType: 'STUDENT',
-          studentId: { $in: studentIds },
-          status: { $regex: /^approved$/i },
-          fromDate: { $lte: targetDate },
-          toDate: { $gte: targetDate },
-        }).lean()
-      : [],
-    loadHolidayAndSkipMaps(targetDate, targetDate, classIds),
+  const [{ students, records }, cal] = await Promise.all([
+    loadStudentsAndRecords(query, targetDate, targetDate),
+    loadCalendar(targetDate, targetDate),
+  ]);
+  const recMap = recordsByStudentDate(records);
+  const [names, classTeacherOf, markedByName] = await Promise.all([
+    placedNames(students),
+    loadClassTeachers(students.map(s => s.reportClassId)),
+    loadMarkerNames(records),
   ]);
 
-  const attMap = new Map();
-  attRecords.forEach(r => {
-    const sId = extractId(r.studentId);
-    if (!attMap.has(sId)) attMap.set(sId, r);
-  });
-  const leaveMap = new Map(approvedLeaves.map(l => [extractId(l.studentId), l]));
-  const holidayTitle = holidayMap.get(targetDate) || null;
-
-  let presentCount = 0;
-  let absentCount = 0;
-  let lateCount = 0;
-  let leaveCount = 0;
-  let unmarkedCount = 0;
-
+  const counted = [];
+  let offCount = 0;
   const allRows = students.map(s => {
     const sId = String(s._id);
-    const rec = attMap.get(sId);
-    const lv = leaveMap.get(sId);
-    const skipReason = isSkipForStudent(s, targetDate);
+    const off = cal.offDay(targetDate, s.reportClassId, s.reportSectionId); // a holiday beats any marking
+    const rec = off ? null : recMap.get(sId)?.get(targetDate);
+    let status = 'UNMARKED';
+    if (off) { status = off.kind === 'holiday' ? 'HOLIDAY' : 'SKIP'; offCount += 1; }
+    else if (rec?.status) { status = rec.status; counted.push(rec.status); }
+    else counted.push(null);
 
-    let effectiveStatus = 'UNMARKED';
-    let markedAtLabel = '—';
-
-    if (rec && rec.status) {
-      const hasManualCorrection = Array.isArray(rec.correctionAudit) && rec.correctionAudit.length > 0;
-      const rawSt = String(rec.status).toUpperCase();
-      if (lv && !hasManualCorrection && rawSt !== 'LEAVE') {
-        effectiveStatus = 'LEAVE';
-        markedAtLabel = 'Approved Leave';
-      } else {
-        if (rawSt === 'HALF_DAY') effectiveStatus = 'PRESENT';
-        else if (rawSt === 'HD' || rawSt === 'HOLIDAY') effectiveStatus = 'HOLIDAY';
-        else effectiveStatus = rawSt;
-        markedAtLabel = rec.markedAt
-          ? new Date(rec.markedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
-          : 'Recorded';
-      }
-    } else if (lv) {
-      effectiveStatus = 'LEAVE';
-      markedAtLabel = 'Approved Leave';
-    } else if (holidayTitle || skipReason) {
-      effectiveStatus = holidayTitle ? 'HOLIDAY' : 'SKIP';
-      markedAtLabel = holidayTitle || skipReason;
-    }
-
-    if (effectiveStatus === 'PRESENT') {
-      presentCount += 1;
-    } else if (effectiveStatus === 'LATE') {
-      lateCount += 1;
-      presentCount += 1;
-    } else if (effectiveStatus === 'ABSENT') {
-      absentCount += 1;
-    } else if (effectiveStatus === 'LEAVE') {
-      leaveCount += 1;
-    } else if (effectiveStatus === 'UNMARKED') {
-      unmarkedCount += 1;
-    }
-
+    const className = names.className(s) || s.classId?.name || '—';
+    const sectionName = s.movedOut ? names.sectionName(s) : s.sectionId?.name;
     return {
-      rollNumber: s.rollNumber || '—',
-      studentName: fullName(s) || 'Student',
-      programName: s.programId?.name || '—',
-      className: s.classId?.name || '—',
-      sectionName: s.sectionId?.name || '—',
-      status: effectiveStatus,
-      markedAt: markedAtLabel,
+      student: [`${s.rollNumber || '—'}${s.movedOut ? ' (moved)' : ''}`, fullName(s) || 'Student', `S/D of ${s.fatherOrguardian || s.parentOrGuardianName || '—'}`].join('\n'),
+      placement: [s.programId?.name || '—', [className, sectionName].filter(Boolean).join(' · ')].join('\n'),
+      status,
+      note: off ? off.title : rec?.leaveId ? 'Approved leave' : (rec?.notes || ''),
+      markedBy: rec ? (markedByName(rec) || 'Not recorded') : '—',
+      markedAt: rec?.markedAt ? timePkt(rec.markedAt) : '—',
+      classTeacher: classTeacherOf(s.reportClassId, s.reportSectionId) || 'Not assigned',
       actionContext: {
         studentId: sId,
-        classId: extractId(s.classId),
-        sectionId: extractId(s.sectionId) || null,
+        classId: s.reportClassId,
+        sectionId: s.reportSectionId,
         date: targetDate,
-        attendanceId: rec ? String(rec._id) : null,
-        newStatus: effectiveStatus === 'UNMARKED' ? 'PRESENT' : effectiveStatus,
+        newStatus: STUDENT_STATUSES.includes(status) ? status : 'PRESENT',
       },
       _meta: {
         studentId: sId,
-        classId: extractId(s.classId),
-        sectionId: extractId(s.sectionId) || null,
         date: targetDate,
         attendanceId: rec ? String(rec._id) : null,
         correctionPending: Boolean(rec?.correctionPending),
         correctionCount: Array.isArray(rec?.correctionAudit) ? rec.correctionAudit.length : 0,
       },
+      // An off day, or a day from an approved leave (change it by editing / cancelling the leave), is not edited here
+      ...(off || rec?.leaveId ? { disabledActions: ['correct-attendance'] } : {}),
     };
   });
+  const t = tally(counted);
 
-  const statusValues = parseMulti(query.status)
-    .map(s => s.trim().toUpperCase())
-    .filter(s => s && s !== 'ALL');
-  const rows = statusValues.length === 0
-    ? allRows
-    : allRows.filter(r => statusValues.includes(r.status));
+  const statusValues = parseMulti(query.status).map(s => s.trim().toUpperCase()).filter(s => s && s !== 'ALL');
+  const rows = statusValues.length === 0 ? allRows : allRows.filter(r => statusValues.includes(r.status) || (statusValues.includes('HOLIDAY') && r.status === 'SKIP'));
 
   return {
     selectedFilters: [
@@ -256,25 +153,29 @@ async function buildDailyStudentAttendance(query = {}) {
       ...(statusValues.length > 0 ? [{ label: 'Status', value: statusValues.join(', ') }] : []),
     ],
     kpis: [
-      { label: 'Expected', value: formatNum(students.length) },
-      { label: 'Present', value: formatNum(presentCount), tone: 'success' },
-      { label: 'Absent', value: formatNum(absentCount), tone: absentCount > 0 ? 'danger' : 'default' },
-      { label: 'Late', value: formatNum(lateCount), tone: lateCount > 0 ? 'warning' : 'default' },
+      { label: 'Students', value: formatNum(students.length) },
+      { label: 'Present', value: formatNum(t.present), tone: 'success' },
+      { label: 'Absent', value: formatNum(t.absent), tone: t.absent > 0 ? 'danger' : 'default' },
+      { label: 'Leave', value: formatNum(t.leave) },
+      { label: 'Short leave', value: formatNum(t.shortLeave) },
+      { label: 'Not marked', value: formatNum(t.unmarked), tone: t.unmarked > 0 ? 'warning' : 'default' },
+      { label: 'On holiday', value: formatNum(offCount) },
+      { label: 'Attendance %', value: pctText(t.rate), tone: 'info' },
     ],
     columns: [
-      { key: 'rollNumber', label: 'Student ID', align: 'left' },
-      { key: 'studentName', label: 'Student', align: 'left' },
-      { key: 'programName', label: 'Program', align: 'left' },
-      { key: 'className', label: 'Class', align: 'left' },
-      { key: 'sectionName', label: 'Section', align: 'left' },
+      { key: 'student', label: 'Student (Roll no. / Name / Father)', align: 'left' },
+      { key: 'placement', label: 'Program / Class / Section', align: 'left' },
       { key: 'status', label: 'Status', align: 'center' },
-      { key: 'markedAt', label: 'Marked at', align: 'right' },
+      { key: 'note', label: 'Note', align: 'left' },
+      { key: 'markedBy', label: 'Marked by', align: 'left' },
+      { key: 'markedAt', label: 'Marked at', align: 'left' },
+      { key: 'classTeacher', label: 'Class teacher', align: 'left' },
     ],
     rows,
     totalsRow: null,
     insight: {
-      severity: unmarkedCount > 0 || absentCount > 0 ? 'warning' : 'success',
-      message: `${formatDate(targetDate)}: ${presentCount} present (incl. ${lateCount} late), ${absentCount} absent, ${leaveCount} on approved leave, ${unmarkedCount} unmarked out of ${students.length} expected active students.${holidayTitle ? ` Marked holiday: ${holidayTitle}.` : ''}`,
+      severity: t.unmarked > 0 || t.absent > 0 ? 'warning' : 'success',
+      message: `${formatDate(targetDate)}: ${t.present} present, ${t.absent} absent, ${t.leave} on leave, ${t.shortLeave} short leave, ${t.unmarked} not marked, ${offCount} on holiday (${students.length} students). ${RATE_TEXT}.`,
     },
   };
 }
@@ -284,163 +185,197 @@ async function buildDailyStudentAttendance(query = {}) {
 // ---------------------------------------------------------------------------
 
 async function buildMonthlyRegister(query = {}) {
-  const defaultMonth = todayYmd().slice(0, 7);
-  const targetMonth = /^\d{4}-\d{2}$/.test(String(query.month || '')) ? String(query.month) : defaultMonth;
+  const today = todayYmd();
+  const targetMonth = /^\d{4}-\d{2}$/.test(String(query.month || '')) ? String(query.month) : today.slice(0, 7);
   const [year, monthNum] = targetMonth.split('-').map(Number);
   const daysInMonth = new Date(year, monthNum, 0).getDate();
   const startStr = `${targetMonth}-01`;
   const endStr = `${targetMonth}-${String(daysInMonth).padStart(2, '0')}`;
+  const belowRaw = query.belowPct === undefined || query.belowPct === '' ? null : Number(query.belowPct);
+  const belowPct = Number.isFinite(belowRaw) ? Math.max(0, Math.min(100, belowRaw)) : null;
 
-  const students = await fetchActiveStudents(query);
-  const studentIds = students.map(s => s._id);
-  const classIds = [...new Set(students.map(s => s.classId?._id || s.classId).filter(Boolean))];
-
-  const [attRecords, approvedLeaves, { holidayMap, isSkipForStudent }] = await Promise.all([
-    studentIds.length
-      ? Attendance.find({
-          role: 'STUDENT',
-          studentId: { $in: studentIds },
-          date: { $gte: startStr, $lte: endStr },
-        }).lean()
-      : [],
-    studentIds.length
-      ? Leave.find({
-          applicantType: 'STUDENT',
-          studentId: { $in: studentIds },
-          status: { $regex: /^approved$/i },
-          fromDate: { $lte: endStr },
-          toDate: { $gte: startStr },
-        }).lean()
-      : [],
-    loadHolidayAndSkipMaps(startStr, endStr, classIds),
+  const [{ students, records }, cal] = await Promise.all([
+    loadStudentsAndRecords(query, startStr, endStr),
+    loadCalendar(startStr, endStr),
   ]);
+  const recMap = recordsByStudentDate(records);
 
-  const attByStudentDate = new Map();
-  const datesWithAnyAttendance = new Set();
-  attRecords.forEach(r => {
-    const sId = extractId(r.studentId);
-    const dStr = normalizeYmd(r.date, '');
-    if (!dStr) return;
-    datesWithAnyAttendance.add(dStr);
-    if (!attByStudentDate.has(sId)) attByStudentDate.set(sId, new Map());
-    attByStudentDate.get(sId).set(dStr, String(r.status || '').toUpperCase());
-  });
+  const days = [];
+  for (let d = 1; d <= daysInMonth; d++) days.push({ d, dStr: `${targetMonth}-${String(d).padStart(2, '0')}` });
+  // A working day: on or before today, and not off for at least one student of the register
+  const workingDays = days.filter(({ dStr }) =>
+    dStr <= today && students.some(s => !cal.offDay(dStr, s.reportClassId, s.reportSectionId))).length;
 
-  const leaveByStudentDate = new Map();
-  approvedLeaves.forEach(l => {
-    const sId = extractId(l.studentId);
-    if (!leaveByStudentDate.has(sId)) leaveByStudentDate.set(sId, new Set());
-    const set = leaveByStudentDate.get(sId);
-    expandYmdRange(l.fromDate, l.toDate || l.fromDate).forEach(d => {
-      if (d >= startStr && d <= endStr) set.add(d);
+  const allRows = students.map(s => {
+    const sRecs = recMap.get(String(s._id)) || new Map();
+    const statuses = [];
+    const dayStatus = {};
+    const row = { rollNumber: s.rollNumber || '—', studentName: `${fullName(s) || 'Student'}${s.movedOut ? ' (moved)' : ''}` };
+    days.forEach(({ d, dStr }) => {
+      const off = cal.offDay(dStr, s.reportClassId, s.reportSectionId); // a holiday beats any marking
+      const st = off ? null : sRecs.get(dStr)?.status;
+      if (off) row[`day_${d}`] = off.kind === 'holiday' ? 'H' : 'S';
+      else if (st && DAY_CODE[st]) { row[`day_${d}`] = DAY_CODE[st]; statuses.push(st); dayStatus[d] = st; }
+      else row[`day_${d}`] = '—';
     });
-  });
-
-  const today = todayYmd();
-  let workingDays = 0;
-  const dayMeta = [];
-  for (let d = 1; d <= daysInMonth; d++) {
-    const dStr = `${targetMonth}-${String(d).padStart(2, '0')}`;
-    const isSunday = new Date(year, monthNum - 1, d, 12, 0, 0).getDay() === 0;
-    const isGlobalHoliday = holidayMap.has(dStr);
-    const hasAtt = datesWithAnyAttendance.has(dStr);
-    const isSundayOff = isSunday && !hasAtt;
-    const allSkipped = students.length > 0 && !hasAtt && students.every(st => Boolean(isSkipForStudent(st, dStr)));
-    if (!isGlobalHoliday && !isSundayOff && !allSkipped && (targetMonth < defaultMonth || dStr <= today || hasAtt)) {
-      workingDays += 1;
-    }
-    dayMeta.push({ d, dStr, isGlobalHoliday, isSundayOff });
-  }
-
-  let totalPresent = 0;
-  let totalAbsent = 0;
-  let belowThresholdCount = 0;
-
-  const rows = students.map(s => {
-    const sId = String(s._id);
-    const sAtt = attByStudentDate.get(sId) || new Map();
-    const sLeave = leaveByStudentDate.get(sId) || new Set();
-    let presentCount = 0;
-    let absentCount = 0;
-
-    const row = {
-      rollNumber: s.rollNumber || '—',
-      studentName: fullName(s) || 'Student',
+    const t = tally(statuses);
+    return {
+      ...row,
+      presentCount: t.present,
+      absentCount: t.absent,
+      leaveCount: t.leave,
+      shortLeaveCount: t.shortLeave,
+      attendancePct: pctText(t.rate),
+      _rate: t.rate,
+      _dayStatus: dayStatus,
+      ...(belowPct !== null && t.rate !== null && t.rate < belowPct ? { _tone: 'danger' } : {}),
     };
+  });
+  // "Below X%": students whose % this month is under X (students with no counted day have no % and are left out)
+  const rows = belowPct === null ? allRows : allRows.filter(r => r._rate !== null && r._rate < belowPct);
+  const noRate = allRows.filter(r => r._rate === null).length;
 
-    dayMeta.forEach(({ d, dStr, isGlobalHoliday, isSundayOff }) => {
-      const st = sAtt.get(dStr);
-      let code = '—';
-      if (st === 'PRESENT' || st === 'HALF_DAY') {
-        code = 'P';
-        presentCount += 1;
-      } else if (st === 'LATE') {
-        code = 'L';
-        presentCount += 1;
-      } else if (st === 'ABSENT') {
-        code = 'A';
-        absentCount += 1;
-      } else if (st === 'LEAVE' || (!st && sLeave.has(dStr))) {
-        code = 'LV';
-      } else if (st === 'HOLIDAY' || st === 'HD' || isGlobalHoliday || isSundayOff) {
-        code = 'H';
-      } else if (isSkipForStudent(s, dStr)) {
-        code = 'S';
-      }
-      row[`day_${d}`] = code;
+  // Totals of the students shown: per day (P / A / LV / SL) and for the month
+  const total = tally(rows.flatMap(r => Object.values(r._dayStatus)));
+  const totalsRow = rows.length ? { rollNumber: 'Total', studentName: `${rows.length} student(s)` } : null;
+  if (totalsRow) {
+    days.forEach(({ d }) => {
+      totalsRow[`day_${d}`] = countsCell(tally(rows.map(r => r._dayStatus[d]).filter(Boolean)));
     });
+    Object.assign(totalsRow, {
+      presentCount: total.present,
+      absentCount: total.absent,
+      leaveCount: total.leave,
+      shortLeaveCount: total.shortLeave,
+      attendancePct: pctText(total.rate),
+    });
+  }
+  const below75 = allRows.filter(r => r._rate !== null && r._rate < 75).length;
+  const classRate = tally(allRows.flatMap(r => Object.values(r._dayStatus))).rate;
 
-    const tracked = presentCount + absentCount;
-    const pct = tracked > 0 ? (presentCount / tracked) * 100 : null;
-    if (pct !== null && pct < 75) belowThresholdCount += 1;
-    totalPresent += presentCount;
-    totalAbsent += absentCount;
+  return {
+    selectedFilters: [
+      { label: 'Month', value: targetMonth },
+      ...(belowPct !== null ? [{ label: 'Attendance below', value: `${belowPct}%` }] : []),
+    ],
+    kpis: [
+      { label: 'Students', value: belowPct === null ? formatNum(allRows.length) : `${formatNum(rows.length)} of ${formatNum(allRows.length)}` },
+      { label: 'Working days', value: formatNum(workingDays), tone: 'info' },
+      { label: 'Class average %', value: pctText(classRate), tone: 'success' },
+      { label: 'Below 75%', value: formatNum(below75), tone: below75 > 0 ? 'warning' : 'default' },
+      { label: 'Status counts', value: countsLine(total) },
+    ],
+    columns: [
+      { key: 'rollNumber', label: 'Roll no.', align: 'left' },
+      { key: 'studentName', label: 'Student', align: 'left' },
+      ...days.map(({ d }) => ({ key: `day_${d}`, label: String(d), align: 'center', totalsAlign: 'right' })),
+      { key: 'presentCount', label: 'P', align: 'right' },
+      { key: 'absentCount', label: 'A', align: 'right' },
+      { key: 'leaveCount', label: 'LV', align: 'right' },
+      { key: 'shortLeaveCount', label: 'SL', align: 'right' },
+      { key: 'attendancePct', label: '%', align: 'right' },
+    ],
+    rows: rows.map(({ _rate, _dayStatus, ...r }) => r),
+    totalsRow,
+    insight: {
+      severity: below75 > 0 ? 'warning' : 'info',
+      message: `Register for ${targetMonth}: ${workingDays} working day(s) up to today (holidays and class holidays are off; no weekday is off by itself). Codes: ${CODES_TEXT}. ${RATE_TEXT}.${belowPct !== null ? ` Showing ${rows.length} student(s) below ${belowPct}%${noRate ? `; ${noRate} with no counted day this month are not included` : ''}.` : ''}`,
+    },
+  };
+}
 
-    row.presentCount = presentCount;
-    row.absentCount = absentCount;
-    row.attendancePct = pct === null ? '—' : `${pct.toFixed(1)}%`;
+// ---------------------------------------------------------------------------
+// Institute-wide yearly attendance: every student, one cell per month (Jan–Dec) with their status counts
+// ---------------------------------------------------------------------------
+
+const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+async function buildInstituteYearlyAttendance(query = {}) {
+  const thisYear = todayYmd().slice(0, 4);
+  const year = /^\d{4}$/.test(String(query.year || '')) ? String(query.year) : thisYear;
+  const from = `${year}-01-01`;
+  const to = `${year}-12-31`;
+
+  const [{ students, records }, cal] = await Promise.all([
+    loadStudentsAndRecords(query, from, to),
+    loadCalendar(from, to),
+  ]);
+  const recMap = recordsByStudentDate(records);
+  const names = await placedNames(students);
+
+  const placementOf = (s) => {
+    const className = names.className(s) || s.classId?.name || '—';
+    const sectionName = s.movedOut ? names.sectionName(s) : s.sectionId?.name;
+    return { program: s.programId?.name || '—', classLine: [className, sectionName].filter(Boolean).join(' · ') };
+  };
+  const ordered = [...students].sort((a, b) => {
+    const pa = placementOf(a);
+    const pb = placementOf(b);
+    return pa.program.localeCompare(pb.program) || pa.classLine.localeCompare(pb.classLine)
+      || String(a.rollNumber || '').localeCompare(String(b.rollNumber || ''), undefined, { numeric: true });
+  });
+
+  const monthStatuses = Array.from({ length: 12 }, () => []); // for the totals row
+  const yearStatuses = [];
+  const rows = ordered.map(s => {
+    const byMonth = Array.from({ length: 12 }, () => []);
+    (recMap.get(String(s._id)) || new Map()).forEach((rec, dStr) => {
+      if (cal.offDay(dStr, s.reportClassId, s.reportSectionId)) return; // a holiday beats any marking
+      byMonth[Number(dStr.slice(5, 7)) - 1].push(rec.status);
+    });
+    const p = placementOf(s);
+    const row = {
+      placement: `${p.program}\n${p.classLine}`,
+      student: [`${s.rollNumber || '—'}${s.movedOut ? ' (moved)' : ''}`, fullName(s) || 'Student', `S/D of ${s.fatherOrguardian || s.parentOrGuardianName || '—'}`].join('\n'),
+    };
+    byMonth.forEach((list, i) => {
+      row[`m_${i + 1}`] = countsCell(tally(list));
+      monthStatuses[i].push(...list);
+    });
+    const all = byMonth.flat();
+    yearStatuses.push(...all);
+    const t = tally(all);
+    row.total = countsCell(t);
+    row.attendancePct = pctText(t.rate);
+    if (t.rate !== null && t.rate < 75) row._tone = 'danger';
     return row;
   });
 
-  const dayColumns = dayMeta.map(({ d }) => ({
-    key: `day_${d}`,
-    label: String(d),
-    align: 'center',
-  }));
-
-  const columns = [
-    { key: 'rollNumber', label: 'Roll no.', align: 'left' },
-    { key: 'studentName', label: 'Student', align: 'left' },
-    ...dayColumns,
-    { key: 'presentCount', label: 'Present', align: 'right' },
-    { key: 'absentCount', label: 'Absent', align: 'right' },
-    { key: 'attendancePct', label: '%', align: 'right' },
-  ];
-
+  const yearTotal = tally(yearStatuses);
   const totalsRow = rows.length
     ? {
-        rollNumber: 'Total',
-        studentName: `${students.length} students`,
-        presentCount: totalPresent,
-        absentCount: totalAbsent,
-        attendancePct: formatPct(totalPresent, totalPresent + totalAbsent),
+        placement: 'Total',
+        student: `${rows.length} student(s)`,
+        ...Object.fromEntries(monthStatuses.map((list, i) => [`m_${i + 1}`, countsCell(tally(list))])),
+        total: countsCell(yearTotal),
+        attendancePct: pctText(yearTotal.rate),
       }
     : null;
+  const below75 = rows.filter(r => r._tone === 'danger').length;
 
   return {
-    selectedFilters: [{ label: 'Month', value: targetMonth }],
+    selectedFilters: [{ label: 'Year', value: year }],
     kpis: [
-      { label: 'Students', value: formatNum(students.length) },
-      { label: 'Working days', value: formatNum(workingDays), tone: 'info' },
-      { label: 'Class average %', value: formatPct(totalPresent, totalPresent + totalAbsent), tone: 'success' },
-      { label: 'Below threshold', value: formatNum(belowThresholdCount), tone: belowThresholdCount > 0 ? 'warning' : 'default' },
+      { label: 'Students', value: formatNum(rows.length) },
+      { label: 'Present', value: formatNum(yearTotal.present), tone: 'success' },
+      { label: 'Absent', value: formatNum(yearTotal.absent), tone: 'danger' },
+      { label: 'Leave', value: formatNum(yearTotal.leave) },
+      { label: 'Short leave', value: formatNum(yearTotal.shortLeave) },
+      { label: 'Institute %', value: pctText(yearTotal.rate), tone: 'info' },
+      { label: 'Below 75%', value: formatNum(below75), tone: below75 > 0 ? 'warning' : 'default' },
     ],
-    columns,
+    columns: [
+      { key: 'placement', label: 'Program / Class', align: 'left' },
+      { key: 'student', label: 'Student (Roll no. / Name / Father)', align: 'left' },
+      ...MONTH_LABELS.map((label, i) => ({ key: `m_${i + 1}`, label, align: 'right' })),
+      { key: 'total', label: 'Year', align: 'right' },
+      { key: 'attendancePct', label: '%', align: 'right' },
+    ],
     rows,
     totalsRow,
     insight: {
-      severity: belowThresholdCount > 0 ? 'warning' : 'info',
-      message: `Register for ${targetMonth}: ${workingDays} working day(s) excluding holidays/skips/Sundays. Codes: P=Present, L=Late, A=Absent, LV=Leave, H=Holiday, S=Class Skip. ${belowThresholdCount} student(s) are below 75%.`,
+      severity: below75 > 0 ? 'warning' : 'info',
+      message: `Attendance for ${year}, all students in the filter. Each month shows that student's counts: P = Present (incl. late / half day), A = Absent, LV = Leave, SL = Short leave; a month with nothing counted shows —. Holidays and class holidays are not counted. ${RATE_TEXT}.`,
     },
   };
 }
@@ -448,6 +383,14 @@ async function buildMonthlyRegister(query = {}) {
 // ---------------------------------------------------------------------------
 // 12. Page 30 — Low Attendance & Shortage List
 // ---------------------------------------------------------------------------
+
+const LEAVE_MODES = {
+  COUNT_AS_ABSENT: 'Leave lowers the % (standard): Present ÷ (Present + Absent + Leave)',
+  EXCLUDE_LEAVE: 'Leave not counted: Present ÷ (Present + Absent)',
+  COUNT_AS_PRESENT: 'Leave counted as attended: (Present + Leave) ÷ (Present + Absent + Leave)',
+};
+
+const CONTACT_LABEL = { CONTACTED: 'Contacted', NO_RESPONSE: 'No response', RESOLVED: 'Resolved' };
 
 async function buildLowAttendanceShortage(query = {}, ctx = {}) {
   const sessionCtx = ctx?.sessionCtx || (await resolveSession(query.sessionId));
@@ -464,129 +407,87 @@ async function buildLowAttendanceShortage(query = {}, ctx = {}) {
 
   const parsedThreshold = Number(query.threshold ?? 75);
   const threshold = Number.isFinite(parsedThreshold) ? Math.max(0, Math.min(100, parsedThreshold)) : 75;
-  const leaveMode = ['EXCLUDE_LEAVE', 'COUNT_AS_PRESENT', 'COUNT_AS_ABSENT'].includes(String(query.leaveMode || '').toUpperCase())
-    ? String(query.leaveMode).toUpperCase()
-    : 'EXCLUDE_LEAVE';
+  const requestedMode = String(query.leaveMode || '').toUpperCase();
+  const leaveMode = LEAVE_MODES[requestedMode] ? requestedMode : 'COUNT_AS_ABSENT';
 
-  const students = await fetchActiveStudents(query);
-  const studentIds = students.map(s => s._id);
-  const classIds = [...new Set(students.map(s => s.classId?._id || s.classId).filter(Boolean))];
-
-  const [attRecords, approvedLeaves, { holidayMap, isSkipForStudent }] = await Promise.all([
-    studentIds.length
-      ? Attendance.find({
-          role: 'STUDENT',
-          studentId: { $in: studentIds },
-          date: { $gte: startDate, $lte: endDate },
-        }).lean()
-      : [],
-    studentIds.length
-      ? Leave.find({
-          applicantType: 'STUDENT',
-          studentId: { $in: studentIds },
-          status: { $regex: /^approved$/i },
-          fromDate: { $lte: endDate },
-          toDate: { $gte: startDate },
-        }).lean()
-      : [],
-    loadHolidayAndSkipMaps(startDate, endDate, classIds),
+  const [{ students, records }, cal] = await Promise.all([
+    loadStudentsAndRecords(query, startDate, endDate),
+    loadCalendar(startDate, endDate),
   ]);
+  const recMap = recordsByStudentDate(records);
+  const correctionsPendingCount = records.filter(r => r.correctionPending).length;
 
-  const attByStudentDate = new Map();
-  let correctionsPendingCount = 0;
-
-  attRecords.forEach(r => {
-    if (r.correctionPending) correctionsPendingCount += 1;
-    const sId = extractId(r.studentId);
-    const dStr = normalizeYmd(r.date, '');
-    if (!dStr) return;
-    if (!attByStudentDate.has(sId)) attByStudentDate.set(sId, new Map());
-    attByStudentDate.get(sId).set(dStr, r);
-  });
-
-  const leaveByStudent = new Map();
-  approvedLeaves.forEach(l => {
-    const sId = extractId(l.studentId);
-    if (!leaveByStudent.has(sId)) leaveByStudent.set(sId, new Set());
-    const set = leaveByStudent.get(sId);
-    expandYmdRange(l.fromDate, l.toDate || l.fromDate).forEach(d => {
-      if (d >= startDate && d <= endDate) set.add(d);
-    });
-  });
-
-  let guardianContactsPending = 0;
   const shortageRows = [];
-
   students.forEach(s => {
-    const sId = String(s._id);
-    const sAtt = attByStudentDate.get(sId) || new Map();
-    const sLeaveDates = leaveByStudent.get(sId) || new Set();
-
-    let present = 0;
-    let absent = 0;
-    let leave = 0;
-    let absentWithoutNote = 0;
-
-    sAtt.forEach((rec, dStr) => {
-      if (holidayMap.has(dStr) || isSkipForStudent(s, dStr)) return;
-      const st = String(rec.status || '').toUpperCase();
-      if (st === 'PRESENT' || st === 'LATE' || st === 'HALF_DAY') present += 1;
-      else if (st === 'ABSENT') {
-        absent += 1;
-        if (!String(rec.notes || '').trim()) absentWithoutNote += 1;
-      } else if (st === 'LEAVE') leave += 1;
+    const counted = [];
+    (recMap.get(String(s._id)) || new Map()).forEach((rec, dStr) => {
+      if (cal.offDay(dStr, s.reportClassId, s.reportSectionId)) return; // a holiday beats any marking
+      counted.push(rec.status);
     });
+    const t = tally(counted);
 
-    sLeaveDates.forEach(dStr => {
-      if (!sAtt.has(dStr) && !holidayMap.has(dStr) && !isSkipForStudent(s, dStr)) {
-        leave += 1;
-      }
-    });
-
-    if (absentWithoutNote > 0) guardianContactsPending += 1;
-
-    let effectiveNum = present;
-    let effectiveDenom = present + absent;
-    if (leaveMode === 'COUNT_AS_PRESENT') {
-      effectiveNum = present + leave;
-      effectiveDenom = present + absent + leave;
-    } else if (leaveMode === 'COUNT_AS_ABSENT') {
-      effectiveNum = present;
-      effectiveDenom = present + absent + leave;
-    }
-
-    if (effectiveDenom <= 0) return;
-    const pct = (effectiveNum / effectiveDenom) * 100;
+    const num = leaveMode === 'COUNT_AS_PRESENT' ? t.present + t.leave : t.present;
+    const den = leaveMode === 'EXCLUDE_LEAVE' ? t.present + t.absent : t.present + t.absent + t.leave;
+    if (den <= 0) return;
+    const pct = (num / den) * 100;
     if (pct >= threshold) return;
 
-    const alert =
-      pct < Math.max(0, threshold - 25)
-        ? 'Critical Shortage'
-        : pct < Math.max(0, threshold - 10)
-          ? 'High Risk'
-          : 'Below Threshold';
-
     shortageRows.push({
-      studentName: fullName(s) || 'Student',
+      studentName: [`${s.rollNumber || '—'}${s.movedOut ? ' (moved)' : ''}`, fullName(s) || 'Student'].join('\n'),
+      guardian: [s.fatherOrguardian || s.parentOrGuardianName || '—', s.parentOrGuardianPhone || 'No phone'].join('\n'),
       programName: s.programId?.name || '—',
-      workingDays: effectiveDenom,
-      present,
-      absent,
-      leave,
+      workingDays: den,
+      present: t.present,
+      absent: t.absent,
+      leave: t.leave,
+      shortLeave: t.shortLeave,
       attendancePct: `${pct.toFixed(1)}%`,
-      alert,
+      alert: pct < Math.max(0, threshold - 25) ? 'Critical Shortage' : pct < Math.max(0, threshold - 10) ? 'High Risk' : 'Below Threshold',
+      _tone: 'danger',
       _pct: pct,
+      _studentId: s._id,
+      actionContext: { studentId: String(s._id), attendancePct: Math.round(pct * 10) / 10, status: 'CONTACTED' },
     });
   });
-
   shortageRows.sort((a, b) => a._pct - b._pct);
 
-  const leaveRuleText =
-    leaveMode === 'COUNT_AS_PRESENT'
-      ? 'COUNT_AS_PRESENT: approved leave days count toward both working days and attended days.'
-      : leaveMode === 'COUNT_AS_ABSENT'
-        ? 'COUNT_AS_ABSENT: approved leave days count in working days as missed attendance.'
-        : 'EXCLUDE_LEAVE: approved leave days are excluded from working days denominator (Attendance % = Present / (Present + Absent)).';
+  // Guardian contact log (newest first): the latest one on the row, the full history in the row's dialog
+  const contacts = shortageRows.length
+    ? await GuardianContact.find({ studentId: { $in: shortageRows.map(r => r._studentId) } }).sort({ createdAt: -1 }).lean()
+    : [];
+  const byStudent = new Map();
+  contacts.forEach(c => {
+    const k = String(c.studentId);
+    if (!byStudent.has(k)) byStudent.set(k, []);
+    byStudent.get(k).push(c);
+  });
+  const contactCounts = { none: 0, CONTACTED: 0, NO_RESPONSE: 0, RESOLVED: 0 };
+  shortageRows.forEach(r => {
+    const list = byStudent.get(String(r._studentId)) || [];
+    const last = list[0];
+    contactCounts[last ? last.status : 'none'] += 1;
+    r.lastContact = last
+      ? [CONTACT_LABEL[last.status], `${formatDate(PKT_DATE.format(new Date(last.createdAt)))} ${timePkt(last.createdAt)}`, last.contactedByName || ''].filter(Boolean).join('\n')
+      : 'Not contacted';
+    r.dialog = {
+      title: `Guardian contact log — ${r.studentName.split('\n')[1]}`,
+      columns: [
+        { key: 'when', label: 'When' },
+        { key: 'status', label: 'Status' },
+        { key: 'pct', label: 'Attendance % then', align: 'right' },
+        { key: 'note', label: 'Note' },
+        { key: 'by', label: 'Logged by' },
+      ],
+      rows: list.map(c => ({
+        when: `${formatDate(PKT_DATE.format(new Date(c.createdAt)))} ${timePkt(c.createdAt)}`,
+        status: CONTACT_LABEL[c.status],
+        pct: c.attendancePct === null ? '—' : `${c.attendancePct}%`,
+        note: c.note || '—',
+        by: c.contactedByName || '—',
+      })),
+    };
+    delete r._studentId;
+  });
 
   return {
     selectedFilters: [
@@ -597,24 +498,28 @@ async function buildLowAttendanceShortage(query = {}, ctx = {}) {
     kpis: [
       { label: 'Students below threshold', value: formatNum(shortageRows.length), tone: shortageRows.length > 0 ? 'danger' : 'success' },
       { label: 'Configured threshold', value: `${threshold}%` },
-      { label: 'Guardian contacts pending', value: formatNum(guardianContactsPending), tone: guardianContactsPending > 0 ? 'warning' : 'default' },
+      { label: 'Guardian not contacted', value: formatNum(contactCounts.none), tone: contactCounts.none > 0 ? 'warning' : 'default' },
+      { label: 'Guardian contact results', value: `Contacted = ${contactCounts.CONTACTED}, No response = ${contactCounts.NO_RESPONSE}, Resolved = ${contactCounts.RESOLVED}` },
       { label: 'Attendance corrections pending', value: formatNum(correctionsPendingCount), tone: correctionsPendingCount > 0 ? 'warning' : 'default' },
     ],
     columns: [
-      { key: 'studentName', label: 'Student', align: 'left' },
+      { key: 'studentName', label: 'Student (Roll no. / Name)', align: 'left' },
+      { key: 'guardian', label: 'Guardian / Phone', align: 'left' },
       { key: 'programName', label: 'Program', align: 'left' },
-      { key: 'workingDays', label: 'Working days', align: 'right' },
+      { key: 'workingDays', label: 'Days counted', align: 'right' },
       { key: 'present', label: 'Present', align: 'right' },
       { key: 'absent', label: 'Absent', align: 'right' },
       { key: 'leave', label: 'Leave', align: 'right' },
+      { key: 'shortLeave', label: 'Short leave', align: 'right' },
       { key: 'attendancePct', label: 'Attendance %', align: 'right' },
       { key: 'alert', label: 'Alert', align: 'center' },
+      { key: 'lastContact', label: 'Last guardian contact', align: 'left' },
     ],
     rows: shortageRows,
     totalsRow: null,
     insight: {
       severity: shortageRows.length > 0 ? 'warning' : 'success',
-      message: `Evaluated attendance from ${formatDate(startDate)} to ${formatDate(endDate)} excluding holidays/skips. Rule applied — ${leaveRuleText}`,
+      message: `Evaluated attendance from ${formatDate(startDate)} to ${formatDate(endDate)}; holidays, class holidays, short leave and unmarked days are not counted. Rule applied — ${LEAVE_MODES[leaveMode]}.`,
     },
   };
 }
@@ -877,15 +782,21 @@ async function buildSyllabusCoverage(query = {}, ctx = {}) {
 
 async function correctAttendanceAction(payload = {}, ctx = {}) {
   const reqUser = getReqUser(ctx);
-  const { studentId, newStatus, reason, attendanceId } = payload;
+  const { studentId, newStatus, reason } = payload;
   const targetDate = normalizeYmd(payload.date, '');
   const normalizedStatus = String(newStatus || '').trim().toUpperCase();
-  const allowedStatuses = ['PRESENT', 'ABSENT', 'LATE', 'LEAVE', 'HALF_DAY'];
+  // Same statuses as the marking screen
+  const allowedStatuses = STUDENT_STATUSES;
 
   if (!mongoose.Types.ObjectId.isValid(studentId) || !targetDate || !allowedStatuses.includes(normalizedStatus)) {
     const err = new Error('Valid studentId, date (YYYY-MM-DD), and newStatus are required');
     err.statusCode = 400;
     throw err;
+  }
+
+  // Changing attendance needs the marking permission, not only access to the report
+  if (!reqUser || !(await hasPermission(reqUser, 'Attendance', 'mark', 'update'))) {
+    throw httpError(403, 'You do not have permission to change attendance.');
   }
 
   const student = await Student.findById(studentId).lean();
@@ -895,14 +806,15 @@ async function correctAttendanceAction(payload = {}, ctx = {}) {
     throw err;
   }
 
-  let doc = null;
-  if (attendanceId && mongoose.Types.ObjectId.isValid(attendanceId)) {
-    doc = await Attendance.findById(attendanceId);
-  }
-  if (!doc) {
-    doc = await Attendance.findOne({ studentId, date: targetDate, role: 'STUDENT' });
-  }
+  // One record per student per day: always resolve by student + date, never by a client-sent id
+  let doc = await Attendance.findOne({ studentId, date: targetDate, role: 'STUDENT' });
+  if (doc?.leaveId) throw httpError(409, 'This day comes from an approved leave. Edit or cancel the leave instead.');
+  const off = (await loadCalendar(targetDate, targetDate)).offDay(targetDate, student.classId, student.sectionId);
+  if (off) throw httpError(400, `${targetDate} is a holiday (${off.title}). Attendance is not marked on holidays.`);
 
+  // Who marks it: the user account and, for staff, their staff record (shown as "Marked by")
+  const markerUser = reqUser?.id && mongoose.Types.ObjectId.isValid(reqUser.id) ? await User.findById(reqUser.id).select('name refId').lean() : null;
+  const markedByStaffId = markerUser?.refId || null;
   const previousStatus = doc?.status || 'UNMARKED';
   const auditEntry = {
     previousStatus,
@@ -917,7 +829,8 @@ async function correctAttendanceAction(payload = {}, ctx = {}) {
     doc.status = normalizedStatus;
     doc.correctionPending = parseBooleanFlag(payload.correctionPending, false);
     doc.markedAt = new Date();
-    if (reqUser?.id) doc.markedBy = reqUser.id;
+    doc.markedBy = reqUser?.id || null;
+    doc.markedByStaffId = markedByStaffId;
     if (reason) doc.notes = String(reason).trim();
     doc.correctionAudit = [...(doc.correctionAudit || []), auditEntry];
     await doc.save();
@@ -927,12 +840,13 @@ async function correctAttendanceAction(payload = {}, ctx = {}) {
       studentId: student._id,
       date: targetDate,
       status: normalizedStatus,
-      leaveType: normalizedStatus === 'LEAVE' ? 'CASUAL' : null,
+      leaveType: null,
       classId: payload.classId || student.classId,
       sectionId: payload.sectionId !== undefined ? payload.sectionId : (student.sectionId || null),
-      sessionId: student.sessionId || null,
+      sessionId: await sessionForDate(targetDate),
       notes: String(reason || '').trim(),
       markedBy: reqUser?.id || null,
+      markedByStaffId,
       markedAt: new Date(),
       correctionPending: parseBooleanFlag(payload.correctionPending, false),
       correctionAudit: [auditEntry],
@@ -954,7 +868,30 @@ async function correctAttendanceAction(payload = {}, ctx = {}) {
     status: 'SUCCESS',
   }).catch(() => {});
 
-  return { corrected: true, attendance: doc.toObject() };
+  const warning = await resyncFines([student._id], [targetDate]);
+  return { corrected: true, attendance: doc.toObject(), ...(warning ? { warning } : {}) };
+}
+
+/** Logs one contact with a student's parent / guardian about low attendance (with the time and who logged it). */
+async function logGuardianContactAction(payload = {}, ctx = {}) {
+  const reqUser = getReqUser(ctx);
+  const { studentId } = payload;
+  const status = String(payload.status || '').toUpperCase();
+  if (!mongoose.Types.ObjectId.isValid(studentId)) throw httpError(400, 'Select a student.');
+  if (!CONTACT_LABEL[status]) throw httpError(400, `Status must be one of: ${Object.values(CONTACT_LABEL).join(', ')}.`);
+  const student = await Student.findById(studentId).select('_id').lean();
+  if (!student) throw httpError(404, 'Student not found');
+  const pct = Number(payload.attendancePct);
+  const user = reqUser?.id && mongoose.Types.ObjectId.isValid(reqUser.id) ? await User.findById(reqUser.id).select('name').lean() : null;
+  const doc = await GuardianContact.create({
+    studentId,
+    status,
+    note: String(payload.note || '').trim(),
+    attendancePct: Number.isFinite(pct) ? pct : null,
+    contactedBy: user?._id || null,
+    contactedByName: user?.name || reqUser?.name || '',
+  });
+  return { logged: true, contact: doc.toObject() };
 }
 
 async function upsertSyllabusTopicAction(payload = {}, ctx = {}) {
@@ -1127,7 +1064,7 @@ const CATALOG = [
       {
         name: 'correct-attendance',
         key: 'correct-attendance',
-        label: 'Edit Status',
+        label: 'Mark / Edit',
         scope: 'row',
         fields: [
           {
@@ -1138,9 +1075,8 @@ const CATALOG = [
             options: [
               { value: 'PRESENT', label: 'Present' },
               { value: 'ABSENT', label: 'Absent' },
-              { value: 'LATE', label: 'Late' },
               { value: 'LEAVE', label: 'Leave' },
-              { value: 'HALF_DAY', label: 'Half Day' },
+              { value: 'SHORT_LEAVE', label: 'Short Leave' },
             ],
           },
           { key: 'reason', label: 'Note / Reason', type: 'text', placeholder: 'e.g. Late arrival / Medical note' },
@@ -1148,7 +1084,7 @@ const CATALOG = [
       },
     ],
     filterSchema: [
-      { key: 'asOfDate', label: 'Date', type: 'date', defaultValue: todayYmd() },
+      { key: 'asOfDate', label: 'Date', type: 'date', defaultValue: 'today' },
       { key: 'programId', label: 'Program', type: 'select', optionsSource: 'programs' },
       { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
       { key: 'sectionId', label: 'Section', type: 'select', optionsSource: 'sections' },
@@ -1160,9 +1096,10 @@ const CATALOG = [
           { value: 'ALL', label: 'All' },
           { value: 'PRESENT', label: 'Present' },
           { value: 'ABSENT', label: 'Absent' },
-          { value: 'LATE', label: 'Late' },
           { value: 'LEAVE', label: 'Leave' },
-          { value: 'UNMARKED', label: 'Unmarked' },
+          { value: 'SHORT_LEAVE', label: 'Short Leave' },
+          { value: 'UNMARKED', label: 'Not marked' },
+          { value: 'HOLIDAY', label: 'Holiday' },
         ],
       },
     ],
@@ -1178,7 +1115,26 @@ const CATALOG = [
     title: 'Monthly Student Attendance Register',
     purpose: 'Full month day-by-day attendance grid showing working days, holidays, skips, and student attendance rates.',
     filterSchema: [
-      { key: 'month', label: 'Month', type: 'month', defaultValue: todayYmd().slice(0, 7) },
+      { key: 'sessionId', label: 'Academic Session', type: 'select', optionsSource: 'sessions' },
+      { key: 'month', label: 'Month', type: 'month', defaultValue: 'this-month' },
+      { key: 'programId', label: 'Program', type: 'select', optionsSource: 'programs' },
+      { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
+      { key: 'sectionId', label: 'Section', type: 'select', optionsSource: 'sections' },
+      { key: 'belowPct', label: 'Attendance below (%)', type: 'number', placeholder: 'e.g. 30' },
+    ],
+  },
+  {
+    key: 'attendance-institute-yearly',
+    pageNumber: 52,
+    module: 'Attendance',
+    category: 'Attendance',
+    categoryKey: 'attendance',
+    rbacModule: 'Attendance',
+    rbacSubModule: 'reports',
+    title: 'Institute-wide Yearly Attendance',
+    purpose: 'Every student with their attendance counts for each month of the year (January to December).',
+    filterSchema: [
+      { key: 'year', label: 'Year', type: 'number', defaultValue: 'this-year', placeholder: 'e.g. 2026' },
       { key: 'programId', label: 'Program', type: 'select', optionsSource: 'programs' },
       { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
       { key: 'sectionId', label: 'Section', type: 'select', optionsSource: 'sections' },
@@ -1194,8 +1150,30 @@ const CATALOG = [
     rbacSubModule: 'most-absent',
     title: 'Low Attendance & Shortage List',
     purpose: 'Identify students falling below minimum attendance thresholds under configurable approved-leave rules.',
+    inlineActions: [
+      {
+        name: 'log-guardian-contact',
+        key: 'log-guardian-contact',
+        label: 'Log guardian contact',
+        scope: 'row',
+        fields: [
+          {
+            key: 'status',
+            label: 'Result',
+            type: 'select',
+            defaultValue: 'CONTACTED',
+            options: [
+              { value: 'CONTACTED', label: 'Contacted' },
+              { value: 'NO_RESPONSE', label: 'No response' },
+              { value: 'RESOLVED', label: 'Resolved' },
+            ],
+          },
+          { key: 'note', label: 'Note', type: 'text', placeholder: 'e.g. Spoke to father, will attend from Monday' },
+        ],
+      },
+    ],
     filterSchema: [
-      { key: 'asOfDate', label: 'As of Date', type: 'date', defaultValue: todayYmd() },
+      { key: 'asOfDate', label: 'As of Date', type: 'date', defaultValue: 'today' },
       { key: 'programId', label: 'Program', type: 'select', optionsSource: 'programs' },
       { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
       { key: 'threshold', label: 'Threshold (%)', type: 'number', defaultValue: 75 },
@@ -1203,11 +1181,11 @@ const CATALOG = [
         key: 'leaveMode',
         label: 'Leave Rule',
         type: 'select',
-        defaultValue: 'EXCLUDE_LEAVE',
+        defaultValue: 'COUNT_AS_ABSENT',
         options: [
-          { value: 'EXCLUDE_LEAVE', label: 'Exclude Leave' },
-          { value: 'COUNT_AS_PRESENT', label: 'Count Leave as Present' },
-          { value: 'COUNT_AS_ABSENT', label: 'Count Leave as Absent' },
+          { value: 'COUNT_AS_ABSENT', label: 'Leave lowers % (standard)' },
+          { value: 'EXCLUDE_LEAVE', label: 'Leave not counted' },
+          { value: 'COUNT_AS_PRESENT', label: 'Leave counted as attended' },
         ],
       },
     ],
@@ -1304,11 +1282,13 @@ const HANDLERS = {
   'attendance-daily-student': buildDailyStudentAttendance,
   'attendance-monthly-register': buildMonthlyRegister,
   'attendance-low-shortage': buildLowAttendanceShortage,
+  'attendance-institute-yearly': buildInstituteYearlyAttendance,
   'academics-syllabus-coverage': buildSyllabusCoverage,
 };
 
 const ACTIONS = {
   'correct-attendance': correctAttendanceAction,
+  'log-guardian-contact': logGuardianContactAction,
   'upsert-syllabus-topic': upsertSyllabusTopicAction,
   'toggle-topic-status': toggleTopicStatusAction,
 };

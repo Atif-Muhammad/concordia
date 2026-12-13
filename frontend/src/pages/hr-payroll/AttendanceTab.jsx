@@ -52,19 +52,20 @@ import {
   deleteStaffAttendanceRecord,
   getHolidays,
 } from "@/services/api";
+import { STATUS, STATUS_LABEL } from "@/lib/attendanceStatus";
 
 const ATTENDANCE_EDIT_WINDOW_MS = 48 * 60 * 60 * 1000;
 
 export const getLeaveInfo = (leaveType) => {
-  const t = String(leaveType || "CASUAL").toUpperCase();
-  if (t === "SICK" || t === "SK") {
+  const t = leaveType || "CASUAL";
+  if (t === "SICK") {
     return {
       code: "SK",
       label: "Sick Leave",
       badgeClass: "bg-orange-100 text-orange-800 border-orange-300 dark:bg-orange-950 dark:text-orange-200",
     };
   }
-  if (t === "ANNUAL" || t === "AL") {
+  if (t === "ANNUAL") {
     return {
       code: "AL",
       label: "Annual Leave",
@@ -103,7 +104,7 @@ export const AttendanceTab = () => {
   const [staffAttendanceChanges, setStaffAttendanceChanges] = useState({});
   const [leaveTypePopover, setLeaveTypePopover] = useState({
     staffId: null,
-    leaveType: "casual",
+    leaveType: "CASUAL",
   });
   const [presentPopover, setPresentPopover] = useState({
     staffId: null,
@@ -209,7 +210,7 @@ export const AttendanceTab = () => {
     }
     const changed = staffAttendanceChanges[staffIdStr];
     const changedStatus = typeof changed === "string" ? changed : changed?.status;
-    const dbStatus = String(row?.status || "").toLowerCase();
+    const dbStatus = row?.status || "";
     const currentStatus = changedStatus || dbStatus;
 
     if (currentStatus === status) {
@@ -264,15 +265,15 @@ export const AttendanceTab = () => {
         ...prev,
         [staffIdStr]: {
           status,
-          leaveType: status === "leave" ? prevLeaveType || row?.leaveType || "casual" : undefined,
+          leaveType: status === STATUS.LEAVE ? prevLeaveType || row?.leaveType || "CASUAL" : undefined,
           checkInTime:
-            status === "present"
+            status === STATUS.PRESENT
               ? prevCheckIn || row?.checkInTime || new Date().toTimeString().slice(0, 5)
-              : status === "half_day"
+              : status === STATUS.HALF_DAY
               ? prevCheckIn || row?.checkInTime || "08:30"
               : undefined,
           checkOutTime:
-            status === "half_day"
+            status === STATUS.HALF_DAY
               ? prevCheckOut || row?.checkOutTime || "12:30"
               : undefined,
         },
@@ -307,7 +308,7 @@ export const AttendanceTab = () => {
     setStaffAttendanceChanges((prev) => ({
       ...prev,
       [sid]: {
-        status: "present",
+        status: STATUS.PRESENT,
         checkInTime: presentPopover.checkInTime || new Date().toTimeString().slice(0, 5),
       },
     }));
@@ -347,7 +348,7 @@ export const AttendanceTab = () => {
     setStaffAttendanceChanges((prev) => ({
       ...prev,
       [sid]: {
-        status: "half_day",
+        status: STATUS.HALF_DAY,
         checkInTime: halfDayPopover.checkInTime || "08:30",
         checkOutTime: halfDayPopover.checkOutTime || "12:30",
       },
@@ -361,7 +362,7 @@ export const AttendanceTab = () => {
     const changed = staffAttendanceChanges[sid];
     const currentLeaveType =
       (typeof changed === "object" && changed !== null ? changed.leaveType : undefined) ||
-      String(row.leaveType || "CASUAL").toLowerCase();
+      row.leaveType || "CASUAL";
     setLeaveTypePopover({
       staffId: sid,
       leaveType: currentLeaveType,
@@ -371,7 +372,7 @@ export const AttendanceTab = () => {
   const closeLeaveTypePicker = () => {
     setLeaveTypePopover({
       staffId: null,
-      leaveType: "casual",
+      leaveType: "CASUAL",
     });
   };
 
@@ -381,8 +382,8 @@ export const AttendanceTab = () => {
     setStaffAttendanceChanges((prev) => ({
       ...prev,
       [sid]: {
-        status: "leave",
-        leaveType: leaveTypePopover.leaveType || "casual",
+        status: STATUS.LEAVE,
+        leaveType: leaveTypePopover.leaveType || "CASUAL",
       },
     }));
     closeLeaveTypePicker();
@@ -412,7 +413,7 @@ export const AttendanceTab = () => {
           typeof changed === "object" && changed !== null ? changed.checkOutTime : undefined;
 
         // Save status: changed status takes precedence, otherwise existing row status
-        const effectiveStatus = (changedStatus || row.status || "").toLowerCase();
+        const effectiveStatus = changedStatus || row.status || "";
         if (!effectiveStatus || effectiveStatus === "null" || effectiveStatus === "undefined") {
           return null;
         }
@@ -420,25 +421,25 @@ export const AttendanceTab = () => {
         const effectiveLeaveType =
           changedLeaveType ||
           row.leaveType ||
-          (effectiveStatus === "leave" ? "CASUAL" : undefined);
+          (effectiveStatus === STATUS.LEAVE ? "CASUAL" : undefined);
 
         const effectiveCheckInTime =
           changedCheckInTime !== undefined
             ? changedCheckInTime
-            : (effectiveStatus === "present" || effectiveStatus === "half_day" ? (row.checkInTime || "") : "");
+            : (effectiveStatus === STATUS.PRESENT || effectiveStatus === STATUS.HALF_DAY ? (row.checkInTime || "") : "");
 
         const effectiveCheckOutTime =
           changedCheckOutTime !== undefined
             ? changedCheckOutTime
-            : (effectiveStatus === "half_day" ? (row.checkOutTime || "") : "");
+            : (effectiveStatus === STATUS.HALF_DAY ? (row.checkOutTime || "") : "");
 
         return {
           staffId,
           date: staffAttendanceDate,
-          status: effectiveStatus.toUpperCase(),
+          status: effectiveStatus,
           leaveType:
-            effectiveStatus === "leave"
-              ? String(effectiveLeaveType || "CASUAL").toUpperCase()
+            effectiveStatus === STATUS.LEAVE
+              ? effectiveLeaveType || "CASUAL"
               : undefined,
           checkInTime: effectiveCheckInTime,
           checkOutTime: effectiveCheckOutTime,
@@ -496,15 +497,15 @@ export const AttendanceTab = () => {
       if (sid && !isStaffAttendanceLocked(row)) {
         next[sid] = {
           status,
-          leaveType: status === "leave" ? row.leaveType || "casual" : undefined,
+          leaveType: status === STATUS.LEAVE ? row.leaveType || "CASUAL" : undefined,
           checkInTime:
-            status === "present"
+            status === STATUS.PRESENT
               ? row.checkInTime || currentTime
-              : status === "half_day"
+              : status === STATUS.HALF_DAY
               ? row.checkInTime || "08:30"
               : undefined,
           checkOutTime:
-            status === "half_day"
+            status === STATUS.HALF_DAY
               ? row.checkOutTime || "12:30"
               : undefined,
         };
@@ -591,7 +592,7 @@ export const AttendanceTab = () => {
                 size="sm"
                 variant="outline"
                 className="h-8 sm:h-9 px-2 sm:px-3 text-xs"
-                onClick={() => handleMarkAllStaff("present")}
+                onClick={() => handleMarkAllStaff(STATUS.PRESENT)}
                 disabled={!staffAttendanceRows.length || isHolidayDate}
               >
                 Mark All Present
@@ -600,7 +601,7 @@ export const AttendanceTab = () => {
                 size="sm"
                 variant="outline"
                 className="h-8 sm:h-9 px-2 sm:px-3 text-xs"
-                onClick={() => handleMarkAllStaff("absent")}
+                onClick={() => handleMarkAllStaff(STATUS.ABSENT)}
                 disabled={!staffAttendanceRows.length || isHolidayDate}
               >
                 Mark All Absent
@@ -609,7 +610,7 @@ export const AttendanceTab = () => {
                 size="sm"
                 variant="outline"
                 className="h-8 sm:h-9 px-2 sm:px-3 text-xs"
-                onClick={() => handleMarkAllStaff("leave")}
+                onClick={() => handleMarkAllStaff(STATUS.LEAVE)}
                 disabled={!staffAttendanceRows.length || isHolidayDate}
               >
                 Mark All Leave
@@ -657,11 +658,11 @@ export const AttendanceTab = () => {
                   const changed = staffAttendanceChanges[sid];
                   const currentStatus =
                     (typeof changed === "string" ? changed : changed?.status) ||
-                    row.status?.toLowerCase();
+                    row.status;
                   const currentLeaveType =
                     (typeof changed === "object" && changed !== null
                       ? changed.leaveType
-                      : undefined) || String(row.leaveType || "CASUAL").toLowerCase();
+                      : undefined) || row.leaveType || "CASUAL";
                   const effectiveCheckInTime =
                     (typeof changed === "object" && changed !== null ? changed.checkInTime : undefined) !== undefined
                       ? changed.checkInTime
@@ -739,34 +740,34 @@ export const AttendanceTab = () => {
                       </TableCell>
                       <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          {currentStatus === "leave" ? (
+                          {currentStatus === STATUS.LEAVE ? (
                             <Badge
                               variant="outline"
                               className={`font-medium ${leaveInfo.badgeClass}`}
                             >
                               {leaveInfo.code} · {leaveInfo.label}
                             </Badge>
-                          ) : currentStatus === "hd" || currentStatus === "holiday" ? (
+                          ) : currentStatus === STATUS.HOLIDAY ? (
                             <Badge
                               variant="outline"
                               className="font-medium bg-purple-100 text-purple-800 border-purple-300 dark:bg-purple-950 dark:text-purple-200"
                             >
-                              HD · Holiday
+                              Holiday
                             </Badge>
                           ) : currentStatus ? (
                             <>
                               <Badge
                                 variant={
-                                  currentStatus === "present"
+                                  currentStatus === STATUS.PRESENT
                                     ? "default"
-                                    : currentStatus === "absent"
+                                    : currentStatus === STATUS.ABSENT
                                     ? "destructive"
                                     : "secondary"
                                 }
                               >
-                                {currentStatus === "half_day" ? "HALF DAY" : currentStatus.replace("_", " ").toUpperCase()}
+                                {(STATUS_LABEL[currentStatus] || currentStatus).toUpperCase()}
                               </Badge>
-                              {currentStatus === "present" && effectiveCheckInTime && (
+                              {currentStatus === STATUS.PRESENT && effectiveCheckInTime && (
                                 <Tooltip>
                                   <TooltipTrigger asChild>
                                     <Badge
@@ -782,7 +783,7 @@ export const AttendanceTab = () => {
                                   </TooltipContent>
                                 </Tooltip>
                               )}
-                              {currentStatus === "half_day" && (
+                              {currentStatus === STATUS.HALF_DAY && (
                                 <Tooltip>
                                   <TooltipTrigger asChild>
                                     <Badge
@@ -798,7 +799,7 @@ export const AttendanceTab = () => {
                                   </TooltipContent>
                                 </Tooltip>
                               )}
-                              {currentStatus === "absent" && (
+                              {currentStatus === STATUS.ABSENT && (
                                 <Badge
                                   variant="outline"
                                   className="text-[10px] text-rose-600 border-rose-200 bg-rose-50 dark:bg-rose-950/40 dark:text-rose-300 font-normal"
@@ -859,12 +860,12 @@ export const AttendanceTab = () => {
                           </Tooltip>
                         ) : !canEditAttendance ? (
                           <div className="flex items-center gap-1">
-                            {currentStatus === "present" && (
+                            {currentStatus === STATUS.PRESENT && (
                               <Badge variant="outline" className="bg-green-50 text-green-700 border-green-200 font-semibold">
                                 Present {row.checkInTime ? `(${formatTime12h(row.checkInTime)})` : ""}
                               </Badge>
                             )}
-                            {currentStatus === "absent" && (
+                            {currentStatus === STATUS.ABSENT && (
                               <Badge variant="destructive">Absent</Badge>
                             )}
                             {currentStatus === "halfday" && (
@@ -872,7 +873,7 @@ export const AttendanceTab = () => {
                                 Half Day
                               </Badge>
                             )}
-                            {currentStatus === "leave" && (
+                            {currentStatus === STATUS.LEAVE && (
                               <Badge variant="outline" className={`font-semibold ${leaveInfo.badgeClass}`}>
                                 {leaveInfo.code} ({leaveInfo.label})
                               </Badge>
@@ -898,12 +899,12 @@ export const AttendanceTab = () => {
                                   <PopoverTrigger asChild>
                                     <Button
                                       size="sm"
-                                      variant={currentStatus === "present" ? "default" : "outline"}
+                                      variant={currentStatus === STATUS.PRESENT ? "default" : "outline"}
                                       disabled={isLocked}
                                       onClick={(event) => {
-                                        if (currentStatus === "present") {
+                                        if (currentStatus === STATUS.PRESENT) {
                                           event.preventDefault();
-                                          setStaffAttendanceStatus(sid, "present");
+                                          setStaffAttendanceStatus(sid, STATUS.PRESENT);
                                         }
                                       }}
                                     >
@@ -914,7 +915,7 @@ export const AttendanceTab = () => {
                                 <TooltipContent>
                                   {isLocked
                                     ? "Locked - 48h window has passed"
-                                    : currentStatus === "present"
+                                    : currentStatus === STATUS.PRESENT
                                     ? "Click to remove Present status"
                                     : "Mark Present (Set Check-in Time)"}
                                 </TooltipContent>
@@ -983,10 +984,10 @@ export const AttendanceTab = () => {
                               <TooltipTrigger asChild>
                                 <Button
                                   size="sm"
-                                  variant={currentStatus === "absent" ? "destructive" : "outline"}
+                                  variant={currentStatus === STATUS.ABSENT ? "destructive" : "outline"}
                                   disabled={isLocked}
                                   onClick={() =>
-                                    setStaffAttendanceStatus(sid, "absent")
+                                    setStaffAttendanceStatus(sid, STATUS.ABSENT)
                                   }
                                 >
                                   <XCircle className="w-4 h-4" />
@@ -1011,12 +1012,12 @@ export const AttendanceTab = () => {
                                   <PopoverTrigger asChild>
                                     <Button
                                       size="sm"
-                                      variant={currentStatus === "leave" ? "secondary" : "outline"}
+                                      variant={currentStatus === STATUS.LEAVE ? "secondary" : "outline"}
                                       disabled={isLocked}
                                       onClick={(event) => {
-                                        if (currentStatus === "leave") {
+                                        if (currentStatus === STATUS.LEAVE) {
                                           event.preventDefault();
-                                          setStaffAttendanceStatus(sid, "leave");
+                                          setStaffAttendanceStatus(sid, STATUS.LEAVE);
                                         }
                                       }}
                                     >
@@ -1048,9 +1049,9 @@ export const AttendanceTab = () => {
                                     <SelectValue />
                                   </SelectTrigger>
                                   <SelectContent>
-                                    <SelectItem value="casual">CL · Casual Leave</SelectItem>
-                                    <SelectItem value="sick">SK · Sick Leave</SelectItem>
-                                    <SelectItem value="annual">AL · Annual Leave</SelectItem>
+                                    <SelectItem value="CASUAL">CL · Casual Leave</SelectItem>
+                                    <SelectItem value="SICK">SK · Sick Leave</SelectItem>
+                                    <SelectItem value="ANNUAL">AL · Annual Leave</SelectItem>
                                   </SelectContent>
                                 </Select>
                                 <div className="flex justify-end gap-2">
@@ -1082,12 +1083,12 @@ export const AttendanceTab = () => {
                                   <PopoverTrigger asChild>
                                     <Button
                                       size="sm"
-                                      variant={currentStatus === "half_day" ? "secondary" : "outline"}
+                                      variant={currentStatus === STATUS.HALF_DAY ? "secondary" : "outline"}
                                       disabled={isLocked}
                                       onClick={(event) => {
-                                        if (currentStatus === "half_day") {
+                                        if (currentStatus === STATUS.HALF_DAY) {
                                           event.preventDefault();
-                                          setStaffAttendanceStatus(sid, "half_day");
+                                          setStaffAttendanceStatus(sid, STATUS.HALF_DAY);
                                         }
                                       }}
                                     >
@@ -1098,7 +1099,7 @@ export const AttendanceTab = () => {
                                 <TooltipContent>
                                   {isLocked
                                     ? "Locked - 48h window has passed"
-                                    : currentStatus === "half_day"
+                                    : currentStatus === STATUS.HALF_DAY
                                     ? "Click to remove Half Day status"
                                     : "Mark Half Day (Set In & Out Times)"}
                                 </TooltipContent>
@@ -1195,7 +1196,7 @@ export const AttendanceTab = () => {
                                 </div>
                               </PopoverContent>
                             </Popover>
-                            {currentStatus === "leave" && (
+                            {currentStatus === STATUS.LEAVE && (
                               <Badge
                                 variant="outline"
                                 className={`font-semibold ${leaveInfo.badgeClass}`}
@@ -1203,7 +1204,7 @@ export const AttendanceTab = () => {
                                 {leaveInfo.code} ({leaveInfo.label})
                               </Badge>
                             )}
-                            {currentStatus === "leave" && !!row.leaveReason && (
+                            {currentStatus === STATUS.LEAVE && !!row.leaveReason && (
                               <Tooltip>
                                 <TooltipTrigger asChild>
                                   <Info className="w-3.5 h-3.5 text-muted-foreground cursor-help" />

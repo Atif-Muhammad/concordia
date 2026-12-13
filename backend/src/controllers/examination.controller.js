@@ -50,7 +50,7 @@ class ExaminationController {
   // Marks
   async getMarks(req, res, next) {
     try {
-      const marks = await examinationService.getMarks(req.query);
+      const marks = await examinationService.getMarks(req.query, req.teacherScope);
       res.json(marks);
     } catch (err) {
       next(err);
@@ -59,7 +59,7 @@ class ExaminationController {
 
   async createMarks(req, res, next) {
     try {
-      const marks = await examinationService.createMarks(req.body, req.user);
+      const marks = await examinationService.createMarks(req.body, req.user, req.teacherScope);
       res.status(201).json(marks);
     } catch (err) {
       next(err);
@@ -70,7 +70,7 @@ class ExaminationController {
     try {
       const payload = req.body?.records || req.body?.marks || req.body;
       const studentRemarks = req.body?.studentRemarks || req.body?.remarks || null;
-      const result = await examinationService.bulkCreateMarks(payload, studentRemarks, req.user);
+      const result = await examinationService.bulkCreateMarks(payload, studentRemarks, req.user, req.teacherScope);
       res.json(result);
     } catch (err) {
       next(err);
@@ -79,7 +79,7 @@ class ExaminationController {
 
   async updateMarks(req, res, next) {
     try {
-      const marks = await examinationService.updateMarks(req.params.id, req.body, req.user);
+      const marks = await examinationService.updateMarks(req.params.id, req.body, req.user, req.teacherScope);
       res.json(marks);
     } catch (err) {
       next(err);
@@ -89,7 +89,7 @@ class ExaminationController {
   async deleteMarks(req, res, next) {
     try {
       const id = req.params.id || req.query.id;
-      await examinationService.deleteMarks(id, req.user);
+      await examinationService.deleteMarks(id, req.user, req.teacherScope);
       res.json({ message: 'Marks deleted' });
     } catch (err) {
       next(err);

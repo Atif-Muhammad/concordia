@@ -11,8 +11,6 @@ router.delete('/remove', authMiddleware, teacherController.deleteTeacher);
 router.get('/subjects', optionalAuth, teacherController.getSubjects);
 router.get('/subjects/by-class', optionalAuth, teacherController.getSubjects);
 router.get('/get/classes', authMiddleware, teacherController.getClasses);
-router.get('/get/class/students/attendance', teacherController.getClassStudentsAttendance);
-router.patch('/update/class/students/attendance', authMiddleware, teacherController.updateClassStudentsAttendance);
 
 // Leaves
 router.get('/my-leaves', authMiddleware, teacherController.getMyLeaves);

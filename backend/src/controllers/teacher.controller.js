@@ -129,44 +129,6 @@ class TeacherController {
     }
   }
 
-  async getClassStudentsAttendance(req, res, next) {
-    try {
-      let { classId, sectionId, subjectId, date, id, fetchFor, sessionId } = req.query;
-      if (!classId && id) {
-        if (fetchFor === 'section') {
-          sectionId = id;
-          const { Section } = require('../models');
-          const sec = await Section.findById(id).lean();
-          if (sec) classId = sec.classId;
-        } else {
-          classId = id;
-        }
-      }
-      const cleanSubjectId = (subjectId && subjectId !== 'undefined' && subjectId !== 'null' && subjectId !== 'all') ? subjectId : undefined;
-      const cleanSectionId = (sectionId && sectionId !== 'undefined' && sectionId !== 'null' && sectionId !== 'all') ? sectionId : undefined;
-      const cleanSessionId = (sessionId && sessionId !== 'undefined' && sessionId !== 'null' && sessionId !== 'all') ? sessionId : undefined;
-      const records = await teacherService.getClassStudentsAttendance({
-        classId,
-        sectionId: cleanSectionId,
-        subjectId: cleanSubjectId,
-        date,
-        sessionId: cleanSessionId,
-      });
-      res.json(records);
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  async updateClassStudentsAttendance(req, res, next) {
-    try {
-      const result = await teacherService.updateClassStudentsAttendance(req.body, req.user);
-      res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  }
-
   // --- Leaves ---
   async getMyLeaves(req, res, next) {
     try {

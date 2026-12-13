@@ -306,39 +306,17 @@ class AcademicsController {
     }
   }
 
-  async createTCM(req, res, next) {
+  async getClassTeachers(req, res, next) {
     try {
-      const mapping = await academicsService.bulkAssignTeacherToClassSubjects(req.body);
-      res.status(201).json(mapping);
+      res.json(await academicsService.getClassTeachers(req.query));
     } catch (err) {
       next(err);
     }
   }
 
-  async updateTCM(req, res, next) {
+  async saveClassTeachers(req, res, next) {
     try {
-      const id = req.query.tcmID || req.query.id || req.params.id || req.body.id;
-      const mapping = await academicsService.updateTeacherClassMapping(id, req.body);
-      res.json(mapping);
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  async deleteTCM(req, res, next) {
-    try {
-      const id = req.query.tcmID || req.query.id || req.params.id;
-      await academicsService.deleteTeacherClassMapping(id);
-      res.json({ message: 'Teacher-class mapping deleted' });
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  async bulkAssignTeacherToClassSubjects(req, res, next) {
-    try {
-      const result = await academicsService.bulkAssignTeacherToClassSubjects(req.body);
-      res.json(result);
+      res.json(await academicsService.saveClassTeachers(req.body));
     } catch (err) {
       next(err);
     }
@@ -349,35 +327,6 @@ class AcademicsController {
     try {
       const mappings = await academicsService.getTeacherMappings(req.query.sessionId);
       res.json(mappings);
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  async createTSM(req, res, next) {
-    try {
-      const mapping = await academicsService.createTeacherMapping(req.body);
-      res.status(201).json(mapping);
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  async updateTSM(req, res, next) {
-    try {
-      const id = req.query.tsmID || req.query.tcmID || req.query.id || req.params.id;
-      const mapping = await academicsService.updateTeacherMapping(id, req.body);
-      res.json(mapping);
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  async deleteTSM(req, res, next) {
-    try {
-      const id = req.query.tsmID || req.query.tcmID || req.query.id || req.params.id;
-      await academicsService.deleteTeacherMapping(id);
-      res.json({ message: 'Teacher mapping deleted' });
     } catch (err) {
       next(err);
     }

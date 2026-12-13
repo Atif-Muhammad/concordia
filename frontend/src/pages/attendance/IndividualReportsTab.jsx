@@ -40,6 +40,7 @@ import {
   getAcademicSessions,
 } from "../../../config/apis";
 import { openManagedPrintWindow } from "@/lib/managedPrint";
+import { classify, formatRate, STATUS_LABEL } from "@/lib/attendanceStatus";
 
 const toLocalDateKey = (d) => {
   const year = d.getFullYear();
@@ -221,7 +222,16 @@ export default function IndividualReportsTab({
     let s = new Date();
     let e = new Date();
 
-    if (preset === "this_month") {
+    if (preset === "from_start") {
+      // From the student's first day: the admission date, or the session start if admitted before it began
+      const firstDay = studentReport?.firstDay;
+      if (!firstDay) {
+        toast({ title: "Select a student first", description: "The start is the student's admission date (or their session start)." });
+        return;
+      }
+      const [y, m, d] = firstDay.split("-").map(Number);
+      s = new Date(y, m - 1, d);
+    } else if (preset === "this_month") {
       s = new Date(today.getFullYear(), today.getMonth(), 1);
       e = new Date(today.getFullYear(), today.getMonth() + 1, 0);
     } else if (preset === "last_month") {
@@ -327,16 +337,7 @@ export default function IndividualReportsTab({
     const markedDates = new Set();
 
     attendanceList.forEach((item) => {
-      const st = String(item.status || "").toLowerCase();
-      if (
-        st === "present" ||
-        st === "absent" ||
-        st === "leave" ||
-        st === "short_leave" ||
-        st === "half_day" ||
-        st === "hd" ||
-        st === "late"
-      ) {
+      if (classify(item.status) && classify(item.status) !== "off") {
         const k = typeof item.date === "string" ? item.date.slice(0, 10) : toLocalDateKey(new Date(item.date));
         if (k >= startDate && k <= endDate) {
           markedDates.add(k);
@@ -347,32 +348,27 @@ export default function IndividualReportsTab({
     return Array.from(markedDates).sort();
   }, [attendanceList, startDate, endDate]);
 
-  // Overall Statistics Calculation
+  // Counts from the server (utils/attendanceStatus.js rules): % = Present ÷ (Present + Absent + Leave)
   const stats = useMemo(() => {
-    if (!startDate || !endDate) {
-      return { totalDays: 0, presentCount: 0, absentCount: 0, leaveCount: 0, holidayCount: 0, totalClasses: 0, effectiveClasses: 0, percentage: 0 };
-    }
+    const st = studentReport?.stats || {};
+    const presentCount = st.present || 0;
+    const absentCount = st.absent || 0;
+    const leaveCount = st.leave || 0;
+    return {
+      totalDays: dateList.length,
+      presentCount,
+      absentCount,
+      leaveCount,
+      shortLeaveCount: st.shortLeave || 0,
+      holidayCount: st.holiday || 0,
+      notMarkedCount: st.notMarked || 0,
+      effectiveClasses: presentCount + absentCount + leaveCount,
+      percentage: st.attendanceRate ?? null,
+    };
+  }, [studentReport, dateList]);
 
-    let presentCount = 0;
-    let absentCount = 0;
-    let leaveCount = 0;
-    let holidayCount = 0;
-
-    attendanceList.forEach((item) => {
-      const st = String(item.status || "").toLowerCase();
-      if (st === "present" || st === "short_leave" || st === "half_day" || st === "hd" || st === "late") presentCount++;
-      else if (st === "absent") absentCount++;
-      else if (st === "leave") leaveCount++;
-      else if (st === "holiday") holidayCount++;
-    });
-
-    const totalDays = dateList.length;
-    const totalClasses = presentCount + absentCount + leaveCount + holidayCount;
-    const effectiveClasses = presentCount + absentCount + leaveCount;
-    const percentage = effectiveClasses > 0 ? Number(((presentCount / effectiveClasses) * 100).toFixed(1)) : 0;
-
-    return { totalDays, presentCount, absentCount, leaveCount, holidayCount, totalClasses, effectiveClasses, percentage };
-  }, [attendanceList, startDate, endDate, dateList]);
+  const badgeKind = (item) => (item.isHoliday ? "off" : classify(item.status));
+  const statusLabel = (item) => (item.isHoliday ? "Holiday" : STATUS_LABEL[item.status] || "—");
 
   // Sorted daily attendance records for the detailed log table (ascending chronological order)
   const sortedDailyAttendance = useMemo(() => {
@@ -510,8 +506,8 @@ export default function IndividualReportsTab({
 
           <div class="form-row summary-row">
             <div class="form-field">
-              <span class="field-label">Total Classes:</span>
-              <span class="field-line" style="font-weight: 700;">${stats.totalClasses}</span>
+              <span class="field-label">Days counted:</span>
+              <span class="field-line" style="font-weight: 700;">${stats.effectiveClasses}</span>
             </div>
             <div class="form-field">
               <span class="field-label">Present:</span>
@@ -526,12 +522,16 @@ export default function IndividualReportsTab({
               <span class="field-line" style="font-weight: 700; color: #b45309;">${stats.leaveCount}</span>
             </div>
             <div class="form-field">
+              <span class="field-label">Short leave:</span>
+              <span class="field-line" style="font-weight: 700; color: #0284c7;">${stats.shortLeaveCount}</span>
+            </div>
+            <div class="form-field">
               <span class="field-label">Holiday:</span>
               <span class="field-line" style="font-weight: 700; color: #64748b;">${stats.holidayCount}</span>
             </div>
             <div class="form-field">
               <span class="field-label">Attendance Rate:</span>
-              <span class="field-line" style="font-weight: 800; color: #ea580c;">${stats.percentage}%</span>
+              <span class="field-line" style="font-weight: 800; color: #ea580c;">${formatRate(stats.percentage)}</span>
             </div>
           </div>
         </div>
@@ -557,15 +557,9 @@ export default function IndividualReportsTab({
               const dt = new Date(`${typeof item.date === "string" ? item.date.slice(0, 10) : toLocalDateKey(new Date(item.date))}T00:00:00`);
               const dateStr = dt.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
               const dayStr = dt.toLocaleDateString("en-US", { weekday: "long" });
-              const st = String(item.status || "").toLowerCase();
-              const badgeClass = st === "present" || st === "short_leave" || st === "half_day" || st === "hd" || st === "late"
-                ? "badge-p"
-                : st === "absent"
-                ? "badge-a"
-                : st === "leave"
-                ? "badge-l"
-                : "badge-h";
-              const label = (st || "—").toUpperCase();
+              const kind = badgeKind(item);
+              const badgeClass = kind === "present" ? "badge-p" : kind === "absent" ? "badge-a" : kind === "leave" ? "badge-l" : "badge-h";
+              const label = statusLabel(item);
               return `
                 <tr style="background: ${idx % 2 === 0 ? "#ffffff" : "#f8fafc"};">
                   <td style="padding: 3px 8px; border: 1px solid #cbd5e1; font-family: monospace;">${idx + 1}</td>
@@ -749,6 +743,16 @@ export default function IndividualReportsTab({
                             <Button variant="secondary" size="sm" className="text-[11px] h-7" onClick={() => handlePresetRange("last_7_days")}>
                               Last 7 Days
                             </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              className="text-[11px] h-7 col-span-2"
+                              disabled={!studentReport?.firstDay}
+                              title={studentReport?.firstDay ? `From ${studentReport.firstDay} to today` : "Select a student first"}
+                              onClick={() => handlePresetRange("from_start")}
+                            >
+                              From start{studentReport?.firstDay ? ` (${studentReport.firstDay})` : ""}
+                            </Button>
                           </div>
                         </div>
                         <div className="border-t pt-2 space-y-2">
@@ -828,15 +832,15 @@ export default function IndividualReportsTab({
                     <MinusCircle className="w-5 h-5" />
                   </div>
                   <div>
-                    <div className="text-[11px] font-medium text-muted-foreground">Holiday</div>
-                    <div className="text-lg font-extrabold text-foreground leading-tight">{stats.holidayCount}</div>
-                    <div className="text-[10px] text-muted-foreground">Out of {stats.totalDays} Class Days</div>
+                    <div className="text-[11px] font-medium text-muted-foreground">Short leave</div>
+                    <div className="text-lg font-extrabold text-foreground leading-tight">{stats.shortLeaveCount}</div>
+                    <div className="text-[10px] text-muted-foreground">Not in the % · {stats.holidayCount} holiday(s)</div>
                   </div>
                 </div>
 
                 {/* 5. Total Attendance Ring */}
                 <div className="col-span-2 sm:col-span-1 flex items-center gap-3 p-2.5 rounded-lg border border-border/70 bg-muted/20">
-                  <CircularProgressRing percentage={stats.percentage} size={50} strokeWidth={5} />
+                  <CircularProgressRing percentage={stats.percentage ?? 0} size={50} strokeWidth={5} />
                   <div>
                     <div className="text-[11px] font-bold text-foreground leading-tight">Total Attendance</div>
                     <div className="text-[10px] text-muted-foreground">Attendance Rate</div>
@@ -893,38 +897,17 @@ export default function IndividualReportsTab({
                           const dt = new Date(`${typeof item.date === "string" ? item.date.slice(0, 10) : toLocalDateKey(new Date(item.date))}T00:00:00`);
                           const dateStr = dt.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
                           const dayStr = dt.toLocaleDateString("en-US", { weekday: "long" });
-                          const st = String(item.status || "").toLowerCase();
-
-                          let badgeElement = null;
-                          if (st === "present" || st === "short_leave" || st === "half_day" || st === "hd" || st === "late") {
-                            badgeElement = (
-                              <Badge className="bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 border-emerald-200 hover:bg-emerald-100">
-                                Present
-                              </Badge>
-                            );
-                          } else if (st === "absent") {
-                            badgeElement = (
-                              <Badge className="bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300 border-rose-200 hover:bg-rose-100">
-                                Absent
-                              </Badge>
-                            );
-                          } else if (st === "leave") {
-                            badgeElement = (
-                              <Badge className="bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 border-amber-200 hover:bg-amber-100">
-                                Leave
-                              </Badge>
-                            );
-                          } else if (st === "holiday") {
-                            badgeElement = (
-                              <Badge className="bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-300 border-slate-200 hover:bg-slate-100">
-                                Holiday
-                              </Badge>
-                            );
-                          } else {
-                            badgeElement = (
-                              <span className="text-muted-foreground font-mono text-xs">-</span>
-                            );
-                          }
+                          const kind = badgeKind(item);
+                          const badgeTone = {
+                            present: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 border-emerald-200 hover:bg-emerald-100",
+                            absent: "bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300 border-rose-200 hover:bg-rose-100",
+                            leave: "bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 border-amber-200 hover:bg-amber-100",
+                            shortLeave: "bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300 border-sky-200 hover:bg-sky-100",
+                            off: "bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-300 border-slate-200 hover:bg-slate-100",
+                          }[kind];
+                          const badgeElement = badgeTone
+                            ? <Badge className={badgeTone}>{statusLabel(item)}</Badge>
+                            : <span className="text-muted-foreground font-mono text-xs">-</span>;
 
                           return (
                             <tr key={item._id || item.id || idx} className="hover:bg-muted/20 transition-colors">

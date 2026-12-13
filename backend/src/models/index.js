@@ -62,6 +62,7 @@ const {
   WalletTransaction
 } = require('./Wallet');
 const ActivityLog = require('./ActivityLog');
+const GuardianContact = require('./GuardianContact');
 const { SavedReportView, ReportExportLog } = require('./Report');
 const { SyllabusPlan } = require('./AcademicsSyllabus');
 const { StockMovement, PurchaseOrder } = require('./InventoryProcurement');
@@ -71,6 +72,7 @@ const { FeeChallanLine, FeePayment, Counter, ExtraChallanLine, ExtraFeePayment, 
 
 module.exports = {
   ActivityLog,
+  GuardianContact,
   User,
   InstituteSettings,
   Template,

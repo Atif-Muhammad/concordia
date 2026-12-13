@@ -1,8 +1,9 @@
 import React, { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ReportsModeWrapper } from "@/components/reports/ModuleReportsHub";
 import { MODULE_REPORT_LISTS } from "@/components/reports/moduleReportConfigs";
+import ReportEngineView from "@/components/reports/ReportEngineView";
+import { ReportBackButton } from "@/components/reports/ReportCardsMenu";
 import {
   Users,
   Scale,
@@ -17,10 +18,28 @@ import UserContributionReport from "./reports/UserContributionReport";
 import ProfitLossReport from "./reports/ProfitLossReport";
 import AnnualProfitLossReport from "./reports/AnnualProfitLossReport";
 
+// Report templates moved here from Report Centre (its Finance category), shown as cards next to the custom reports
+const TEMPLATE_CARDS = [
+  { key: "finance-income-expense", iconBg: "bg-[#0369a1]", hover: "hover:border-sky-500/80", text: "group-hover:text-sky-700", btn: "hover:bg-sky-50", btnIcon: "text-sky-600" },
+  { key: "finance-cash-bank-book", iconBg: "bg-[#7c3aed]", hover: "hover:border-violet-500/80", text: "group-hover:text-violet-700", btn: "hover:bg-violet-50", btnIcon: "text-violet-600" },
+  { key: "finance-wallet-report", iconBg: "bg-[#0f766e]", hover: "hover:border-teal-500/80", text: "group-hover:text-teal-700", btn: "hover:bg-teal-50", btnIcon: "text-teal-600" },
+].map((card) => ({ ...MODULE_REPORT_LISTS.Finance.find((r) => r.key === card.key), ...card }));
+
 export default function FinanceReportsTab() {
-  const [selectedReport, setSelectedReport] = useState(null); // null = cards menu; "userContribution" | "profitLoss" | "annualProfitLoss"
+  // null = cards menu; "userContribution" | "profitLoss" | "annualProfitLoss" | a template report key
+  const [selectedReport, setSelectedReport] = useState(null);
 
   // 1. Render Specific Report Views
+  const template = TEMPLATE_CARDS.find((t) => t.key === selectedReport);
+  if (template) {
+    return (
+      <div className="space-y-3">
+        <ReportBackButton label="Back to Finance Reports" onClick={() => setSelectedReport(null)} />
+        <ReportEngineView key={template.key} reportKey={template.key} />
+      </div>
+    );
+  }
+
   if (selectedReport === "userContribution") {
     return <UserContributionReport onBack={() => setSelectedReport(null)} />;
   }
@@ -35,7 +54,6 @@ export default function FinanceReportsTab() {
 
   // 2. Default Cards Layout (No heavy queries on mount; high speed & clean UX)
   return (
-    <ReportsModeWrapper reports={MODULE_REPORT_LISTS.Finance}>
     <div className="space-y-6 max-w-full">
       {/* Header Banner */}
       <div className="relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 sm:p-6 shadow-xs">
@@ -55,7 +73,7 @@ export default function FinanceReportsTab() {
 
           <div className="flex items-center gap-2 shrink-0">
             <Badge variant="outline" className="font-mono text-xs bg-white dark:bg-card px-3 py-1 border-[#eae8df]">
-              3 Financial Modules Available
+              {3 + TEMPLATE_CARDS.length} Financial Modules Available
             </Badge>
           </div>
         </div>
@@ -172,8 +190,48 @@ export default function FinanceReportsTab() {
             </Button>
           </div>
         </div>
+
+        {/* CARDS 4+: report templates (from Report Centre) */}
+        {TEMPLATE_CARDS.map((card) => {
+          const Icon = card.icon;
+          return (
+            <div
+              key={card.key}
+              onClick={() => setSelectedReport(card.key)}
+              className={`group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 flex flex-col justify-between shadow-xs ${card.hover} transition-all duration-200 cursor-pointer`}
+            >
+              <div>
+                <div className={`w-11 h-11 rounded-xl ${card.iconBg} flex items-center justify-center text-white shadow-sm shrink-0 mb-4`}>
+                  <Icon className="w-5 h-5 text-white" strokeWidth={2.2} />
+                </div>
+                <h3 className={`font-bold text-base text-[#22211f] dark:text-foreground tracking-tight ${card.text} transition-colors`}>
+                  {card.title}
+                </h3>
+                <p className="mt-2 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed">
+                  {card.description}
+                </p>
+              </div>
+
+              <div className="mt-6 pt-3 border-t border-[#f0eee6] dark:border-border/60">
+                <Button
+                  variant="outline"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedReport(card.key);
+                  }}
+                  className={`w-full justify-between text-xs font-semibold shadow-xs bg-white ${card.btn} text-slate-800 border-slate-200 dark:bg-card dark:text-foreground`}
+                >
+                  <span className="flex items-center gap-2">
+                    <FileSpreadsheet className={`w-4 h-4 ${card.btnIcon}`} />
+                    Open {card.title}
+                  </span>
+                  <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
+                </Button>
+              </div>
+            </div>
+          );
+        })}
       </div>
     </div>
-    </ReportsModeWrapper>
   );
 }

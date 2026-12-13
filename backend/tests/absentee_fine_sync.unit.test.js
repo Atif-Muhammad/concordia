@@ -207,6 +207,12 @@ describe('Absentee Fine Backend Synchronization & Integrity Tests', () => {
       const initialCount = Number(challanBefore.absenteeCount || 0);
       const testDate = '2026-10-03';
       const adminId = new mongoose.Types.ObjectId();
+      const { classId } = await Student.findById(testStudentId).select('classId').lean();
+      // Marking is only allowed within 2 days of the date: pin "today" just after testDate
+      const attendanceClock = require('../src/utils/attendanceWindow').clock;
+      const realToday = attendanceClock.today;
+      attendanceClock.today = () => '2026-10-04';
+      try {
 
       // Check if student was already marked absent on testDate
       const existingAtt = await Attendance.findOne({
@@ -216,6 +222,7 @@ describe('Absentee Fine Backend Synchronization & Integrity Tests', () => {
 
       // 1. Mark absent
       await attendanceService.updateStudentAttendance({
+        classId,
         students: [{ studentId: testStudentId, status: 'ABSENT' }],
         date: testDate
       }, { id: adminId });
@@ -243,6 +250,7 @@ describe('Absentee Fine Backend Synchronization & Integrity Tests', () => {
       // 2. Mark present (or restore)
       if (existingAtt) {
         await attendanceService.updateStudentAttendance({
+          classId,
           students: [{ studentId: testStudentId, status: existingAtt.status }],
           date: testDate
         }, { id: adminId });
@@ -261,6 +269,9 @@ describe('Absentee Fine Backend Synchronization & Integrity Tests', () => {
         initialCount,
         'Absentee count must revert when attendance is reverted'
       );
+      } finally {
+        attendanceClock.today = realToday;
+      }
     });
   });
 

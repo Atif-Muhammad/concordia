@@ -19,8 +19,27 @@ const academicsService = require('./academics.service');
 const {
   ACTIVE_STUDENT_FILTER,
   isStudentActive,
-  getActiveStudentIds,
 } = require('../utils/studentStatus');
+const { attendanceDateError } = require('../utils/attendanceWindow');
+const { canMarkAttendance, forbidden } = require('../utils/teacherScope');
+const { isValidDate, datesBetween, holidayCovers, loadCalendar, loadSessions } = require('./workingDays');
+const { STATUS, STUDENT_STATUSES, STAFF_STATUSES, tally } = require('../utils/attendanceStatus');
+const { loadStudentsAndRecords, placedNames, recordsByStudentDate } = require('./attendanceReportData');
+const studentLeaves = require('./studentLeaves');
+
+const httpError = (status, message) => Object.assign(new Error(message), { status, statusCode: status });
+const sameId = (a, b) => String(a?._id || a) === String(b?._id || b);
+const studentLabel = (st) => `${[st.fName, st.lName].filter(Boolean).join(' ')} (${st.rollNumber || 'no roll'})`;
+// One record per student per day; if old duplicates exist, the latest marking is the one that counts
+const latestByStudent = (records) => {
+  const map = new Map();
+  for (const r of records) {
+    const k = String(r.studentId);
+    const prev = map.get(k);
+    if (!prev || new Date(r.markedAt || 0) > new Date(prev.markedAt || 0)) map.set(k, r);
+  }
+  return map;
+};
 
 const getDateRangeStrings = (startStr, endStr) => {
   const dates = [];
@@ -44,7 +63,11 @@ const getDateRangeStrings = (startStr, endStr) => {
 
 class AttendanceService {
   // Student Attendance
-  async fetchStudentAttendance({ classId, sectionId, subjectId, date, sessionId }) {
+  // scope: req.teacherScope (null = no limit); a teacher only reaches their class-teacher classes / sections
+  async fetchStudentAttendance({ classId, sectionId, subjectId, date, sessionId }, scope = null) {
+    if (!canMarkAttendance(scope, classId, sectionId && sectionId !== '*' && sectionId !== 'all' ? sectionId : null)) {
+      throw forbidden('You can only open attendance for the classes and sections you are class teacher of.');
+    }
     let classDoc = null;
     if (classId) {
       classDoc = await Class.findById(classId);
@@ -72,87 +95,44 @@ class AttendanceService {
       .populate('sectionId')
       .sort({ rollNumber: 1 });
 
-    const attendanceQuery = {
-      classId,
-      date,
-      role: 'STUDENT',
-      ...(allowSections && sectionId && sectionId !== '*' && sectionId !== 'all' ? { sectionId } : {}),
-      ...(effectiveSessionId ? {
-        $or: [
-          { sessionId: effectiveSessionId },
-          { sessionId: null },
-          { sessionId: { $exists: false } }
-        ]
-      } : {})
-    };
-
-    const attendanceRecords = await Attendance.find(attendanceQuery);
-    const attendanceMap = new Map();
-    attendanceRecords.forEach(r => attendanceMap.set(String(r.studentId), r));
-
-    // Find all approved student leaves that cover this date
+    // By student and date: a record saved under another section / class filter still shows (no duplicate marking)
     const studentIds = students.map(s => s._id);
-    const approvedLeaves = await Leave.find({
+    const attendanceMap = latestByStudent(await Attendance.find({ studentId: { $in: studentIds }, date, role: 'STUDENT' }));
+
+    // Approved leaves are saved as LEAVE days (leaveId); a pending request only shows as a tag
+    const pendingLeaves = await Leave.find({
       studentId: { $in: studentIds },
       applicantType: 'STUDENT',
-      status: { $regex: /^approved$/i },
+      status: 'PENDING',
       fromDate: { $lte: date },
       toDate: { $gte: date }
-    });
-
-    const leaveMap = new Map();
-    approvedLeaves.forEach(l => leaveMap.set(String(l.studentId), l));
-
-    // Check if the date is marked as a holiday or class skip
-    const holiday = await Holiday.findOne({
-      $or: [
-        { date },
-        { date: { $lte: date }, endDate: { $gte: date } }
-      ]
-    });
-    const skip = !holiday ? await AttendanceSkip.findOne({
-      classId,
-      date,
-      ...(allowSections && sectionId && sectionId !== '*' && sectionId !== 'all' ? { sectionId } : {})
-    }) : null;
-    const isHolidayOrSkip = !!(holiday || skip);
-    const holidayTitle = holiday ? holiday.title : (skip?.reason || 'Holiday');
+    }).lean();
+    const pendingMap = new Map(pendingLeaves.map(l => [String(l.studentId), l]));
+    const cal = await loadCalendar(date, date);
 
     const studentRows = students.map(s => {
       const sId = String(s._id || s.id);
       const rec = attendanceMap.get(sId);
-      const leave = leaveMap.get(sId);
-
-      let effectiveStatus = rec ? rec.status : (leave ? 'LEAVE' : (isHolidayOrSkip ? 'HD' : null));
-      if (leave && (!rec || rec.status !== 'LEAVE')) {
-        effectiveStatus = 'LEAVE';
-      } else if (isHolidayOrSkip && (!rec || rec.status === 'HD' || rec.status === 'HOLIDAY' || !rec.status)) {
-        effectiveStatus = 'HD';
-      }
+      const off = cal.offDay(date, s.classId?._id || s.classId, s.sectionId?._id || s.sectionId);
+      const pending = pendingMap.get(sId);
 
       const attRecord = rec ? {
         id: rec.id || rec._id,
-        status: effectiveStatus || rec.status,
-        leaveType: rec.leaveType || (leave ? leave.leaveType : null),
-        notes: rec.notes || (leave ? leave.reason : (isHolidayOrSkip ? holidayTitle : '')),
+        status: rec.status,
+        leaveType: rec.leaveType || null,
+        notes: rec.notes || '',
         markedAt: rec.markedAt,
         generatedAt: rec.createdAt,
-        isApprovedLeave: !!leave,
-        leaveReason: leave ? leave.reason : undefined,
-        isHoliday: isHolidayOrSkip,
-        holidayTitle: isHolidayOrSkip ? holidayTitle : undefined
-      } : (leave ? {
-        status: 'LEAVE',
-        leaveType: leave.leaveType || 'CASUAL',
-        notes: leave.reason || 'Approved Leave',
-        isApprovedLeave: true,
-        leaveReason: leave.reason
-      } : (isHolidayOrSkip ? {
-        status: 'HD',
-        notes: holidayTitle,
+        leaveId: rec.leaveId || null,
+        isApprovedLeave: !!rec.leaveId,
+        isHoliday: !!off,
+        holidayTitle: off?.title
+      } : (off ? {
+        status: null,
+        notes: off.title,
         isHoliday: true,
-        holidayTitle
-      } : null));
+        holidayTitle: off.title
+      } : null);
 
       return {
         id: sId,
@@ -168,108 +148,120 @@ class AttendanceService {
         sectionId: s.sectionId?._id || s.sectionId?.id || s.sectionId,
         programId: s.programId,
         status: s.status,
+        pendingLeave: pending ? { id: String(pending._id), fromDate: pending.fromDate, toDate: pending.toDate, reason: pending.reason, leaveType: pending.leaveType } : null,
         attendance: attRecord ? [attRecord] : []
       };
     });
 
-    return { attendance: studentRows };
+    // lockReason: why this date cannot be marked / changed / undone ('' = open); the server enforces it too
+    return { attendance: studentRows, lockReason: attendanceDateError(date) };
   }
 
-  async updateStudentAttendance(data, user) {
-    const { rows, students, date, classId, sectionId, sessionId, teacherId, userId, staffId } = data;
+  /**
+   * Saves student statuses for one class and date. One record per student per day, stored with the student's own
+   * class / section / session. Rejected: a locked or future date, a holiday or class skip, an unknown status, a
+   * student outside the class. Inactive students are skipped. An unchanged status is not rewritten (keeps who
+   * marked it and when); a changed one is logged in correctionAudit.
+   */
+  async updateStudentAttendance(data, user, scope = null) {
+    const { rows, students, date, classId } = data;
     const studentList = students || rows || [];
 
-    let classDoc = null;
-    if (classId) {
-      classDoc = await Class.findById(classId);
+    const dateError = attendanceDateError(date);
+    if (dateError) throw httpError(400, dateError);
+    if (!classId) throw httpError(400, 'Select a class before saving attendance.');
+    if (studentList.length === 0) throw httpError(400, 'No students to save.');
+    const badStatus = studentList.find(item => !STUDENT_STATUSES.includes(String(item.status || '').toUpperCase()));
+    if (badStatus) throw httpError(400, `Invalid attendance status "${badStatus.status ?? ''}".`);
+
+    const requestedIds = studentList.map(item => item.studentId || item.id).filter(Boolean);
+    const docs = await Student.find({ _id: { $in: requestedIds }, ...ACTIVE_STUDENT_FILTER })
+      .select('fName lName rollNumber classId sectionId sessionId').lean();
+    const docById = new Map(docs.map(d => [String(d._id), d]));
+    const outside = docs.filter(d => String(d.classId) !== String(classId));
+    if (outside.length > 0) {
+      throw httpError(400, `${outside.map(studentLabel).join(', ')} ${outside.length === 1 ? 'is' : 'are'} not in this class. Reload the students.`);
     }
-    const allowSections = classDoc ? classDoc.allowSections !== false : true;
-    const effectiveSectionId = allowSections && sectionId && sectionId !== '*' && sectionId !== 'all' ? sectionId : null;
-
-    const effectiveUserId = userId || user?.id || user?._id || teacherId || null;
-    const effectiveStaffId = staffId || user?.refId || (user?.isStaff ? (user?.refId || user?.id) : null) || null;
-
-    const requestedStudentIds = studentList.map(item => item.studentId || item.id).filter(Boolean);
-    let targetStudentList = studentList;
-    if (requestedStudentIds.length > 0 && (mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(Student, 'find'))) {
-      const activeIds = await getActiveStudentIds(Student, { _id: { $in: requestedStudentIds } });
-      const activeSet = new Set(activeIds.map(id => String(id)));
-      targetStudentList = studentList.filter(item => activeSet.has(String(item.studentId || item.id)));
-      if (targetStudentList.length === 0) {
-        return [];
-      }
+    const notMine = docs.filter(d => !canMarkAttendance(scope, classId, d.sectionId));
+    if (notMine.length > 0) {
+      throw forbidden(`You are not the class teacher of ${notMine.map(studentLabel).join(', ')}.`);
     }
+    // Inactive (struck off, passed out…) students are skipped
+    const targetList = studentList.filter(item => docById.has(String(item.studentId || item.id)));
+    if (targetList.length === 0) return [];
 
-    // ponytail: Preload prior daily statuses once so inline status flips log correctionAudit for reports #28/#30
-    const existingMap = new Map();
-    if (
-      targetStudentList.length > 0 &&
-      (mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(Attendance, 'find'))
-    ) {
-      const priorDocs = await Attendance.find({
-        studentId: { $in: targetStudentList.map(i => i.studentId || i.id).filter(Boolean) },
-        date,
-        classId,
-        role: 'STUDENT',
-      }).lean().catch(() => []);
-      for (const doc of priorDocs || []) {
-        existingMap.set(String(doc.studentId), doc);
-      }
+    const cal = await loadCalendar(date, date);
+    const globalHoliday = cal.holidayOn(date);
+    if (globalHoliday) throw httpError(400, `${date} is a holiday (${globalHoliday.title || 'Holiday'}). Attendance is not marked on holidays.`);
+    const skipped = targetList.map(item => docById.get(String(item.studentId || item.id))).filter(doc => cal.offDay(date, doc.classId, doc.sectionId));
+    if (skipped.length > 0) {
+      const off = cal.offDay(date, skipped[0].classId, skipped[0].sectionId);
+      throw httpError(400, `${date} is a class holiday (${off.title}) for ${skipped.map(studentLabel).join(', ')}.`);
     }
 
-    const ops = targetStudentList.map(item => {
+    const markedBy = user?.id || user?._id || null;
+    const markedByStaffId = user?.refId || user?.staffDbId || null;
+    const sessionId = (await loadSessions()).sessionOn(date);
+    const priorMap = latestByStudent(await Attendance.find({
+      studentId: { $in: targetList.map(i => i.studentId || i.id) }, date, role: 'STUDENT',
+    }).lean());
+    const onLeave = targetList
+      .filter(item => {
+        const prior = priorMap.get(String(item.studentId || item.id));
+        return prior?.leaveId && String(item.status).toUpperCase() !== prior.status;
+      })
+      .map(item => docById.get(String(item.studentId || item.id)));
+    if (onLeave.length > 0) {
+      throw httpError(400, `${onLeave.map(studentLabel).join(', ')} ${onLeave.length === 1 ? 'has' : 'have'} an approved leave on ${date}. Cancel the leave in Leave Management to change it.`);
+    }
+
+    const ops = targetList.map(item => {
       const studentId = item.studentId || item.id;
-      const status = String(item.status || 'PRESENT').toUpperCase();
-      const query = {
-        studentId,
-        date,
-        classId,
-        role: 'STUDENT',
-        ...(effectiveSectionId ? { sectionId: effectiveSectionId } : { sectionId: null }),
-        ...(sessionId ? { sessionId } : {})
-      };
-      const prior = existingMap.get(String(studentId));
-      const updatePayload = {
+      const doc = docById.get(String(studentId));
+      const status = String(item.status).toUpperCase();
+      const notes = item.notes || '';
+      const prior = priorMap.get(String(studentId));
+      if (prior && prior.status === status && (prior.notes || '') === notes) return Promise.resolve(prior);
+
+      const key = { studentId, date, role: 'STUDENT' };
+      const update = {
         $set: {
-          ...query,
+          ...key,
+          classId: doc.classId,
+          sectionId: doc.sectionId || null,
+          sessionId,
           status,
-          leaveType: item.leaveType || (status === 'LEAVE' ? 'CASUAL' : null),
-          notes: item.notes || '',
+          leaveType: status === STATUS.LEAVE && studentLeaves.LEAVE_TYPES.includes(item.leaveType) ? item.leaveType : null,
+          notes,
           correctionPending: Boolean(item.correctionPending),
-          markedBy: effectiveUserId,
-          markedByStaffId: effectiveStaffId,
-          markedAt: new Date()
-        }
+          markedBy,
+          markedByStaffId,
+          markedAt: new Date(),
+        },
       };
       if (prior && prior.status && prior.status !== status) {
-        updatePayload.$push = {
+        update.$push = {
           correctionAudit: {
-            oldStatus: prior.status,
+            previousStatus: prior.status,
             newStatus: status,
-            changedBy: effectiveUserId,
-            changedByName: user?.name || user?.email || 'Staff',
-            changedAt: new Date(),
-            reason: item.correctionReason || item.notes || 'Status updated'
-          }
+            reason: item.correctionReason || notes || 'Status updated',
+            correctedBy: markedBy,
+            correctedByName: user?.name || user?.email || '',
+            correctedAt: new Date(),
+          },
         };
       }
-      return Attendance.findOneAndUpdate(
-        query,
-        updatePayload,
-        { upsert: true, returnDocument: 'after' }
-      );
+      return Attendance.findOneAndUpdate(prior ? { _id: prior._id } : key, update, { upsert: true, returnDocument: 'after' });
     });
     const results = await Promise.all(ops);
 
     // Auto-sync open collectable challans for affected students
     try {
-      const studentIds = targetStudentList.map(item => item.studentId || item.id).filter(Boolean);
-      if (studentIds.length > 0 && date) {
-        const feeService = require('./fee.service');
-        feeService.syncStudentAbsenteeFineForMonth(studentIds, date).catch(err => {
-          console.error('Error auto-syncing student absentee fine for month:', err);
-        });
-      }
+      const studentIds = targetList.map(item => item.studentId || item.id);
+      const feeService = require('./fee.service');
+      feeService.syncStudentAbsenteeFineForMonth(studentIds, date).catch(err => {
+        console.error('Error auto-syncing student absentee fine for month:', err);
+      });
     } catch (e) {
       console.error('Error triggering absentee fine sync in updateStudentAttendance:', e);
     }
@@ -277,34 +269,34 @@ class AttendanceService {
     return results;
   }
 
-  async deleteStudentRecord({ studentId, classId, sectionId, subjectId, date, attendanceId }) {
-    let deleted = null;
-    if (attendanceId) {
-      deleted = await Attendance.findByIdAndDelete(attendanceId);
-    } else {
-      deleted = await Attendance.findOneAndDelete({
-        studentId,
-        classId,
-        date,
-        role: 'STUDENT',
-        ...(sectionId ? { sectionId } : {})
-      });
-    }
+  /**
+   * Undo: the student's day goes back to Not Marked (every record for that student and date, so old duplicates go
+   * too). Only within the edit window; classId, when given, must be the record's class (the route checked it).
+   */
+  async deleteStudentRecord({ studentId, classId, date, attendanceId }, scope = null) {
+    const rec = attendanceId
+      ? await Attendance.findById(attendanceId).lean()
+      : await Attendance.findOne({ studentId, date, role: 'STUDENT' }).lean();
+    if (!rec) throw httpError(404, 'Attendance record not found. Reload the students.');
+    if (classId && String(rec.classId) !== String(classId)) throw httpError(400, 'This attendance record belongs to another class.');
+    if (!canMarkAttendance(scope, rec.classId, rec.sectionId)) throw forbidden('You are not the class teacher of this student.');
+    if (rec.leaveId) throw httpError(400, 'This day comes from an approved leave and cannot be undone. Cancel the leave in Leave Management to change it.');
+    const dateError = attendanceDateError(rec.date);
+    if (dateError) throw httpError(400, dateError);
 
-    if (deleted && deleted.studentId && deleted.date) {
-      try {
-        const feeService = require('./fee.service');
-        feeService.syncStudentAbsenteeFineForMonth([deleted.studentId], deleted.date).catch(err => {
-          console.error('Error auto-syncing student absentee fine on deleteStudentRecord:', err);
-        });
-      } catch (e) {
-        console.error('Error triggering absentee fine sync in deleteStudentRecord:', e);
-      }
+    const { deletedCount } = await Attendance.deleteMany({ studentId: rec.studentId, date: rec.date, role: rec.role });
+
+    try {
+      const feeService = require('./fee.service');
+      feeService.syncStudentAbsenteeFineForMonth([rec.studentId], rec.date).catch(err => {
+        console.error('Error auto-syncing student absentee fine on deleteStudentRecord:', err);
+      });
+    } catch (e) {
+      console.error('Error triggering absentee fine sync in deleteStudentRecord:', e);
     }
-    return deleted;
+    return { deletedCount };
   }
 
-  // Leaves
   async getLeaves(type = 'ALL', month = null) {
     const filter = type && type !== 'ALL' ? { applicantType: type } : {};
     if (month && month !== 'ALL' && month !== 'all') {
@@ -381,112 +373,111 @@ class AttendanceService {
     return { data: formatted, total: formatted.length };
   }
 
-  async createLeave(data) {
-    const payload = { ...data };
-    if (!payload.applicantType) {
-      payload.applicantType = payload.studentId ? 'STUDENT' : 'STAFF';
+  // Student leaves follow studentLeaves.js; staff leaves sent here keep the old behaviour (HR has its own flow)
+  async createLeave(data, user = null) {
+    const applicantType = data.applicantType || (data.studentId ? 'STUDENT' : 'STAFF');
+    if (applicantType === 'STUDENT') {
+      const { student, ...fields } = await studentLeaves.validateStudentLeave(data);
+      return Leave.create({
+        ...fields,
+        status: 'PENDING',
+        actionAudit: [{ action: 'APPLIED', byName: user?.name || '', at: new Date(), notes: '' }],
+      });
     }
+    const payload = { ...data, applicantType };
     if (!payload.days && payload.fromDate && payload.toDate) {
       const f = new Date(payload.fromDate);
       const t = new Date(payload.toDate);
-      const diffMs = Math.abs(t - f);
-      payload.days = Math.max(1, Math.round(diffMs / (1000 * 60 * 60 * 24)) + 1);
+      payload.days = Math.max(1, Math.round(Math.abs(t - f) / (1000 * 60 * 60 * 24)) + 1);
     }
-    if (!payload.month && payload.fromDate) {
-      payload.month = payload.fromDate.slice(0, 7);
-    }
+    if (!payload.month && payload.fromDate) payload.month = payload.fromDate.slice(0, 7);
     return Leave.create(payload);
   }
 
-  async updateLeave(id, data) {
-    if (String(data?.status || '').toUpperCase() === 'APPROVED') {
-      const existingLeave = await Leave.findById(id).lean();
-      if (existingLeave && existingLeave.applicantType === 'STUDENT' && existingLeave.studentId) {
-        const student = await Student.findById(existingLeave.studentId).select('status passedOut').lean();
-        if (student && !isStudentActive(student)) {
-          const err = new Error(`Cannot approve leave for inactive student (${student.status || 'INACTIVE'})`);
-          err.status = 400;
-          throw err;
-        }
-      }
-    }
+  /**
+   * Student leave changes:
+   *   PENDING → APPROVED   LEAVE written on its working days (one transaction), fines re-synced
+   *   PENDING → REJECTED
+   *   APPROVED → CANCELLED (or REJECTED)  its days taken back, fines re-synced; stored as CANCELLED
+   *   PENDING or APPROVED, same status  dates / reason / type edited and checked again (approved: days re-written)
+   */
+  async updateLeave(id, data, user = null) {
+    const current = await Leave.findById(id).lean();
+    if (!current) throw httpError(404, 'Leave not found.');
+    if ((current.applicantType || (current.studentId ? 'STUDENT' : 'STAFF')) !== 'STUDENT') return this.updateStaffLeave(id, data);
 
+    const from = String(current.status || 'PENDING').toUpperCase();
+    const to = data.status ? String(data.status).toUpperCase() : from;
+    const audit = (action) => ({ action, byName: user?.name || '', at: new Date(), notes: String(data.notes || '') });
+    // Only moves on if nobody changed the status meanwhile (two people pressing Approve)
+    const move = async (set, action, session = null) => {
+      const leave = await Leave.findOneAndUpdate(
+        { _id: id, status: current.status },
+        { $set: set, $push: { actionAudit: audit(action) } },
+        { returnDocument: 'after', session }
+      );
+      if (!leave) throw httpError(409, 'This leave was changed by someone else. Reload the list.');
+      return leave;
+    };
+
+    if (to === from) {
+      if (from !== 'PENDING' && from !== 'APPROVED') {
+        throw httpError(400, `This leave is ${from.toLowerCase()}. Only a pending or approved leave can be edited.`);
+      }
+      const edits = {};
+      for (const k of ['fromDate', 'toDate', 'reason', 'leaveType']) if (data[k] !== undefined) edits[k] = data[k];
+      const { student, ...fields } = await studentLeaves.validateStudentLeave({ ...current, ...edits }, { excludeId: current._id });
+      if (from === 'PENDING') return move(fields, 'EDITED');
+      // Approved: the old days are taken back and the new ones written, in one transaction
+      const { leave, dates } = await studentLeaves.inTransaction(async (session) => {
+        const leave = await move(fields, 'EDITED', session);
+        const removed = await studentLeaves.removeLeaveDays(current, user, { session });
+        const written = await studentLeaves.writeLeaveDays(leave, student, user, { session });
+        return { leave, dates: [...removed, ...written] };
+      });
+      const warning = await studentLeaves.resyncFines([student._id], dates);
+      return warning ? { ...leave.toObject(), warning } : leave;
+    }
+    if (from === 'PENDING' && to === 'REJECTED') return move({ status: 'REJECTED' }, 'REJECTED');
+    if (from === 'PENDING' && to === 'APPROVED') {
+      const student = await Student.findById(current.studentId).select('fName lName rollNumber classId sectionId sessionId status passedOut').lean();
+      if (!student || !isStudentActive(student)) {
+        throw httpError(400, `Cannot approve leave for inactive student (${student?.status || 'not found'})`);
+      }
+      const { leave, dates } = await studentLeaves.inTransaction(async (session) => {
+        const leave = await move({ status: 'APPROVED', approvedBy: user?.id || null }, 'APPROVED', session);
+        return { leave, dates: await studentLeaves.writeLeaveDays(leave, student, user, { session }) };
+      });
+      const warning = await studentLeaves.resyncFines([student._id], dates);
+      return warning ? { ...leave.toObject(), warning } : leave;
+    }
+    if (from === 'APPROVED' && (to === 'CANCELLED' || to === 'REJECTED')) {
+      const { leave, dates } = await studentLeaves.inTransaction(async (session) => {
+        const leave = await move({ status: 'CANCELLED' }, 'CANCELLED', session);
+        return { leave, dates: await studentLeaves.removeLeaveDays(leave, user, { session }) };
+      });
+      const warning = await studentLeaves.resyncFines([current.studentId], dates);
+      return warning ? { ...leave.toObject(), warning } : leave;
+    }
+    throw httpError(400, `A ${from.toLowerCase()} leave cannot be changed to ${to.toLowerCase()}.`);
+  }
+
+  async updateStaffLeave(id, data) {
     const leave = await Leave.findByIdAndUpdate(id, data, { new: true });
     if (!leave) return null;
 
-    const statusUpper = String(leave.status || '').toUpperCase();
-
-    // If a student leave is approved, sync attendance for those dates
-    if (statusUpper === 'APPROVED' && leave.applicantType === 'STUDENT' && leave.studentId) {
-      try {
-        const student = await Student.findById(leave.studentId);
-        if (student && isStudentActive(student)) {
-          const classDoc = student.classId ? await Class.findById(student.classId) : null;
-          const allowSections = classDoc ? classDoc.allowSections !== false : true;
-          const sectionId = allowSections ? (student.sectionId || null) : null;
-
-          const from = new Date(leave.fromDate);
-          const to = new Date(leave.toDate);
-          for (let d = new Date(from); d <= to; d.setDate(d.getDate() + 1)) {
-            const y = d.getFullYear();
-            const m = String(d.getMonth() + 1).padStart(2, '0');
-            const day = String(d.getDate()).padStart(2, '0');
-            const dStr = `${y}-${m}-${day}`;
-
-            await Attendance.findOneAndUpdate(
-              {
-                studentId: leave.studentId,
-                date: dStr,
-                role: 'STUDENT',
-                classId: student.classId
-              },
-              {
-                studentId: leave.studentId,
-                date: dStr,
-                role: 'STUDENT',
-                classId: student.classId,
-                sectionId,
-                sessionId: student.sessionId || null,
-                status: 'LEAVE',
-                leaveType: leave.leaveType || 'CASUAL',
-                notes: leave.reason || 'Approved Leave',
-                markedAt: new Date()
-              },
-              { upsert: true, returnDocument: 'after' }
-            );
-          }
-
-          try {
-            const feeService = require('./fee.service');
-            feeService.syncStudentAbsenteeFineForMonth([leave.studentId], leave.fromDate).catch(err => {
-              console.error('Error syncing student absentee fine on leave approval:', err);
-            });
-          } catch (e) {
-            console.error('Error triggering absentee fine sync on leave approval:', e);
-          }
-        }
-      } catch (syncErr) {
-        console.error('Error syncing approved student leave to attendance:', syncErr);
-      }
-    }
-
     // If a staff leave is approved, sync attendance for those dates
-    if (statusUpper === 'APPROVED' && (leave.applicantType === 'STAFF' || leave.staffId) && leave.staffId) {
+    if (String(leave.status || '').toUpperCase() === 'APPROVED' && leave.staffId) {
       try {
-        const from = new Date(leave.fromDate);
-        const to = new Date(leave.toDate || leave.fromDate);
-        for (let d = new Date(from); d <= to; d.setDate(d.getDate() + 1)) {
-          const y = d.getFullYear();
-          const m = String(d.getMonth() + 1).padStart(2, '0');
-          const day = String(d.getDate()).padStart(2, '0');
-          const dStr = `${y}-${m}-${day}`;
-
+        const { sessionOn } = await loadSessions();
+        for (const dStr of datesBetween(leave.fromDate, leave.toDate || leave.fromDate)) {
           await Attendance.findOneAndUpdate(
             { staffId: leave.staffId, date: dStr, role: 'STAFF' },
             {
               staffId: leave.staffId,
               date: dStr,
               role: 'STAFF',
+              sessionId: sessionOn(dStr),
               status: 'LEAVE',
               leaveType: leave.leaveType || 'CASUAL',
               notes: leave.reason || 'Approved Staff Leave',
@@ -499,48 +490,117 @@ class AttendanceService {
         console.error('Error syncing approved staff leave to attendance:', syncErr);
       }
     }
-
     return leave;
   }
 
-  // Holidays
+  /**
+   * Student attendance already marked on days that become a holiday. Without confirm: 409 with the count, so the
+   * screen can ask. With confirm: removed inside the caller's transaction; returns the removed (studentId, date).
+   */
+  async clearMarkedStudentDays({ dates, classId = null, sectionId = null, confirm = false, session = null }) {
+    const query = { role: 'STUDENT', date: { $in: dates } };
+    if (classId) {
+      const studentFilter = { classId };
+      if (sectionId) studentFilter.sectionId = sectionId;
+      query.studentId = { $in: await Student.find(studentFilter, null, { session }).distinct('_id') };
+    }
+    const records = await Attendance.find(query, null, { session }).select('studentId date').lean();
+    if (records.length === 0) return [];
+    if (!confirm) {
+      throw httpError(409, `${records.length} attendance record(s) are already marked on these days (approved leave days included). Making them a holiday removes them.`);
+    }
+    await Attendance.deleteMany({ _id: { $in: records.map(r => r._id) } }, { session });
+    return records;
+  }
+
+  async finesAfterClearing(records) {
+    if (records.length === 0) return '';
+    return studentLeaves.resyncFines(records.map(r => r.studentId), records.map(r => r.date));
+  }
+
+  // Holidays: one record per holiday, date..endDate (YYYY-MM-DD), optionally every year
   async getHolidays() {
     return Holiday.find().sort({ date: 1 });
   }
 
   async createHoliday(data) {
-    const sDate = data.date ? (typeof data.date === 'string' ? data.date.slice(0, 10) : new Date(data.date).toISOString().slice(0, 10)) : null;
-    const eDate = data.endDate ? (typeof data.endDate === 'string' ? data.endDate.slice(0, 10) : new Date(data.endDate).toISOString().slice(0, 10)) : sDate;
-
-    if (sDate && eDate && sDate !== eDate) {
-      const dates = getDateRangeStrings(sDate, eDate);
-      const created = [];
-      for (const d of dates) {
-        const item = await Holiday.create({ ...data, date: d, endDate: eDate });
-        created.push(item);
-      }
-      return created[0] || null;
+    const date = data.date;
+    const endDate = data.endDate || data.date;
+    const title = String(data.title || '').trim();
+    if (!isValidDate(date) || !isValidDate(endDate)) throw httpError(400, 'Dates must be YYYY-MM-DD.');
+    if (date > endDate) throw httpError(400, 'The end date is before the start date.');
+    if (!title) throw httpError(400, 'Enter a title for the holiday.');
+    const dates = datesBetween(date, endDate);
+    const existing = await Holiday.find().lean();
+    for (const d of dates) {
+      const clash = existing.find(h => holidayCovers(h, d));
+      if (clash) throw httpError(400, `${d} is already a holiday (${clash.title}).`);
     }
-    return Holiday.create({ ...data, date: sDate || data.date, endDate: eDate });
+    const { holiday, cleared } = await studentLeaves.inTransaction(async (session) => {
+      const cleared = await this.clearMarkedStudentDays({ dates, confirm: !!data.confirmClear, session });
+      const [holiday] = await Holiday.create([{
+        title, date, endDate,
+        type: data.type || 'National',
+        description: String(data.description || ''),
+        repeatYearly: !!data.repeatYearly,
+      }], { session });
+      return { holiday, cleared };
+    });
+    const warning = await this.finesAfterClearing(cleared);
+    return { holiday, cleared: cleared.length, ...(warning ? { warning } : {}) };
   }
 
-  async deleteHoliday(id) {
-    return Holiday.findByIdAndDelete(id);
+  async deleteHoliday(id, user = null) {
+    const holiday = await Holiday.findByIdAndDelete(id);
+    if (!holiday) throw httpError(404, 'Holiday not found.');
+    const touched = await studentLeaves.reapplyApprovedLeaves({
+      fromDate: holiday.date,
+      toDate: holiday.repeatYearly ? '9999-12-31' : (holiday.endDate || holiday.date),
+    }, user);
+    const warning = await studentLeaves.resyncFines(touched.map(t => t.studentId), touched.flatMap(t => t.dates));
+    return { holiday, ...(warning ? { warning } : {}) };
   }
 
-  // Skips
+  // Class holidays: one record per class (or section) and day. A section view includes the class-wide ones.
   async getSkips(classId, sectionId) {
     const filter = { classId };
-    if (sectionId) filter.sectionId = sectionId;
-    return AttendanceSkip.find(filter);
+    if (sectionId) filter.$or = [{ sectionId }, { sectionId: null }];
+    return AttendanceSkip.find(filter).sort({ date: 1 });
   }
 
   async createSkip(data) {
-    return AttendanceSkip.create(data);
+    const { classId } = data;
+    const sectionId = data.sectionId || null;
+    const date = data.date;
+    const endDate = data.endDate || data.date;
+    if (!classId || !mongoose.Types.ObjectId.isValid(String(classId))) throw httpError(400, 'Select a class.');
+    if (!isValidDate(date) || !isValidDate(endDate)) throw httpError(400, 'Dates must be YYYY-MM-DD.');
+    if (date > endDate) throw httpError(400, 'The end date is before the start date.');
+    const dates = datesBetween(date, endDate);
+    const cal = await loadCalendar(date, endDate);
+    for (const d of dates) {
+      if (cal.holidayOn(d)) throw httpError(400, `${d} is already a holiday (${cal.holidayOn(d).title}).`);
+      const clash = cal.skips.find(sk => sk.date === d && sameId(sk.classId, classId) && (!sk.sectionId || !sectionId || sameId(sk.sectionId, sectionId)));
+      if (clash) throw httpError(400, `${d} is already a class holiday (${clash.reason || 'Class holiday'}) for this class.`);
+    }
+    const reason = String(data.reason || '').trim() || 'Class holiday';
+    const { created, cleared } = await studentLeaves.inTransaction(async (session) => {
+      const cleared = await this.clearMarkedStudentDays({ dates, classId, sectionId, confirm: !!data.confirmClear, session });
+      const created = await AttendanceSkip.create(dates.map(d => ({ classId, sectionId, date: d, reason })), { session, ordered: true });
+      return { created, cleared };
+    });
+    const warning = await this.finesAfterClearing(cleared);
+    return { skips: created, cleared: cleared.length, ...(warning ? { warning } : {}) };
   }
 
-  async deleteSkip(id) {
-    return AttendanceSkip.findByIdAndDelete(id);
+  async deleteSkip(id, user = null) {
+    const skip = await AttendanceSkip.findByIdAndDelete(id);
+    if (!skip) throw httpError(404, 'Class holiday not found.');
+    const touched = await studentLeaves.reapplyApprovedLeaves({
+      fromDate: skip.date, toDate: skip.date, classId: skip.classId, sectionId: skip.sectionId,
+    }, user);
+    const warning = await studentLeaves.resyncFines(touched.map(t => t.studentId), touched.flatMap(t => t.dates));
+    return { skip, ...(warning ? { warning } : {}) };
   }
 
   // Staff Attendance
@@ -573,12 +633,7 @@ class AttendanceService {
     approvedLeaves.forEach(l => leaveMap.set(String(l.staffId), l));
 
     // Check if the date is a holiday in Holiday collection
-    const holiday = await Holiday.findOne({
-      $or: [
-        { date },
-        { date: { $lte: date }, endDate: { $gte: date } }
-      ]
-    });
+    const holiday = (await loadCalendar(date, date)).holidayOn(date);
     const holidayTitle = holiday?.title || 'Holiday';
 
     return allStaff.map(st => {
@@ -586,7 +641,7 @@ class AttendanceService {
       const rec = map.get(staffIdStr);
       const leave = leaveMap.get(staffIdStr);
 
-      let effectiveStatus = rec ? rec.status : (leave ? 'LEAVE' : (holiday ? 'HD' : null));
+      let effectiveStatus = rec ? rec.status : (leave ? 'LEAVE' : (holiday ? STATUS.HOLIDAY : null));
       let effectiveLeaveType = rec ? rec.leaveType : (leave ? (leave.leaveType || 'CASUAL').toUpperCase() : null);
       let effectiveNotes = rec ? rec.notes : (leave ? (leave.reason || 'Approved Leave') : (holiday ? holidayTitle : ''));
 
@@ -594,8 +649,8 @@ class AttendanceService {
         effectiveStatus = 'LEAVE';
         effectiveLeaveType = (leave.leaveType || rec?.leaveType || 'CASUAL').toUpperCase();
         effectiveNotes = leave.reason || rec?.notes || 'Approved Leave';
-      } else if (holiday && (!rec || rec.status === 'HD' || rec.status === 'HOLIDAY' || !rec.status)) {
-        effectiveStatus = 'HD';
+      } else if (holiday && (!rec || rec.status === STATUS.HOLIDAY || !rec.status)) {
+        effectiveStatus = STATUS.HOLIDAY;
         effectiveNotes = holidayTitle || rec?.notes || 'Holiday';
       }
 
@@ -652,12 +707,7 @@ class AttendanceService {
       const leaveMap = new Map();
       approvedLeaves.forEach(l => leaveMap.set(String(l.staffId), l));
 
-      const holiday = await Holiday.findOne({
-        $or: [
-          { date },
-          { date: { $lte: date }, endDate: { $gte: date } }
-        ]
-      });
+      const holiday = (await loadCalendar(date, date)).holidayOn(date);
       const holidayTitle = holiday?.title || 'Holiday';
 
       rows = allStaff.map(st => {
@@ -672,7 +722,7 @@ class AttendanceService {
           leaveType = (leave.leaveType || 'CASUAL').toUpperCase();
           notes = leave.reason || 'Approved Leave';
         } else if (holiday) {
-          status = 'HD';
+          status = STATUS.HOLIDAY;
           notes = holidayTitle;
         }
 
@@ -685,7 +735,13 @@ class AttendanceService {
       });
     }
 
+    if (!isValidDate(date)) throw httpError(400, 'Select a valid date.');
+    const badRow = (rows || []).find(row => !STAFF_STATUSES.includes(String(row.status || '').toUpperCase()));
+    if (badRow) throw httpError(400, `Invalid attendance status "${badRow.status ?? ''}".`);
+    const sessionId = (await loadSessions()).sessionOn(date);
+
     const ops = (rows || []).map(row => {
+      const status = String(row.status).toUpperCase();
       const rawStaffId = row.staffId || row.staff?._id || row.staff?.id;
       const staffId = mongoose.Types.ObjectId.isValid(rawStaffId)
         ? new mongoose.Types.ObjectId(rawStaffId)
@@ -698,8 +754,9 @@ class AttendanceService {
         staffId,
         date,
         role: 'STAFF',
-        status: row.status,
-        leaveType: row.leaveType,
+        sessionId,
+        status,
+        leaveType: status === STATUS.LEAVE && row.leaveType ? String(row.leaveType).toUpperCase() : null,
         checkInTime: row.checkInTime || '',
         checkOutTime: row.checkOutTime || '',
         notes: row.notes || '',
@@ -921,7 +978,6 @@ class AttendanceService {
       const dateStr = `${targetMonth}-${dayStr}`;
       const dObj = new Date(year, m - 1, day);
       const dayOfWeek = dayNames[dObj.getDay()];
-      const isSunday = dObj.getDay() === 0;
 
       const attRec = recordMap.get(dateStr);
       const leaveRec = leaveDateMap.get(dateStr);
@@ -962,14 +1018,13 @@ class AttendanceService {
         if (lt === 'SICK' || lt === 'SK') leaveBreakdown.sick++;
         else if (lt === 'ANNUAL' || lt === 'AL') leaveBreakdown.annual++;
         else leaveBreakdown.casual++;
-      } else if (normStatus === 'HOLIDAY' || normStatus === 'HD') holidayCount++;
+      } else if (normStatus === STATUS.HOLIDAY) holidayCount++;
       else notMarkedCount++;
 
       dayRows.push({
         date: dateStr,
         day: day,
         dayOfWeek,
-        isSunday,
         status: normStatus,
         leaveType,
         checkInTime,
@@ -1005,881 +1060,309 @@ class AttendanceService {
   }
 
   async getAttendanceReport({ start, end, classId, sectionId, sessionId, programId, studentId }) {
-    if (!start || !end) return [];
+    if (!isValidDate(start) || !isValidDate(end) || start > end) return [];
 
-    let effectiveSessionId = sessionId && sessionId !== '*' && sessionId !== 'all' ? sessionId : null;
-    if (!effectiveSessionId) {
-      const activeSession = await AcademicSession.findOne({
-        $or: [{ isActive: true }, { isActive: 'true' }]
-      }).lean();
-      if (activeSession) {
-        effectiveSessionId = activeSession._id;
-      }
+    // No session given: the active one. 'all' / '*': every session (no filter).
+    const allSessions = sessionId === 'all' || sessionId === '*';
+    let effectiveSessionId = sessionId && !allSessions ? sessionId : null;
+    if (!sessionId && !studentId) {
+      const activeSession = await AcademicSession.findOne({ $or: [{ isActive: true }, { isActive: 'true' }] }).lean();
+      if (activeSession) effectiveSessionId = activeSession._id;
     }
 
-    const studentFilter = { ...ACTIVE_STUDENT_FILTER };
-    if (studentId) {
-      studentFilter._id = studentId;
-    } else {
-      if (classId && classId !== '*' && classId !== 'all') {
-        if (typeof classId === 'string' && classId.includes(',')) {
-          studentFilter.classId = { $in: classId.split(',').map(s => s.trim()).filter(Boolean) };
-        } else if (Array.isArray(classId)) {
-          studentFilter.classId = { $in: classId };
-        } else {
-          studentFilter.classId = classId;
-        }
-      }
-      if (sectionId && sectionId !== '*' && sectionId !== 'all') {
-        if (typeof sectionId === 'string' && sectionId.includes(',')) {
-          studentFilter.sectionId = { $in: sectionId.split(',').map(s => s.trim()).filter(Boolean) };
-        } else if (Array.isArray(sectionId)) {
-          studentFilter.sectionId = { $in: sectionId };
-        } else {
-          studentFilter.sectionId = sectionId;
-        }
-      }
-      if (programId && programId !== '*' && programId !== 'all') {
-        if (typeof programId === 'string' && programId.includes(',')) {
-          studentFilter.programId = { $in: programId.split(',').map(s => s.trim()).filter(Boolean) };
-        } else if (Array.isArray(programId)) {
-          studentFilter.programId = { $in: programId };
-        } else {
-          studentFilter.programId = programId;
-        }
-      }
-      if (effectiveSessionId) {
-        studentFilter.sessionId = effectiveSessionId;
-      }
-    }
-
-    const students = await Student.find(studentFilter)
-      .populate('classId', '_id name allowSections')
-      .populate('sectionId', '_id name')
-      .populate('programId', '_id name code')
-      .sort({ rollNumber: 1 });
-
-    if (!students || students.length === 0) return [];
-
-    const classIds = [...new Set(students.map(s => String(s.classId?._id || s.classId?.id || s.classId || '')).filter(Boolean))];
-
-    const holidays = await Holiday.find({
-      $or: [
-        { date: { $gte: start, $lte: end } },
-        { date: { $lte: end }, endDate: { $gte: start } }
-      ]
-    });
-    const skips = await AttendanceSkip.find({
-      classId: { $in: classIds },
-      date: { $gte: start, $lte: end }
-    });
-
-    const holidayDateMap = new Map();
-    holidays.forEach(h => {
-      if (h.endDate && h.endDate > h.date) {
-        const cur = new Date(h.date + 'T00:00:00');
-        const last = new Date(h.endDate + 'T00:00:00');
-        while (cur <= last) {
-          holidayDateMap.set(cur.toISOString().slice(0, 10), h.title || 'Holiday');
-          cur.setDate(cur.getDate() + 1);
-        }
-      } else {
-        holidayDateMap.set(h.date, h.title || 'Holiday');
-      }
-    });
-    skips.forEach(sk => {
-      holidayDateMap.set(`${sk.classId}_${sk.date}`, sk.reason || 'Holiday');
-    });
-
-    const studentObjIds = students.map(s => s._id);
-    const studentStrIds = students.map(s => String(s._id || s.id));
-    const allStudentIds = [...new Set([...studentObjIds, ...studentStrIds])];
-
-    const attFilter = {
-      studentId: { $in: allStudentIds },
-      date: { $gte: start, $lte: end },
-      role: 'STUDENT'
-    };
-
-    if (!studentId && effectiveSessionId) {
-      attFilter.$or = [
-        { sessionId: effectiveSessionId },
-        { sessionId: null },
-        { sessionId: { $exists: false } }
-      ];
-    }
-
-    const attendanceRecords = await Attendance.find(attFilter).sort({ date: 1 });
-
-    const studentRecordsMap = new Map();
-    attendanceRecords.forEach(r => {
-      const sId = String(r.studentId);
-      if (!studentRecordsMap.has(sId)) studentRecordsMap.set(sId, new Map());
-      const dMap = studentRecordsMap.get(sId);
-      const dKey = (r.date || '').slice(0, 10);
-      if (!dKey) return;
-      if (!dMap.has(dKey)) {
-        dMap.set(dKey, {
-          date: dKey,
-          status: String(r.status || 'present').toLowerCase(),
-          notes: r.notes || ''
-        });
-      } else {
-        const currSt = String(r.status || '').toLowerCase();
-        if (['present', 'late', 'leave', 'half_day', 'hd'].includes(currSt)) {
-          dMap.set(dKey, {
-            date: dKey,
-            status: currSt,
-            notes: r.notes || dMap.get(dKey).notes || ''
-          });
-        }
-      }
-    });
+    const [{ students, records }, cal, sessions] = await Promise.all([
+      loadStudentsAndRecords({ studentId, programId, classId, sectionId, sessionId: studentId ? null : effectiveSessionId }, start, end),
+      loadCalendar(start, end),
+      loadSessions(),
+    ]);
+    if (students.length === 0) return [];
+    const recMap = recordsByStudentDate(records);
+    const names = await placedNames(students);
+    const today = new Date().toISOString().slice(0, 10);
+    const days = datesBetween(start, end);
+    const ref = (doc, name) => (doc ? { id: String(doc._id), _id: doc._id, name: name ?? doc.name } : null);
 
     return students.map(s => {
-      const sId = String(s._id || s.id);
-      const cIdStr = String(s.classId?._id || s.classId?.id || s.classId || '');
-      const dMap = studentRecordsMap.get(sId) || new Map();
-
-      holidayDateMap.forEach((holidayTitle, dKey) => {
-        let isHolidayForThisClass = false;
-        let dateStr = dKey;
-        if (dKey.includes('_')) {
-          const [skipClassId, sDate] = dKey.split('_');
-          if (skipClassId === cIdStr) {
-            isHolidayForThisClass = true;
-            dateStr = sDate;
-          }
-        } else {
-          isHolidayForThisClass = true;
+      const sId = String(s._id);
+      const sRecs = recMap.get(sId) || new Map();
+      const daily = [];
+      const counted = [];
+      let holiday = 0;
+      let notMarked = 0;
+      for (const date of days) {
+        const off = cal.offDay(date, s.reportClassId, s.reportSectionId);
+        const rec = sRecs.get(date);
+        if (off) {
+          holiday += 1;
+          daily.push({ date, status: null, isHoliday: true, notes: off.title });
+        } else if (rec?.status) {
+          counted.push(rec.status);
+          daily.push({ date, status: rec.status, notes: rec.notes || '', leaveId: rec.leaveId || null });
+        } else if (date <= today) {
+          notMarked += 1;
         }
-
-        if (isHolidayForThisClass && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) && dateStr >= start && dateStr <= end) {
-          if (!dMap.has(dateStr)) {
-            dMap.set(dateStr, {
-              date: dateStr,
-              status: 'holiday',
-              notes: holidayTitle
-            });
-          }
-        }
-      });
-
-      const studentDailyAttendance = Array.from(dMap.values()).sort((a, b) => (a.date || '').localeCompare(b.date || ''));
-
-      let presentCount = 0;
-      let absentCount = 0;
-      let leaveCount = 0;
-      let lateCount = 0;
-      let holidayCount = 0;
-
-      studentDailyAttendance.forEach(a => {
-        const st = String(a.status || '').toLowerCase();
-        if (st === 'present') presentCount++;
-        else if (st === 'absent') absentCount++;
-        else if (st === 'leave' || st === 'short_leave') leaveCount++;
-        else if (st === 'late' || st === 'half_day' || st === 'hd') {
-          lateCount++;
-          presentCount++;
-        } else if (st === 'holiday') holidayCount++;
-      });
-
-      const effectiveDays = presentCount + absentCount + leaveCount;
-      const totalDays = effectiveDays;
-      const attendanceRate = effectiveDays > 0 ? Number(((presentCount / effectiveDays) * 100).toFixed(1)) : 0;
-
+      }
+      const t = tally(counted);
       const stats = {
-        totalDays,
-        present: presentCount,
-        absent: absentCount,
-        leave: leaveCount,
-        late: lateCount,
-        holiday: holidayCount,
-        attendanceRate
+        totalDays: t.present + t.absent + t.leave,
+        present: t.present,
+        absent: t.absent,
+        leave: t.leave,
+        shortLeave: t.shortLeave,
+        late: t.late,
+        holiday,
+        notMarked,
+        attendanceRate: t.rate,
       };
+
+      // First day of the student's attendance ("From start"): the admission date, or the session start when the
+      // student was admitted before their session began
+      const admissionDay = s.admissionDate ? new Date(s.admissionDate).toISOString().slice(0, 10) : null;
+      const sessionStart = sessions.ranges.find(r => String(r.id) === String(s.sessionId))?.from || null;
+      const firstDay = [admissionDay, sessionStart].filter(Boolean).sort().pop() || null;
 
       return {
         id: sId,
         _id: s._id,
         rollNumber: s.rollNumber || '',
+        admissionDate: admissionDay,
+        sessionStart,
+        firstDay,
         name: `${s.fName || ''} ${s.lName || ''}`.trim(),
         fName: s.fName || '',
         lName: s.lName || '',
         fatherName: s.fatherOrguardian || s.parentOrGuardianName || s.fatherName || '',
-        class: s.classId ? { id: s.classId._id?.toString(), _id: s.classId._id, name: s.classId.name } : null,
-        section: s.sectionId ? { id: s.sectionId._id?.toString(), _id: s.sectionId._id, name: s.sectionId.name } : null,
-        program: s.programId ? { id: s.programId._id?.toString(), _id: s.programId._id, name: s.programId.name } : null,
-        attendance: studentDailyAttendance,
+        movedOut: Boolean(s.movedOut),
+        class: s.movedOut ? (s.reportClassId ? { id: s.reportClassId, _id: s.reportClassId, name: names.className(s) } : null) : ref(s.classId),
+        section: s.movedOut ? (s.reportSectionId ? { id: s.reportSectionId, _id: s.reportSectionId, name: names.sectionName(s) } : null) : ref(s.sectionId),
+        program: ref(s.programId),
+        attendance: daily,
         stats,
-        subjects: [
-          {
-            subjectId: 'daily',
-            subjectName: 'Daily Attendance',
-            code: 'DAILY',
-            attendance: studentDailyAttendance
-          }
-        ]
+        subjects: [{ subjectId: 'daily', subjectName: 'Daily Attendance', code: 'DAILY', attendance: daily }],
       };
     });
   }
 
-  // Missing Attendance Summary: Level 1 (Classes / Sections Grid)
-  async getMissingAttendanceClassesSummary({ programId, date, sessionId }) {
-    const targetDate = date ? String(date).split('T')[0] : new Date().toISOString().split('T')[0];
-
-    const classQuery = (programId && programId !== '*' && programId !== 'all') ? { programId } : {};
-    const classes = await Class.find(classQuery).populate('programId', 'name code').sort({ name: 1 });
-
-    const classIds = classes.map(c => c._id);
-    const sections = await Section.find({ classId: { $in: classIds } }).sort({ name: 1 });
-    const sectionsByClass = new Map();
-    sections.forEach(s => {
-      const cId = String(s.classId);
-      if (!sectionsByClass.has(cId)) sectionsByClass.set(cId, []);
-      sectionsByClass.get(cId).push(s);
-    });
-
-    // Query active students count per class and section with optional sessionId
-    const studentQuery = { classId: { $in: classIds }, ...ACTIVE_STUDENT_FILTER };
-    if (sessionId && sessionId !== 'all' && sessionId !== 'none' && sessionId !== 'undefined') {
-      studentQuery.$or = [{ sessionId }, { 'academicRecords.sessionId': sessionId }];
-    }
-    const allStudents = await Student.find(studentQuery, '_id classId sectionId');
-    const studentIds = allStudents.map(s => s._id);
-
-    const studentsByClassSec = new Map();
-    allStudents.forEach(s => {
-      const cId = String(s.classId);
-      const secId = s.sectionId ? String(s.sectionId) : 'none';
-      const key = `${cId}__${secId}`;
-      if (!studentsByClassSec.has(key)) studentsByClassSec.set(key, 0);
-      studentsByClassSec.set(key, studentsByClassSec.get(key) + 1);
-
-      const cKey = `${cId}__all`;
-      if (!studentsByClassSec.has(cKey)) studentsByClassSec.set(cKey, 0);
-      studentsByClassSec.set(cKey, studentsByClassSec.get(cKey) + 1);
-    });
-
-    // Attendance records for date (day-wise, active students only)
-    const dateRegex = new RegExp(`^${targetDate}`);
-    const attRecords = await Attendance.find(
-      { classId: { $in: classIds }, date: { $regex: dateRegex }, role: 'STUDENT', studentId: { $in: studentIds } },
-      '_id studentId classId sectionId status'
-    );
-
-    // Approved leaves for date
-    const approvedLeaves = await Leave.find({
-      studentId: { $in: studentIds },
-      applicantType: 'STUDENT',
-      status: { $regex: /^approved$/i },
-      fromDate: { $lte: targetDate },
-      toDate: { $gte: targetDate }
-    }, 'studentId');
-    const leaveStudentIds = new Set(approvedLeaves.map(l => String(l.studentId)));
-
-    // Map marked student count per class/section
-    const markedMap = new Map();
-    attRecords.forEach(r => {
-      if (r.studentId) {
-        const cId = String(r.classId);
-        const secId = r.sectionId ? String(r.sectionId) : 'none';
-        const k1 = `${cId}__${secId}`;
-        const k2 = `${cId}__all`;
-        if (!markedMap.has(k1)) markedMap.set(k1, new Set());
-        markedMap.get(k1).add(String(r.studentId));
-        if (!markedMap.has(k2)) markedMap.set(k2, new Set());
-        markedMap.get(k2).add(String(r.studentId));
-      }
-    });
-
-    const units = [];
-
-    for (const c of classes) {
-      const cId = String(c._id);
-      const pName = c.programId?.name || '';
-      const pCode = c.programId?.code || '';
-      const pId = c.programId?._id || c.programId;
-      const allowSections = c.allowSections !== false;
-      const classSecs = sectionsByClass.get(cId) || [];
-
-      if (allowSections && classSecs.length > 0) {
-        for (const sec of classSecs) {
-          const secId = String(sec._id);
-          const totalStudents = studentsByClassSec.get(`${cId}__${secId}`) || 0;
-
-          if (totalStudents === 0) {
-            units.push({
-              classId: c._id,
-              className: c.name,
-              sectionId: sec._id,
-              sectionName: sec.name,
-              programId: pId,
-              programName: pName,
-              programCode: pCode,
-              displayName: `${pName ? pName + ' - ' : ''}${c.name} - ${sec.name}`,
-              totalStudents: 0,
-              totalSubjects: 1,
-              markedSubjects: 0,
-              missingSubjects: 0,
-              markedStudents: 0,
-              missingStudents: 0,
-              status: 'NO_STUDENTS',
-              isComplete: false,
-              isMissing: false,
-              isNoStudents: true
-            });
-            continue;
-          }
-
-          const markedSet = markedMap.get(`${cId}__${secId}`) || new Set();
-          let markedCount = markedSet.size;
-          leaveStudentIds.forEach(lId => {
-            if (!markedSet.has(lId)) markedCount++;
-          });
-
-          const isComplete = markedCount >= totalStudents;
-          const markedStudents = Math.min(totalStudents, markedCount);
-          const missingStudents = Math.max(0, totalStudents - markedStudents);
-
-          units.push({
-            classId: c._id,
-            className: c.name,
-            sectionId: sec._id,
-            sectionName: sec.name,
-            programId: pId,
-            programName: pName,
-            programCode: pCode,
-            displayName: `${pName ? pName + ' - ' : ''}${c.name} - ${sec.name}`,
-            totalStudents,
-            totalSubjects: 1,
-            markedSubjects: isComplete ? 1 : 0,
-            missingSubjects: isComplete ? 0 : 1,
-            markedStudents,
-            missingStudents,
-            status: isComplete ? 'COMPLETE' : 'MISSING',
-            isComplete,
-            isMissing: !isComplete,
-            isNoStudents: false
-          });
-        }
-      } else {
-        const totalStudents = studentsByClassSec.get(`${cId}__all`) || 0;
-
-        if (totalStudents === 0) {
-          units.push({
-            classId: c._id,
-            className: c.name,
-            sectionId: null,
-            sectionName: null,
-            programId: pId,
-            programName: pName,
-            programCode: pCode,
-            displayName: `${pName ? pName + ' - ' : ''}${c.name}`,
-            totalStudents: 0,
-            totalSubjects: 1,
-            markedSubjects: 0,
-            missingSubjects: 0,
-            markedStudents: 0,
-            missingStudents: 0,
-            status: 'NO_STUDENTS',
-            isComplete: false,
-            isMissing: false,
-            isNoStudents: true
-          });
-          continue;
-        }
-
-        const markedSet = markedMap.get(`${cId}__all`) || new Set();
-        let markedCount = markedSet.size;
-        leaveStudentIds.forEach(lId => {
-          if (!markedSet.has(lId)) markedCount++;
-        });
-
-        const isComplete = markedCount >= totalStudents;
-        const markedStudents = Math.min(totalStudents, markedCount);
-        const missingStudents = Math.max(0, totalStudents - markedStudents);
-
-        units.push({
-          classId: c._id,
-          className: c.name,
-          sectionId: null,
-          sectionName: null,
-          programId: pId,
-          programName: pName,
-          programCode: pCode,
-          displayName: `${pName ? pName + ' - ' : ''}${c.name}`,
-          totalStudents,
-          totalSubjects: 1,
-          markedSubjects: isComplete ? 1 : 0,
-          missingSubjects: isComplete ? 0 : 1,
-          markedStudents,
-          missingStudents,
-          status: isComplete ? 'COMPLETE' : 'MISSING',
-          isComplete,
-          isMissing: !isComplete,
-          isNoStudents: false
-        });
-      }
-    }
-
-    const activeUnits = units.filter(u => u.status !== 'NO_STUDENTS');
-    const completeCount = activeUnits.filter(u => u.isComplete).length;
-    const missingCount = activeUnits.filter(u => u.isMissing).length;
-    const noStudentsCount = units.filter(u => u.isNoStudents).length;
-
-    return {
-      date: targetDate,
-      summary: {
-        totalUnits: units.length,
-        completeUnits: completeCount,
-        missingUnits: missingCount,
-        noStudentsUnits: noStudentsCount,
-      },
-      units
-    };
-  }
-
-  // Missing Attendance Summary: Level 2 (Backward-compatible single daily wrapper)
-  async getMissingAttendanceSubjectsSummary({ classId, sectionId, date, sessionId }) {
-    const targetDate = date ? String(date).split('T')[0] : new Date().toISOString().split('T')[0];
-    const classDoc = await Class.findById(classId).populate('programId', 'name code');
-    if (!classDoc) {
-      throw new Error('Class not found');
-    }
-
-    let sectionDoc = null;
-    const allowSections = classDoc.allowSections !== false;
-    const effectiveSectionId = allowSections && sectionId && sectionId !== '*' && sectionId !== 'all' ? sectionId : null;
-    if (effectiveSectionId) {
-      sectionDoc = await Section.findById(effectiveSectionId);
-    }
-
-    const studentQuery = { classId, ...ACTIVE_STUDENT_FILTER };
-    if (effectiveSectionId) {
-      studentQuery.sectionId = effectiveSectionId;
-    }
-    if (sessionId && sessionId !== 'all' && sessionId !== 'none' && sessionId !== 'undefined') {
-      studentQuery.$or = [{ sessionId }, { 'academicRecords.sessionId': sessionId }];
-    }
-    const students = await Student.find(studentQuery, '_id');
-    const totalStudents = students.length;
-    const studentIds = students.map(s => s._id);
-
-    const dateRegex = new RegExp(`^${targetDate}`);
-    const attQuery = {
-      classId,
-      date: { $regex: dateRegex },
-      role: 'STUDENT',
-      studentId: { $in: studentIds }
-    };
-    if (effectiveSectionId) attQuery.sectionId = effectiveSectionId;
-    const attendanceRecords = await Attendance.find(attQuery, '_id studentId');
-
-    const approvedLeaves = await Leave.find({
-      studentId: { $in: studentIds },
-      applicantType: 'STUDENT',
-      status: { $regex: /^approved$/i },
-      fromDate: { $lte: targetDate },
-      toDate: { $gte: targetDate }
-    }, 'studentId');
-    const leaveStudentIds = new Set(approvedLeaves.map(l => String(l.studentId)));
-
-    const markedStudentIds = new Set(attendanceRecords.map(r => String(r.studentId)));
-    leaveStudentIds.forEach(id => markedStudentIds.add(id));
-
-    const markedStudents = Math.min(totalStudents, markedStudentIds.size);
-    const missingStudents = Math.max(0, totalStudents - markedStudents);
-    const isComplete = totalStudents > 0 && markedStudents >= totalStudents;
-
-    const subjects = [
-      {
-        subjectId: 'daily',
-        id: 'daily',
-        subjectName: 'Daily Attendance',
-        name: 'Daily Attendance',
-        subjectCode: 'DAILY',
-        code: 'DAILY',
-        creditHours: null,
-        teacherName: 'Administration',
-        totalStudents,
-        markedStudents,
-        missingStudents,
-        status: totalStudents === 0 ? 'NO_STUDENTS' : (isComplete ? 'COMPLETE' : 'MISSING'),
-        isComplete,
-        isNoStudents: totalStudents === 0
-      }
-    ];
-
-    const isNoStudents = totalStudents === 0;
-
-    return {
-      class: { id: classDoc._id, name: classDoc.name },
-      section: sectionDoc ? { id: sectionDoc._id, name: sectionDoc.name } : null,
-      program: classDoc.programId ? { id: classDoc.programId._id, name: classDoc.programId.name, code: classDoc.programId.code } : null,
-      date: targetDate,
-      totalStudents,
-      isNoStudents,
-      summary: {
-        totalSubjects: 1,
-        completeSubjects: isComplete ? 1 : 0,
-        missingSubjects: isComplete ? 0 : 1,
-        noStudentsSubjects: isNoStudents ? 1 : 0,
-      },
-      subjects
-    };
-  }
-
-  // Missing Attendance Summary: Level 3 (Student Attendance Table - day-wise)
-  async getMissingAttendanceStudentsSummary({ classId, sectionId, subjectId, date, sessionId }) {
-    const targetDate = date ? String(date).split('T')[0] : new Date().toISOString().split('T')[0];
-    const classDoc = await Class.findById(classId).populate('programId', 'name code');
-    if (!classDoc) {
-      throw new Error('Class not found');
-    }
-
-    let sectionDoc = null;
-    const allowSections = classDoc.allowSections !== false;
-    const effectiveSectionId = allowSections && sectionId && sectionId !== '*' && sectionId !== 'all' ? sectionId : null;
-    if (effectiveSectionId) {
-      sectionDoc = await Section.findById(effectiveSectionId);
-    }
-
-    let subjectDoc = null;
-    if (subjectId && subjectId !== 'daily' && subjectId !== 'general') {
-      try {
-        subjectDoc = await Subject.findById(subjectId);
-      } catch (e) {}
-    }
-
-    // Active students in this class/section
-    const studentQuery = { classId, ...ACTIVE_STUDENT_FILTER };
-    if (effectiveSectionId) {
-      studentQuery.sectionId = effectiveSectionId;
-    }
-    if (sessionId && sessionId !== 'all' && sessionId !== 'none' && sessionId !== 'undefined') {
-      studentQuery.$or = [{ sessionId }, { 'academicRecords.sessionId': sessionId }];
-    }
-    const students = await Student.find(studentQuery).sort({ rollNumber: 1 });
-    const studentIds = students.map(s => s._id);
-
-    // Attendance query for day-wise
-    const dateRegex = new RegExp(`^${targetDate}`);
-    const attQuery = {
-      classId,
-      date: { $regex: dateRegex },
-      role: 'STUDENT',
-      studentId: { $in: studentIds }
-    };
-    if (effectiveSectionId) {
-      attQuery.sectionId = effectiveSectionId;
-    }
-    const attendanceRecords = await Attendance.find(attQuery)
-      .populate('markedBy', 'name email refId')
-      .populate('markedByStaffId', 'name staffId')
-      .populate('staffId', 'name staffId');
-
-    const attMap = new Map();
-    attendanceRecords.forEach(r => attMap.set(String(r.studentId), r));
-
-    // Leaves query
-    const approvedLeaves = await Leave.find({
-      studentId: { $in: studentIds },
-      applicantType: 'STUDENT',
-      status: { $regex: /^approved$/i },
-      fromDate: { $lte: targetDate },
-      toDate: { $gte: targetDate }
-    });
-    const leaveMap = new Map();
-    approvedLeaves.forEach(l => leaveMap.set(String(l.studentId), l));
-
-    const studentRows = students.map(s => {
-      const sId = String(s._id);
-      const rec = attMap.get(sId);
-      const leave = leaveMap.get(sId);
-
-      if (rec) {
-        let markedByName = 'Not Recorded';
-        if (rec.markedByStaffId?.name) {
-          markedByName = rec.markedByStaffId.name;
-        } else if (rec.staffId?.name) {
-          markedByName = rec.staffId.name;
-        } else if (rec.markedBy?.name) {
-          markedByName = rec.markedBy.name;
-        }
-
-        return {
-          studentId: s._id,
-          rollNumber: s.rollNumber || '',
-          studentName: `${s.fName || ''} ${s.lName || ''}`.trim(),
-          fatherName: s.fatherOrguardian || s.parentOrGuardianName || '',
-          gender: s.gender,
-          status: rec.status,
-          isMissing: false,
-          markedAt: rec.markedAt || rec.createdAt,
-          markedByName,
-          notes: rec.notes || ''
-        };
-      } else if (leave) {
-        return {
-          studentId: s._id,
-          rollNumber: s.rollNumber || '',
-          studentName: `${s.fName || ''} ${s.lName || ''}`.trim(),
-          fatherName: s.fatherOrguardian || s.parentOrGuardianName || '',
-          gender: s.gender,
-          status: 'LEAVE',
-          isMissing: false,
-          markedAt: null,
-          markedByName: 'Approved Leave',
-          notes: leave.reason || 'Approved Leave'
-        };
-      } else {
-        return {
-          studentId: s._id,
-          rollNumber: s.rollNumber || '',
-          studentName: `${s.fName || ''} ${s.lName || ''}`.trim(),
-          fatherName: s.fatherOrguardian || s.parentOrGuardianName || '',
-          gender: s.gender,
-          status: 'MISSING',
-          isMissing: true,
-          markedAt: null,
-          markedByName: '—',
-          notes: 'Attendance not recorded'
-        };
-      }
-    });
-
-    const totalStudents = students.length;
-    const markedCount = studentRows.filter(s => !s.isMissing).length;
-    const missingCount = studentRows.filter(s => s.isMissing).length;
-    const presentCount = studentRows.filter(s => ['PRESENT', 'LATE', 'HALF_DAY', 'HD'].includes(String(s.status).toUpperCase())).length;
-    const absentCount = studentRows.filter(s => String(s.status).toUpperCase() === 'ABSENT').length;
-    const leaveCount = studentRows.filter(s => String(s.status).toUpperCase() === 'LEAVE').length;
-
-    return {
-      class: { id: classDoc._id, name: classDoc.name },
-      section: sectionDoc ? { id: sectionDoc._id, name: sectionDoc.name } : null,
-      program: classDoc.programId ? { id: classDoc.programId._id, name: classDoc.programId.name, code: classDoc.programId.code } : null,
-      subject: subjectDoc ? { id: subjectDoc._id, name: subjectDoc.name, code: subjectDoc.code } : { id: 'daily', name: 'Daily Attendance', code: 'DAILY' },
-      assignedTeacher: 'Class Administration',
-      date: targetDate,
-      summary: {
-        totalStudents,
-        markedCount,
-        missingCount,
-        presentCount,
-        absentCount,
-        leaveCount
-      },
-      students: studentRows
-    };
-  }
-
-  // Missing Attendance Summary: Export / Print Report (Day-wise)
-  async getMissingAttendanceExportReport({ programId, classId, sectionId, date, sessionId }) {
-    const targetDate = date ? String(date).split('T')[0] : new Date().toISOString().split('T')[0];
-
-    let sessionName = 'All Sessions';
-    if (sessionId && sessionId !== 'all' && sessionId !== 'none' && sessionId !== 'undefined') {
-      try {
-        const sesDoc = await AcademicSession.findById(sessionId).select('name').lean();
-        if (sesDoc?.name) sessionName = sesDoc.name;
-      } catch (e) {}
-    }
-
-    let programFilterLabel = 'All Programs';
-    if (programId && programId !== '*' && programId !== 'all') {
-      try {
-        const pDoc = await Program.findById(programId).select('name').lean();
-        if (pDoc?.name) programFilterLabel = pDoc.name;
-      } catch (e) {}
-    }
+  /**
+   * Missing attendance for one date, per class / section unit. Shared by the grid, the student table and the export.
+   * - A unit's students are the active students currently in it (session filter as given).
+   * - A student is marked when they have a record that day (one record per student per day), whichever screen saved it.
+   * - A unit whose day is off (holiday, or a class holiday for the class / that section) is HOLIDAY, never missing.
+   *   Holiday beats leave and any other marking.
+   * - A sectioned class with students who have no section gets an extra "No section" unit, so nobody is left out.
+   */
+  async _missingAttendance({ programId, classId, sectionId, date, sessionId }) {
+    const targetDate = isValidDate(String(date || '').slice(0, 10)) ? String(date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+    const pick = (v) => v && v !== '*' && v !== 'all' && v !== 'none' && v !== 'undefined';
 
     const classQuery = {};
-    if (classId && classId !== '*' && classId !== 'all') {
-      classQuery._id = classId;
-    } else if (programId && programId !== '*' && programId !== 'all') {
-      classQuery.programId = programId;
-    }
-
-    const classes = await Class.find(classQuery).populate('programId', 'name code').sort({ name: 1 });
+    if (pick(classId)) classQuery._id = classId;
+    else if (pick(programId)) classQuery.programId = programId;
+    const classes = await Class.find(classQuery).populate('programId', 'name code').sort({ name: 1 }).lean();
     const classIds = classes.map(c => c._id);
 
     const sectionQuery = { classId: { $in: classIds } };
-    if (sectionId && sectionId !== '*' && sectionId !== 'all') {
-      sectionQuery._id = sectionId;
-    }
-    const allSections = await Section.find(sectionQuery).sort({ name: 1 });
-    const sectionsByClass = new Map();
-    allSections.forEach(s => {
-      const cId = String(s.classId);
-      if (!sectionsByClass.has(cId)) sectionsByClass.set(cId, []);
-      sectionsByClass.get(cId).push(s);
-    });
+    if (pick(sectionId)) sectionQuery._id = sectionId;
+    const sections = await Section.find(sectionQuery).sort({ name: 1 }).lean();
 
     const studentQuery = { classId: { $in: classIds }, ...ACTIVE_STUDENT_FILTER };
-    if (sessionId && sessionId !== 'all' && sessionId !== 'none' && sessionId !== 'undefined') {
-      studentQuery.$or = [{ sessionId }, { 'academicRecords.sessionId': sessionId }];
-    }
-    const allStudents = await Student.find(studentQuery, '_id classId sectionId');
-    const allStudentIds = allStudents.map(s => s._id);
+    if (pick(sessionId)) studentQuery.$or = [{ sessionId }, { 'academicRecords.sessionId': sessionId }];
+    if (pick(sectionId)) studentQuery.sectionId = sectionId;
+    const students = await Student.find(studentQuery).select('_id fName lName rollNumber fatherOrguardian parentOrGuardianName gender classId sectionId')
+      .sort({ rollNumber: 1 }).lean();
 
-    const studentsByClassSec = new Map();
-    allStudents.forEach(s => {
-      const cId = String(s.classId);
-      const sId = s.sectionId ? String(s.sectionId) : 'none';
-      const key = `${cId}__${sId}`;
-      if (!studentsByClassSec.has(key)) studentsByClassSec.set(key, []);
-      studentsByClassSec.get(key).push(String(s._id));
+    const [records, cal] = await Promise.all([
+      students.length
+        ? Attendance.find({ role: 'STUDENT', date: targetDate, studentId: { $in: students.map(s => s._id) } })
+          .populate('markedBy', 'name').populate('markedByStaffId', 'name').lean()
+        : [],
+      loadCalendar(targetDate, targetDate),
+    ]);
+    const recByStudent = latestByStudent(records);
 
-      const allKey = `${cId}__all`;
-      if (!studentsByClassSec.has(allKey)) studentsByClassSec.set(allKey, []);
-      studentsByClassSec.get(allKey).push(String(s._id));
-    });
-
-    const dateRegex = new RegExp(`^${targetDate}`);
-    const attRecords = await Attendance.find({
-      classId: { $in: classIds },
-      date: { $regex: dateRegex },
-      role: 'STUDENT',
-      studentId: { $in: allStudentIds }
-    }, '_id studentId classId sectionId status');
-
-    const approvedLeaves = await Leave.find({
-      studentId: { $in: allStudentIds },
-      applicantType: 'STUDENT',
-      status: { $regex: /^approved$/i },
-      fromDate: { $lte: targetDate },
-      toDate: { $gte: targetDate }
-    }, 'studentId');
-    const leaveStudentIds = new Set(approvedLeaves.map(l => String(l.studentId)));
-
-    const attMap = new Map();
-    attRecords.forEach(r => {
-      const cId = String(r.classId);
-      const secId = r.sectionId ? String(r.sectionId) : 'none';
-      const stId = String(r.studentId);
-      const status = String(r.status || '').toUpperCase();
-
-      const k1 = `${cId}__${secId}`;
-      const k2 = `${cId}__all`;
-
-      [k1, k2].forEach(k => {
-        if (!attMap.has(k)) attMap.set(k, []);
-        attMap.get(k).push({ studentId: stId, status });
-      });
-    });
-
-    const rows = [];
-
+    const units = [];
     for (const c of classes) {
       const cId = String(c._id);
-      const progName = c.programId?.name || programFilterLabel || 'General Program';
-      const className = c.name;
-      const classSections = sectionsByClass.get(cId) || [];
-      const hasSections = c.allowSections !== false && classSections.length > 0;
-
-      const units = [];
-      if (hasSections) {
-        classSections.forEach(sec => {
-          units.push({
-            sectionId: String(sec._id),
-            sectionName: sec.name,
-            key: `${cId}__${String(sec._id)}`
-          });
-        });
+      const classStudents = students.filter(s => String(s.classId) === cId);
+      const classSections = sections.filter(s => String(s.classId) === cId);
+      const unitDefs = [];
+      if (c.allowSections !== false && classSections.length > 0) {
+        classSections.forEach(sec => unitDefs.push({ section: sec, members: classStudents.filter(s => sameId(s.sectionId, sec._id)) }));
+        const noSection = classStudents.filter(s => !s.sectionId || !classSections.some(sec => sameId(sec._id, s.sectionId)));
+        if (noSection.length && !pick(sectionId)) unitDefs.push({ section: null, noSection: true, members: noSection });
       } else {
-        units.push({
-          sectionId: null,
-          sectionName: '',
-          key: `${cId}__none`
-        });
+        unitDefs.push({ section: null, members: classStudents });
       }
 
-      for (const unit of units) {
-        const secId = unit.sectionId;
-        const secName = unit.sectionName;
-        const studentIdList = (hasSections ? studentsByClassSec.get(unit.key) : (studentsByClassSec.get(unit.key) || studentsByClassSec.get(`${cId}__all`))) || [];
-        const studentIdSet = new Set(studentIdList);
-        const totalStudents = studentIdList.length;
-
-        if (totalStudents === 0) {
-          rows.push({
-            programName: progName,
-            className,
-            sectionName: secName,
-            subjectName: 'Daily Attendance',
-            subjectCode: 'DAILY',
-            responsibleTeacher: 'Administration',
-            unmarkedCount: 0,
-            presentCount: 0,
-            leaveCount: 0,
-            absentCount: 0,
-            totalStudents: 0
-          });
-          continue;
-        }
-
-        const k = secId ? `${cId}__${secId}` : `${cId}__all`;
-        const records = (attMap.get(k) || []).filter(r => studentIdSet.has(r.studentId));
-
-        const markedIds = new Set();
-        let presentCount = 0;
-        let absentCount = 0;
-        let leaveCount = 0;
-
-        records.forEach(r => {
-          markedIds.add(r.studentId);
-          if (['PRESENT', 'LATE', 'HALF_DAY', 'HD'].includes(r.status)) {
-            presentCount++;
-          } else if (r.status === 'ABSENT') {
-            absentCount++;
-          } else if (r.status === 'LEAVE') {
-            leaveCount++;
-          }
+      for (const def of unitDefs) {
+        const off = cal.offDay(targetDate, c._id, def.section?._id || null);
+        const rows = def.members.map(s => {
+          const rec = off ? null : recByStudent.get(String(s._id));
+          return {
+            studentId: s._id,
+            rollNumber: s.rollNumber || '',
+            studentName: `${s.fName || ''} ${s.lName || ''}`.trim(),
+            fatherName: s.fatherOrguardian || s.parentOrGuardianName || '',
+            gender: s.gender,
+            status: off ? STATUS.HOLIDAY : (rec?.status || 'MISSING'),
+            isMissing: !off && !rec,
+            isHoliday: Boolean(off),
+            markedAt: rec ? (rec.markedAt || rec.createdAt) : null,
+            markedByName: rec ? (rec.markedByStaffId?.name || rec.markedBy?.name || '—') : '—',
+            notes: off ? off.title : (rec ? rec.notes || '' : 'Attendance not recorded'),
+          };
         });
-
-        studentIdList.forEach(stId => {
-          if (!markedIds.has(stId) && leaveStudentIds.has(stId)) {
-            markedIds.add(stId);
-            leaveCount++;
-          }
-        });
-
-        const unmarkedCount = Math.max(0, totalStudents - markedIds.size);
-
-        rows.push({
-          programName: progName,
-          className,
+        const t = tally(rows.filter(r => !r.isHoliday && !r.isMissing).map(r => r.status));
+        const total = rows.length;
+        const marked = off ? 0 : rows.filter(r => !r.isMissing).length;
+        const status = total === 0 ? 'NO_STUDENTS' : off ? 'HOLIDAY' : marked >= total ? 'COMPLETE' : 'MISSING';
+        const pName = c.programId?.name || '';
+        const secName = def.section?.name || (def.noSection ? 'No section' : null);
+        units.push({
+          classId: c._id,
+          className: c.name,
+          sectionId: def.section?._id || null,
           sectionName: secName,
-          subjectName: 'Daily Attendance',
-          subjectCode: 'DAILY',
-          responsibleTeacher: 'Administration',
-          unmarkedCount,
-          presentCount,
-          leaveCount,
-          absentCount,
-          totalStudents
+          programId: c.programId?._id || c.programId || null,
+          programName: pName,
+          programCode: c.programId?.code || '',
+          displayName: [pName, c.name, secName].filter(Boolean).join(' - '),
+          totalStudents: total,
+          markedStudents: marked,
+          missingStudents: status === 'MISSING' ? total - marked : 0,
+          presentCount: t.present,
+          absentCount: t.absent,
+          leaveCount: t.leave,
+          shortLeaveCount: t.shortLeave,
+          holidayTitle: off?.title || null,
+          status,
+          isComplete: status === 'COMPLETE',
+          isMissing: status === 'MISSING',
+          isHoliday: status === 'HOLIDAY',
+          isNoStudents: status === 'NO_STUDENTS',
+          students: rows,
         });
       }
     }
+    return { targetDate, units };
+  }
 
-    const totals = {
-      totalUnits: rows.length,
-      totalClasses: rows.length,
-      totalSubjects: rows.length,
-      totalStudents: rows.reduce((sum, r) => sum + r.totalStudents, 0),
-      unmarkedCount: rows.reduce((sum, r) => sum + r.unmarkedCount, 0),
-      presentCount: rows.reduce((sum, r) => sum + r.presentCount, 0),
-      leaveCount: rows.reduce((sum, r) => sum + r.leaveCount, 0),
-      absentCount: rows.reduce((sum, r) => sum + r.absentCount, 0),
-    };
-
+  // Missing Attendance: Level 1 (classes / sections grid)
+  async getMissingAttendanceClassesSummary({ programId, date, sessionId }) {
+    const { targetDate, units } = await this._missingAttendance({ programId, date, sessionId });
+    const list = units.map(({ students, ...u }) => ({ ...u, totalSubjects: 1, markedSubjects: u.isComplete ? 1 : 0, missingSubjects: u.isMissing ? 1 : 0 }));
     return {
       date: targetDate,
-      programName: programFilterLabel,
-      sessionName,
+      summary: {
+        totalUnits: list.length,
+        completeUnits: list.filter(u => u.isComplete).length,
+        missingUnits: list.filter(u => u.isMissing).length,
+        holidayUnits: list.filter(u => u.isHoliday).length,
+        noStudentsUnits: list.filter(u => u.isNoStudents).length,
+      },
+      units: list,
+    };
+  }
+
+  // Missing Attendance: Level 2 (kept for older screens: one "Daily Attendance" row for a class / section)
+  async getMissingAttendanceSubjectsSummary({ classId, sectionId, date, sessionId }) {
+    const classDoc = await Class.findById(classId).populate('programId', 'name code').lean();
+    if (!classDoc) throw httpError(404, 'Class not found');
+    const sec = classDoc.allowSections !== false && sectionId && sectionId !== '*' && sectionId !== 'all' ? sectionId : null;
+    const { targetDate, units } = await this._missingAttendance({ classId, sectionId: sec, date, sessionId });
+    const total = units.reduce((n, u) => n + u.totalStudents, 0);
+    const marked = units.reduce((n, u) => n + u.markedStudents, 0);
+    const missing = units.reduce((n, u) => n + u.missingStudents, 0);
+    const holiday = units.length > 0 && units.every(u => u.isHoliday || u.isNoStudents) && units.some(u => u.isHoliday);
+    const status = total === 0 ? 'NO_STUDENTS' : holiday ? 'HOLIDAY' : missing === 0 ? 'COMPLETE' : 'MISSING';
+    return {
+      class: { id: classDoc._id, name: classDoc.name },
+      section: sec ? { id: sec, name: units[0]?.sectionName || '' } : null,
+      program: classDoc.programId ? { id: classDoc.programId._id, name: classDoc.programId.name, code: classDoc.programId.code } : null,
+      date: targetDate,
+      totalStudents: total,
+      isNoStudents: total === 0,
+      summary: { totalSubjects: 1, completeSubjects: status === 'COMPLETE' ? 1 : 0, missingSubjects: status === 'MISSING' ? 1 : 0, noStudentsSubjects: total === 0 ? 1 : 0 },
+      subjects: [{
+        subjectId: 'daily', id: 'daily', subjectName: 'Daily Attendance', name: 'Daily Attendance', subjectCode: 'DAILY', code: 'DAILY',
+        creditHours: null, teacherName: 'Class teacher', totalStudents: total, markedStudents: marked, missingStudents: missing,
+        status, isComplete: status === 'COMPLETE', isHoliday: status === 'HOLIDAY', isNoStudents: total === 0,
+      }],
+    };
+  }
+
+  // Missing Attendance: Level 3 (student table for one class / section)
+  async getMissingAttendanceStudentsSummary({ classId, sectionId, date, sessionId }) {
+    const classDoc = await Class.findById(classId).populate('programId', 'name code').lean();
+    if (!classDoc) throw httpError(404, 'Class not found');
+    const sec = classDoc.allowSections !== false && sectionId && sectionId !== '*' && sectionId !== 'all' ? sectionId : null;
+    const { targetDate, units } = await this._missingAttendance({ classId, sectionId: sec, date, sessionId });
+    const studentRows = units.flatMap(u => u.students);
+    const sum = (k) => units.reduce((n, u) => n + u[k], 0);
+    return {
+      class: { id: classDoc._id, name: classDoc.name },
+      section: sec ? { id: sec, name: units[0]?.sectionName || '' } : null,
+      program: classDoc.programId ? { id: classDoc.programId._id, name: classDoc.programId.name, code: classDoc.programId.code } : null,
+      subject: { id: 'daily', name: 'Daily Attendance', code: 'DAILY' },
+      assignedTeacher: 'Class teacher',
+      date: targetDate,
+      holidayTitle: units.find(u => u.isHoliday)?.holidayTitle || null,
+      summary: {
+        totalStudents: studentRows.length,
+        markedCount: sum('markedStudents'),
+        missingCount: sum('missingStudents'),
+        holidayCount: studentRows.filter(r => r.isHoliday).length,
+        presentCount: sum('presentCount'),
+        absentCount: sum('absentCount'),
+        leaveCount: sum('leaveCount'),
+        shortLeaveCount: sum('shortLeaveCount'),
+      },
+      students: studentRows,
+    };
+  }
+
+  // Missing Attendance: export / print (one row per class / section)
+  async getMissingAttendanceExportReport({ programId, classId, sectionId, date, sessionId }) {
+    const pick = (v) => v && v !== '*' && v !== 'all' && v !== 'none' && v !== 'undefined';
+    const [sesDoc, progDoc] = await Promise.all([
+      pick(sessionId) && mongoose.Types.ObjectId.isValid(sessionId) ? AcademicSession.findById(sessionId).select('name').lean() : null,
+      pick(programId) && mongoose.Types.ObjectId.isValid(programId) ? Program.findById(programId).select('name').lean() : null,
+    ]);
+    const { targetDate, units } = await this._missingAttendance({ programId, classId, sectionId, date, sessionId });
+    const rows = units.map(u => ({
+      programName: u.programName || progDoc?.name || '—',
+      className: u.className,
+      sectionName: u.sectionName || '',
+      subjectName: 'Daily Attendance',
+      subjectCode: 'DAILY',
+      responsibleTeacher: 'Class teacher',
+      status: u.status,
+      holidayTitle: u.holidayTitle,
+      unmarkedCount: u.missingStudents,
+      presentCount: u.presentCount,
+      absentCount: u.absentCount,
+      leaveCount: u.leaveCount,
+      shortLeaveCount: u.shortLeaveCount,
+      totalStudents: u.totalStudents,
+    }));
+    const sum = (k) => rows.reduce((n, r) => n + r[k], 0);
+    return {
+      date: targetDate,
+      programName: progDoc?.name || 'All Programs',
+      sessionName: sesDoc?.name || 'All Sessions',
       rows,
-      totals
+      totals: {
+        totalUnits: rows.length,
+        totalClasses: rows.length,
+        totalSubjects: rows.length,
+        holidayUnits: rows.filter(r => r.status === 'HOLIDAY').length,
+        totalStudents: sum('totalStudents'),
+        unmarkedCount: sum('unmarkedCount'),
+        presentCount: sum('presentCount'),
+        absentCount: sum('absentCount'),
+        leaveCount: sum('leaveCount'),
+        shortLeaveCount: sum('shortLeaveCount'),
+      },
     };
   }
 }

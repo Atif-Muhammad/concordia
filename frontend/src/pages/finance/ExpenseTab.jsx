@@ -1,4 +1,6 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useMemo } from "react";
+import { DatePicker } from "@/components/ui/date-picker";
+import { formatLocalDate } from "@/lib/utils";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -69,22 +71,6 @@ const getCurrentMonthRange = () => {
   return getMonthDateRange(month);
 };
 
-const DEFAULT_EXPENSE_CATEGORY_MAP = {
-  Bills: ["Electricity Bill", "Gas Bill", "Water Bill", "Internet Bill", "Telephone Bill", "Generator Fuel"],
-  Payroll: ["Teaching Salaries", "Non-Teaching Salaries", "Contract Wages", "Bonuses", "Payroll Taxes"],
-  Operations: ["Office Supplies", "Printing & Stationery", "Software Subscription", "Bank Charges", "Courier"],
-  Maintenance: ["Building Repair", "Equipment Repair", "Vehicle Maintenance", "Cleaning", "Security Services"],
-  Academic: ["Books & Library", "Lab Consumables", "Exam Material", "Training & Workshops", "Sports Material"],
-  StudentWelfare: ["Scholarships", "Events", "Medical Support", "Transport Support", "Meal Support"],
-  Hostel: ["Hostel Food", "Hostel Utilities", "Hostel Maintenance", "Hostel Supplies"],
-  Compliance: ["Tax Payment", "Legal Fee", "Licensing & NOC", "Audit Fee", "Insurance"],
-  Miscellaneous: ["Donation", "Emergency", "Petty Cash", "Other"],
-  Inventory: ["Inventory Purchase", "Inventory Maintenance"],
-  Salaries: ["Salary Payment"],
-  "Utility Bills": ["Electricity Bill", "Gas Bill", "Water Bill", "Internet Bill", "Telephone Bill"],
-  Supplies: ["General Supplies"],
-  Other: ["Other"],
-};
 
 export default function ExpenseTab() {
   const { toast } = useToast();
@@ -95,22 +81,11 @@ export default function ExpenseTab() {
     queryFn: () => getFinanceCategories("EXPENSE"),
   });
 
-  const EXPENSE_CATEGORY_MAP = useMemo(() => {
-    if (!dynamicCategories || dynamicCategories.length === 0) {
-      return DEFAULT_EXPENSE_CATEGORY_MAP;
-    }
-    const map = {};
-    dynamicCategories.forEach((cat) => {
-      map[cat.name] = cat.subCategories || [];
-    });
-    // Fallback ensure defaults are present
-    Object.keys(DEFAULT_EXPENSE_CATEGORY_MAP).forEach((key) => {
-      if (!map[key]) {
-        map[key] = DEFAULT_EXPENSE_CATEGORY_MAP[key];
-      }
-    });
-    return map;
-  }, [dynamicCategories]);
+  // Categories come only from Finance Settings
+  const EXPENSE_CATEGORY_MAP = useMemo(
+    () => Object.fromEntries(dynamicCategories.map((cat) => [cat.name, cat.subCategories || []])),
+    [dynamicCategories]
+  );
 
   const EXPENSE_CATEGORIES = useMemo(
     () => Object.keys(EXPENSE_CATEGORY_MAP),
@@ -126,9 +101,9 @@ export default function ExpenseTab() {
   const [appliedExpenseFilter, setAppliedExpenseFilter] = useState(() => getCurrentMonthRange());
 
   const [expenseFormData, setExpenseFormData] = useState({
-    date: new Date().toISOString().split("T")[0],
-    category: "Bills",
-    subCategory: "Electricity Bill",
+    date: formatLocalDate(new Date()),
+    category: "",
+    subCategory: "",
     description: "",
     amount: 0,
     walletId: "",
@@ -150,20 +125,10 @@ export default function ExpenseTab() {
     (Array.isArray(walletsResponse) ? walletsResponse : [])
   ).filter((w) => w.status === "ACTIVE");
 
-  // Pre-select United Bank Limited (Main Account) as default wallet
-  useEffect(() => {
-    if (activeWallets.length > 0 && !expenseFormData.walletId) {
-      const ubl = activeWallets.find((w) => /United Bank Limited/i.test(w.name)) ||
-                  activeWallets.find((w) => w.type === "BANK") ||
-                  activeWallets[0];
-      if (ubl) {
-        setExpenseFormData((prev) => ({ ...prev, walletId: (ubl.id || ubl._id).toString() }));
-      }
-    }
-  }, [activeWallets, expenseFormData.walletId]);
 
-  const { currentUser, canCreate, canDelete, canApprove } = usePermissions("Finance", "expense");
-  const canApproveExpense = canApprove;
+  const { currentUser, canCreate, canDelete, hasAction } = usePermissions("Finance", "expense");
+  // Same rule as the backend: the Approvals permission (not Edit) approves and rejects
+  const canApproveExpense = hasAction("approve");
 
   const handlePrintReceipt = async (item) => {
     await printExpenseReceipt({
@@ -197,7 +162,6 @@ export default function ExpenseTab() {
     mutationFn: createFinanceExpense,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["financeExpense"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboardExpense"] });
       queryClient.invalidateQueries({ queryKey: ["reportsExpense"] });
       queryClient.invalidateQueries({ queryKey: ["financeReportsAnalytics"] });
       queryClient.invalidateQueries({ queryKey: ["wallets"] });
@@ -208,9 +172,9 @@ export default function ExpenseTab() {
       toast({ title: "Expense submitted successfully" });
       setExpenseOpen(false);
       setExpenseFormData({
-        date: new Date().toISOString().split("T")[0],
-        category: "Bills",
-        subCategory: "Electricity Bill",
+        date: formatLocalDate(new Date()),
+        category: "",
+        subCategory: "",
         description: "",
         amount: 0,
         walletId: "",
@@ -225,7 +189,6 @@ export default function ExpenseTab() {
     mutationFn: deleteFinanceExpense,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["financeExpense"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboardExpense"] });
       queryClient.invalidateQueries({ queryKey: ["reportsExpense"] });
       queryClient.invalidateQueries({ queryKey: ["financeReportsAnalytics"] });
       queryClient.invalidateQueries({ queryKey: ["wallets"] });
@@ -245,7 +208,6 @@ export default function ExpenseTab() {
     mutationFn: approveFinanceExpense,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["financeExpense"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboardExpense"] });
       queryClient.invalidateQueries({ queryKey: ["reportsExpense"] });
       queryClient.invalidateQueries({ queryKey: ["financeReportsAnalytics"] });
       queryClient.invalidateQueries({ queryKey: ["financeClosing"] });
@@ -267,7 +229,6 @@ export default function ExpenseTab() {
     mutationFn: rejectFinanceExpense,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["financeExpense"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboardExpense"] });
       queryClient.invalidateQueries({ queryKey: ["reportsExpense"] });
       queryClient.invalidateQueries({ queryKey: ["financeReportsAnalytics"] });
       queryClient.invalidateQueries({ queryKey: ["financeClosing"] });
@@ -286,7 +247,7 @@ export default function ExpenseTab() {
   });
 
   const handleAddExpense = () => {
-    if (!expenseFormData.description || !expenseFormData.amount) {
+    if (!expenseFormData.category || !expenseFormData.description || !(expenseFormData.amount > 0)) {
       toast({ title: "Please fill required fields", variant: "destructive" });
       return;
     }
@@ -353,20 +314,18 @@ export default function ExpenseTab() {
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 sm:gap-3 mt-3">
             <div>
               <Label className="text-xs">From</Label>
-              <Input
-                type="date"
+              <DatePicker
                 className="h-8 text-xs"
                 value={expenseDateFrom}
-                onChange={(e) => setExpenseDateFrom(e.target.value)}
+                onChange={(v) => setExpenseDateFrom(v)}
               />
             </div>
             <div>
               <Label className="text-xs">To</Label>
-              <Input
-                type="date"
+              <DatePicker
                 className="h-8 text-xs"
                 value={expenseDateTo}
-                onChange={(e) => setExpenseDateTo(e.target.value)}
+                onChange={(v) => setExpenseDateTo(v)}
               />
             </div>
             <div>
@@ -383,7 +342,7 @@ export default function ExpenseTab() {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">All Categories</SelectItem>
-                  {EXPENSE_CATEGORIES.map((cat) => (
+                  {[...new Set([...EXPENSE_CATEGORIES, ...expenseData.map((e) => e.category).filter(Boolean)])].map((cat) => (
                     <SelectItem key={cat} value={cat}>
                       {cat}
                     </SelectItem>
@@ -796,11 +755,11 @@ export default function ExpenseTab() {
           <div className="space-y-4">
             <div>
               <Label>Date</Label>
-              <Input
-                type="date"
+              <DatePicker
                 value={expenseFormData.date}
-                onChange={(e) =>
-                  setExpenseFormData({ ...expenseFormData, date: e.target.value })
+                max={formatLocalDate(new Date())}
+                onChange={(v) =>
+                  setExpenseFormData({ ...expenseFormData, date: v })
                 }
               />
             </div>
@@ -817,7 +776,7 @@ export default function ExpenseTab() {
                 }
               >
                 <SelectTrigger>
-                  <SelectValue />
+                  <SelectValue placeholder="Select category" />
                 </SelectTrigger>
                 <SelectContent>
                   {EXPENSE_CATEGORIES.map((category) => (
@@ -945,11 +904,7 @@ export default function ExpenseTab() {
           {expenseActionConfirm.action === "approve" && expenseActionConfirm.item ? (
             (() => {
               const item = expenseActionConfirm.item;
-              const ublWallet = activeWallets.find((w) => /United Bank Limited/i.test(w.name));
-              const currentWalletId =
-                selectedApprovalWalletId ||
-                item.walletId ||
-                (ublWallet ? (ublWallet.id || ublWallet._id) : (activeWallets.length > 0 ? (activeWallets[0].id || activeWallets[0]._id) : ""));
+              const currentWalletId = selectedApprovalWalletId || item.walletId || "";
               const selectedWallet =
                 activeWallets.find((w) => (w.id || w._id) === currentWalletId) ||
                 activeWallets.find((w) => (w.id || w._id) === item.walletId);

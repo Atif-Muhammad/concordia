@@ -1071,7 +1071,6 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
                                                 {Array.from({ length: calendarData.daysInMonth }, (_, i) => i + 1).map((day) => {
                                                     const rec = calendarData.recordMap.get(day);
                                                     const dObj = new Date(calendarData.year, calendarData.month - 1, day);
-                                                    const isSunday = dObj.getDay() === 0;
                                                     const dateStr = `${calendarData.year}-${String(calendarData.month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
                                                     const isToday = dateStr === calendarData.todayStr;
                                                     const isFuture = dateStr > calendarData.todayStr;
@@ -1096,7 +1095,7 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
                                                                 Absent
                                                             </span>
                                                         );
-                                                    } else if (status === "HALF_DAY" || status === "HALF DAY") {
+                                                    } else if (status === "HALF_DAY") {
                                                         cellBg = "bg-amber-50/80 border-amber-200 dark:bg-amber-950/25 dark:border-amber-800/60 hover:bg-amber-50 dark:hover:bg-amber-950/35";
                                                         badgeEl = (
                                                             <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500 text-white shadow-xs">
@@ -1111,24 +1110,17 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
                                                                 Leave ({lt})
                                                             </span>
                                                         );
-                                                    } else if (status === "HOLIDAY" || status === "HD") {
+                                                    } else if (status === "HOLIDAY") {
                                                         cellBg = "bg-purple-50/80 border-purple-200 dark:bg-purple-950/25 dark:border-purple-800/60 hover:bg-purple-50 dark:hover:bg-purple-950/35";
                                                         badgeEl = (
                                                             <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-purple-600 text-white shadow-xs">
                                                                 Holiday
                                                             </span>
                                                         );
-                                                    } else if (isSunday) {
-                                                        cellBg = "bg-muted/25 border-muted/50 text-muted-foreground";
-                                                        badgeEl = (
-                                                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-muted text-muted-foreground border">
-                                                                Off
-                                                            </span>
-                                                        );
                                                     }
 
                                                     const hoverTooltip = `${dateStr} (${rec?.dayOfWeek || dObj.toLocaleDateString("en-US", { weekday: "long" })})\nStatus: ${
-                                                        status === "NOT_MARKED" ? (isSunday ? "Sunday / Off" : isFuture ? "Upcoming" : "Not Marked") : status
+                                                        status === "NOT_MARKED" ? (isFuture ? "Upcoming" : "Not Marked") : status
                                                     }${rec?.checkInTime ? `\nCheck-in: ${formatTime12h(rec.checkInTime)}` : ""}${
                                                         rec?.checkOutTime ? `\nCheck-out: ${formatTime12h(rec.checkOutTime)}` : ""
                                                     }${rec?.notes ? `\nNotes: ${rec.notes}` : ""}${rec?.markedBy ? `\nMarked By: ${rec.markedBy}` : ""}`;
@@ -1144,7 +1136,7 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
                                                             {/* Top row: Day number & badge */}
                                                             <div className="flex items-center justify-between gap-1">
                                                                 <div className="flex items-center gap-1">
-                                                                    <span className={`text-sm font-bold ${isSunday ? "text-rose-500" : "text-foreground"}`}>
+                                                                    <span className="text-sm font-bold text-foreground">
                                                                         {day}
                                                                     </span>
                                                                     {isToday && (
@@ -1186,7 +1178,7 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
                                                                     </div>
                                                                 )}
 
-                                                                {(status === "HALF_DAY" || status === "HALF DAY") && (
+                                                                {(status === "HALF_DAY") && (
                                                                     <div className="text-[10px] space-y-0.5">
                                                                         <div className="flex items-center gap-1 text-amber-800 dark:text-amber-300 font-medium">
                                                                             <Clock className="w-2.5 h-2.5 shrink-0" />
@@ -1208,7 +1200,7 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
                                                                     </div>
                                                                 )}
 
-                                                                {(status === "HOLIDAY" || status === "HD") && (
+                                                                {(status === "HOLIDAY") && (
                                                                     <div className="text-[10px] text-purple-700 dark:text-purple-300">
                                                                         <p className="truncate font-medium" title={rec?.notes || "Holiday"}>
                                                                             {rec?.notes || "Holiday"}
@@ -1218,9 +1210,7 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
 
                                                                 {status === "NOT_MARKED" && (
                                                                     <div className="text-[10px]">
-                                                                        {isSunday ? (
-                                                                            <span className="text-muted-foreground/60 italic">Weekend</span>
-                                                                        ) : isFuture ? (
+                                                                        {isFuture ? (
                                                                             <span className="text-muted-foreground/40 italic">Upcoming</span>
                                                                         ) : (
                                                                             <span className="text-muted-foreground/50 italic">Not marked</span>
@@ -1296,17 +1286,16 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
                                         </TableHeader>
                                         <TableBody>
                                             {attendanceHistoryData.records.map((rec) => {
-                                                const isSun = rec.isSunday;
                                                 return (
                                                     <TableRow
                                                         key={rec.date}
-                                                        className={isSun ? "bg-muted/20 text-muted-foreground" : ""}
+                                                        
                                                     >
                                                         <TableCell className="py-2 px-3 text-xs font-medium whitespace-nowrap">
                                                             {rec.date}
                                                         </TableCell>
                                                         <TableCell className="py-2 px-3 text-xs whitespace-nowrap">
-                                                            <span className={isSun ? "font-semibold text-rose-500" : ""}>
+                                                            <span>
                                                                 {rec.dayOfWeek}
                                                             </span>
                                                         </TableCell>
@@ -1319,7 +1308,7 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
                                                                 <Badge variant="destructive" className="text-[10px]">
                                                                     ABSENT
                                                                 </Badge>
-                                                            ) : rec.status === "HALF_DAY" || rec.status === "HALF DAY" ? (
+                                                            ) : rec.status === "HALF_DAY" ? (
                                                                 <Badge variant="secondary" className="text-[10px] bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-200">
                                                                     HALF DAY
                                                                 </Badge>
@@ -1327,7 +1316,7 @@ function StaffDetailView({ staffId, onBack, onEdit, onReviseSalary, onViewIdCard
                                                                 <Badge variant="outline" className="text-[10px] bg-blue-50 text-blue-700 border-blue-300 dark:bg-blue-950 dark:text-blue-300">
                                                                     LEAVE {rec.leaveType ? `(${rec.leaveType.toUpperCase()})` : ""}
                                                                 </Badge>
-                                                            ) : rec.status === "HOLIDAY" || rec.status === "HD" ? (
+                                                            ) : rec.status === "HOLIDAY" ? (
                                                                 <Badge variant="outline" className="text-[10px] bg-purple-50 text-purple-700 border-purple-300 dark:bg-purple-950 dark:text-purple-300">
                                                                     HOLIDAY
                                                                 </Badge>

@@ -1558,6 +1558,7 @@ module.exports = {
   PaymentError,
   DEFAULT_HEAD_PRIORITY,
   pktDay,
+  pktDateString,
   computeLateFee,
   pendingOf,
   buildChallanLines,

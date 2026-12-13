@@ -101,6 +101,7 @@ test('Catalog & handler exports for Pages 32-48 match exact keys without campus 
       [35, 'payroll-monthly-register'],
       [36, 'finance-income-expense'],
       [37, 'finance-cash-bank-book'],
+      [53, 'finance-wallet-report'],
     ]
   );
   for (const c of staffHrMod.CATALOG) {
@@ -185,6 +186,7 @@ test('Page 33 staff-attendance-punctuality: separates approved Leave from unappr
   stubMethod(models.Department, 'find', () => makeChain([deptA]));
   stubMethod(models.Staff, 'find', () => makeChain([s1]));
   stubMethod(models.Holiday, 'find', () => makeChain([]));
+  stubMethod(models.AttendanceSkip, 'find', () => makeChain([]));
   // 2 present + 1 late (=3 present) + 1 unapproved ABSENT + 1 ABSENT covered by approved leave
   stubMethod(models.Attendance, 'find', () => makeChain([
     { staffId: s1._id, role: 'STAFF', date: '2026-10-05', status: 'PRESENT' },
@@ -297,10 +299,12 @@ test('Page 36 finance-income-expense: discloses CASH vs ACCRUAL basis and produc
     return makeChain([{ amountPaid: 120000, paidDate: new Date('2026-10-10'), status: 'ACTIVE', challanType: 'FeeChallan' }]);
   });
   stubMethod(models.FinanceIncome, 'find', () => makeChain([{ category: 'Transport Fee', amount: 15000, date: '2026-10-12' }]));
-  stubMethod(models.Payroll, 'find', () => makeChain([{ netSalary: 80000, paidAmount: 50000, status: 'PARTIALLY_PAID' }]));
+  stubMethod(models.Payroll, 'find', () => makeChain([{ month: '2026-10', netSalary: 80000, paidAmount: 50000, status: 'PARTIALLY_PAID' }]));
   stubMethod(models.FinanceExpense, 'find', () => makeChain([{ category: 'Utilities', amount: 10000, status: 'Approved', date: '2026-10-15' }]));
   stubMethod(models.HostelExpense, 'find', () => makeChain([{ title: 'Mess Gas', category: 'Mess', amount: 5000, date: '2026-10-18' }]));
   stubMethod(models.InventoryExpense, 'find', () => makeChain([{ expenseType: 'Stationery', amount: 3000, date: '2026-10-19' }]));
+  stubMethod(models.HostelInventory, 'find', () => makeChain([]));
+  stubMethod(models.InventoryItem, 'find', () => makeChain([]));
 
   const cashRes = await staffHrMod.HANDLERS['finance-income-expense']({ month: '2026-10', basis: 'CASH' }, ADMIN_USER);
   assert.match(cashRes.insight.message, /Cash basis/i);
@@ -565,21 +569,7 @@ test('Page 44 combined-student-risk-watchlist: deduplicates students across mult
   assert.equal(res.rows[0].latestExamPct, '35.0%');
 });
 
-test('Page 45 combined-class-health: explicitly includes underlying source date windows in insight', async () => {
-  setupDefaultUserAndSessionStubs(null);
-  const prog = { _id: OID('401'), name: 'BSCS' };
-  const cls = { _id: OID('402'), name: 'Sem 1' };
-  const stu = { _id: OID('501'), programId: prog, classId: cls, status: 'Active' };
-  stubMethod(models.Student, 'find', () => makeChain([stu]));
-  stubMethod(models.Attendance, 'find', () => makeChain([{ studentId: stu._id, status: 'PRESENT', date: '2026-10-01' }]));
-  stubMethod(models.FeeChallan, 'find', () => makeChain([{ studentId: stu._id, netPayable: 50000, paidAmount: 40000, status: 'PARTIAL' }]));
-  stubMethod(models.ExamResult, 'find', () => makeChain([{ studentId: stu._id, examId: { passPercentage: 50, startDate: '2026-10-31' }, percentage: 75 }]));
-
-  const res = await opsExecMod.HANDLERS['combined-class-health']({ dateFrom: '2026-10-01', dateTo: '2026-10-31' }, ADMIN_USER);
-  assert.equal(res.rows.length, 1);
-  assert.match(res.insight.message, /2026-10-01/);
-  assert.match(res.insight.message, /2026-10-31/);
-});
+// Page 45 combined-class-health: covered on a real test database in class_health_report.integration.test.js
 
 test('Page 46 combined-admission-first-fee: strictly joins inquiry -> student -> installmentNumber 1', async () => {
   setupDefaultUserAndSessionStubs(null);

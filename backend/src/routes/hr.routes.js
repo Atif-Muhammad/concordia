@@ -3,6 +3,7 @@ const router = express.Router();
 const hrController = require('../controllers/hr.controller');
 const attendanceController = require('../controllers/attendance.controller');
 const { authMiddleware } = require('../middlewares/auth');
+const { checkPermission } = require('../middlewares/rbac');
 
 // Payroll Settings
 router.get('/payroll-settings', hrController.getSettings);
@@ -46,9 +47,9 @@ router.get('/staff-leave-balance/:staffId', attendanceController.getStaffLeaveBa
 router.get('/staff/:staffId/attendance', attendanceController.getStaffAttendanceHistory);
 
 // Holidays
-router.get('/holidays', attendanceController.getHolidays);
-router.post('/holidays', authMiddleware, attendanceController.createHoliday);
-router.delete('/holidays', authMiddleware, attendanceController.deleteHoliday);
+router.get('/holidays', authMiddleware, attendanceController.getHolidays);
+router.post('/holidays', authMiddleware, checkPermission('HR & Payroll', 'holidays', 'create'), attendanceController.createHoliday);
+router.delete('/holidays', authMiddleware, checkPermission('HR & Payroll', 'holidays', 'delete'), attendanceController.deleteHoliday);
 
 // Reports
 router.get('/reports/payroll-month-wise', hrController.getPayrollMonthWiseReport);

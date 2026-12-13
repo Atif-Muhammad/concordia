@@ -101,6 +101,9 @@ const FinanceClosingSchema = new mongoose.Schema({
   }],
 }, { timestamps: true });
 
+// One closing per day (blocks two clicks racing past the duplicate check); dedupeFinanceClosings.js clears old duplicates
+FinanceClosingSchema.index({ date: 1 }, { unique: true });
+
 FinanceClosingSchema.virtual('id').get(function () {
   return this._id.toHexString();
 });

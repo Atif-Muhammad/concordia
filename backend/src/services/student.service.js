@@ -24,6 +24,7 @@ const {
   isStudentActive,
 } = require('../utils/studentStatus');
 const { validateSubjectSelection, setClassSubjects, subjectsForClass, enrolledSet, badRequest } = require('./studentSubjects');
+const { studentFilter } = require('../utils/teacherScope');
 const {
   buildFlexibleWhitespaceRegex,
   buildStudentSearchCondition,
@@ -87,8 +88,11 @@ class StudentService {
     }
   }
 
-  async getStudents(filters = {}) {
+  // scope: req.teacherScope (null = no limit); a teacher only lists the students of their own classes / sections
+  async getStudents(filters = {}, scope = null) {
     const andConditions = [];
+    const scopeCondition = studentFilter(scope);
+    if (scopeCondition) andConditions.push(scopeCondition);
 
     if (filters.status && filters.status !== 'all') {
       andConditions.push(buildStudentStatusCondition(filters.status));
@@ -1257,31 +1261,21 @@ class StudentService {
 
   async getAttendance(studentId) {
     if (!studentId || !mongoose.Types.ObjectId.isValid(studentId)) return [];
-    const records = await Attendance.find({ studentId })
+    // One record per student per day (unique index on Attendance)
+    const records = await Attendance.find({ studentId, role: 'STUDENT' })
       .populate('classId')
       .populate('sectionId')
       .populate('subjectId')
       .populate('sessionId')
       .sort({ date: 1 });
-
-    const seenDates = new Set();
-    const deduplicated = [];
-    for (const r of records) {
-      const dKey = (r.date || '').slice(0, 10);
-      if (!seenDates.has(dKey)) {
-        seenDates.add(dKey);
-        const obj = r.toObject ? r.toObject() : { ...r };
-        deduplicated.push({
-          ...obj,
-          id: (r._id || r.id)?.toString(),
-          class: r.classId,
-          section: r.sectionId,
-          subject: r.subjectId,
-          session: r.sessionId,
-        });
-      }
-    }
-    return deduplicated;
+    return records.map(r => ({
+      ...r.toObject(),
+      id: r._id.toString(),
+      class: r.classId,
+      section: r.sectionId,
+      subject: r.subjectId,
+      session: r.sessionId,
+    }));
   }
 
   async getResults(studentId) {

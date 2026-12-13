@@ -529,19 +529,16 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
       if (clsId && clsId !== marksFilterClass) return false;
     }
     if (isTeacher && teacherClassIds) {
-      if (!teacherClassIds.has(clsId)) return false;
-      const assignedSubSet = getTeacherAssignedSubjectsForClass(clsId);
-      if (assignedSubSet && assignedSubSet.size > 0) {
-        const markSubId = extractId(mark.subjectId || mark.subject);
-        const isAssigned =
-          assignedSubSet.has(markSubId) ||
-          subjects.some(
-            (s) =>
-              assignedSubSet.has(extractId(s.id || s._id)) &&
-              (s.name === mark.subject || s.name === mark.subjectName)
-          );
-        if (!isAssigned) return false;
-      }
+      // Same rule as the server: the subject teacher of that class / section, or its class teacher
+      const markSecId = extractId(mark.sectionId || mark.student?.sectionId || mark.student?.section);
+      const markSubId = extractId(mark.subjectId || mark.subject);
+      const covers = (m) =>
+        extractId(m.class || m.classId) === clsId &&
+        (!(m.section || m.sectionId) || extractId(m.section || m.sectionId) === markSecId);
+      const visible =
+        teacherClassMappings.some((m) => covers(m) && (m.isClassTeacher || (m.subjectIds || []).map(String).includes(markSubId))) ||
+        teacherSubjectsList.some((m) => covers(m) && extractId(m.subject || m.subjectId) === markSubId);
+      if (!visible) return false;
     }
     if (marksFilterProgram && marksFilterProgram !== "*") {
       const progId = extractId(
@@ -583,9 +580,27 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
   const examClassObj = classesData.find(c => extractId(c) === extractId(selectedExamForMarks?.classId || selectedExamForMarks?.class));
   const isBulkSectionApplicable = examClassObj ? examClassObj.allowSections !== false : true;
 
+  // A teacher only picks the sections they teach in the exam's class; "All Sections" only when one of their
+  // subjects covers the whole class
+  const bulkExamClassId = extractId(selectedExamForMarks?.classId || selectedExamForMarks?.class);
+  const teacherExamMappings = isTeacher
+    ? teacherSubjectsList.filter((m) => extractId(m.class || m.classId) === bulkExamClassId)
+    : [];
+  const canPickAllBulkSections = !isTeacher || teacherExamMappings.some((m) => !(m.section || m.sectionId));
   const bulkAvailableSections = !isBulkSectionApplicable
     ? []
-    : sectionsData.filter(s => extractId(s.classId || s.class) === extractId(selectedExamForMarks?.classId || selectedExamForMarks?.class));
+    : sectionsData.filter(
+        (s) =>
+          extractId(s.classId || s.class) === bulkExamClassId &&
+          (canPickAllBulkSections || teacherExamMappings.some((m) => extractId(m.section || m.sectionId) === extractId(s)))
+      );
+  const bulkSectionIdsKey = bulkAvailableSections.map((s) => extractId(s)).join(",");
+
+  useEffect(() => {
+    if (!bulkMarksDialog || !isBulkSectionApplicable || canPickAllBulkSections) return;
+    const ids = bulkSectionIdsKey ? bulkSectionIdsKey.split(",") : [];
+    if (!ids.includes(bulkSectionId)) setBulkSectionId(ids[0] || "");
+  }, [bulkMarksDialog, isBulkSectionApplicable, canPickAllBulkSections, bulkSectionIdsKey, bulkSectionId]);
 
   const { data: studentsForMarksEntry = [], isLoading: isLoadingStudents } = useQuery({
     queryKey: ["students", "marks-entry", extractId(selectedExamForMarks), bulkSectionId],
@@ -1046,7 +1061,7 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                             <SelectItem value="">Not Applicable</SelectItem>
                           ) : (
                             <>
-                              <SelectItem value="*">All Sections</SelectItem>
+                              {canPickAllBulkSections && <SelectItem value="*">All Sections</SelectItem>}
                               {bulkAvailableSections.map((s) => (
                                 <SelectItem key={extractId(s)} value={extractId(s)}>
                                   {s.name}

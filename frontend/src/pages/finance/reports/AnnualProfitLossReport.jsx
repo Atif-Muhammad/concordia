@@ -1,4 +1,6 @@
 import React, { useState, useMemo, useEffect } from "react";
+import ReportError from "./ReportError";
+import { YearPicker } from "@/components/ui/year-picker";
 import { useQuery } from "@tanstack/react-query";
 import * as XLSX from "xlsx";
 import { format } from "date-fns";
@@ -63,8 +65,11 @@ export default function AnnualProfitLossReport({ onBack }) {
   const { toast } = useToast();
 
   const currentYear = new Date().getFullYear();
-  const [selectedYear, setSelectedYear] = useState(String(currentYear));
-  const [yearSpan, setYearSpan] = useState("4"); // past 4 years
+  const [startYear, setStartYear] = useState(currentYear - 3);
+  const [endYear, setEndYear] = useState(currentYear);
+  const [pickedYear, setPickedYear] = useState(currentYear);
+  // The monthly breakdown year always lies inside the compared range
+  const selectedYear = Math.min(Math.max(pickedYear, startYear), endYear);
 
   // Logo data URL cache for print window
   const [logoDataUrl, setLogoDataUrl] = useState("");
@@ -80,26 +85,16 @@ export default function AnnualProfitLossReport({ onBack }) {
       .catch(() => {});
   }, []);
 
-  const startYear = currentYear - parseInt(yearSpan) + 1;
-
   const {
     data: reportData,
     isLoading,
     isFetching,
+    isError,
+    error,
     refetch,
   } = useQuery({
-    queryKey: [
-      "financeAnnualProfitLossReport",
-      startYear,
-      currentYear,
-      selectedYear,
-    ],
-    queryFn: () =>
-      getFinanceAnnualProfitLossReport({
-        startYear,
-        endYear: currentYear,
-        selectedYear: parseInt(selectedYear) || currentYear,
-      }),
+    queryKey: ["financeAnnualProfitLossReport", startYear, endYear, selectedYear],
+    queryFn: () => getFinanceAnnualProfitLossReport({ startYear, endYear, selectedYear }),
   });
 
   const yearlyComparison = reportData?.yearlyComparison || [];
@@ -136,7 +131,7 @@ export default function AnnualProfitLossReport({ onBack }) {
         expense: 0,
         netProfit: 0,
         marginPercentage: 0,
-        yoyGrowth: 0,
+        yoyGrowth: null,
         fees: 0,
         customIncome: 0,
         payroll: 0,
@@ -163,7 +158,7 @@ export default function AnnualProfitLossReport({ onBack }) {
         "Inventory Purchases (PKR)": row.inventoryExpense,
         "Net Operating Profit (PKR)": row.netProfit,
         "Profit Margin (%)": `${row.marginPercentage}%`,
-        "YoY Revenue Growth (%)": `${row.yoyGrowth}%`,
+        "YoY Revenue Growth (%)": row.yoyGrowth == null ? "—" : `${row.yoyGrowth}%`,
       }));
 
       const monthlyRows = monthlyBreakdown.map((m) => ({
@@ -264,7 +259,7 @@ export default function AnnualProfitLossReport({ onBack }) {
             <td>
               <div class="inst-name">Concordia College Peshawar</div>
               <div class="calligraphy-title">Annual Profit & Loss Report</div>
-              <div style="font-size: 10px; color: #64748b;">Yearly Multi-Year Comparative Audit (${startYear} - ${currentYear})</div>
+              <div style="font-size: 10px; color: #64748b;">Yearly Multi-Year Comparative Audit (${startYear} - ${endYear})</div>
             </td>
             <td style="text-align: right; vertical-align: top; font-size: 10px; color: #64748b;">
               Printed on: ${format(new Date(), "dd-MMM-yyyy hh:mm a")}
@@ -326,7 +321,7 @@ export default function AnnualProfitLossReport({ onBack }) {
                 </td>
                 <td class="num font-bold">${row.marginPercentage}%</td>
                 <td class="num ${row.yoyGrowth >= 0 ? "text-income" : "text-expense"}">
-                  ${row.yoyGrowth > 0 ? `+${row.yoyGrowth}%` : `${row.yoyGrowth}%`}
+                  ${row.yoyGrowth == null ? "—" : row.yoyGrowth > 0 ? `+${row.yoyGrowth}%` : `${row.yoyGrowth}%`}
                 </td>
               </tr>
             `).join("")}
@@ -380,6 +375,8 @@ export default function AnnualProfitLossReport({ onBack }) {
       printWindow,
     });
   };
+
+  if (isError) return <ReportError title="Annual Profit & Loss" error={error} onRetry={refetch} onBack={onBack} />;
 
   return (
     <div className="space-y-6">
@@ -435,34 +432,18 @@ export default function AnnualProfitLossReport({ onBack }) {
         </CardHeader>
 
         <CardContent className="p-4 sm:p-5 pt-0">
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 items-end">
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 items-end">
             <div>
-              <Label className="text-xs text-muted-foreground">Comparative Multi-Year Span</Label>
-              <Select value={yearSpan} onValueChange={setYearSpan}>
-                <SelectTrigger className="h-8 text-xs">
-                  <SelectValue placeholder="Select Range" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="3">Past 3 Years ({currentYear - 2} - {currentYear})</SelectItem>
-                  <SelectItem value="4">Past 4 Years ({currentYear - 3} - {currentYear})</SelectItem>
-                  <SelectItem value="5">Past 5 Years ({currentYear - 4} - {currentYear})</SelectItem>
-                </SelectContent>
-              </Select>
+              <Label className="text-xs text-muted-foreground">From Year</Label>
+              <YearPicker className="h-8 text-xs" value={startYear} max={endYear} onChange={setStartYear} />
             </div>
             <div>
-              <Label className="text-xs text-muted-foreground">Deep Dive Year (Monthly Breakdown)</Label>
-              <Select value={selectedYear} onValueChange={setSelectedYear}>
-                <SelectTrigger className="h-8 text-xs">
-                  <SelectValue placeholder="Select Year" />
-                </SelectTrigger>
-                <SelectContent>
-                  {yearlyComparison.map((row) => (
-                    <SelectItem key={row.year} value={String(row.year)}>
-                      Year {row.year} {row.year === currentYear ? "(Current)" : ""}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <Label className="text-xs text-muted-foreground">To Year</Label>
+              <YearPicker className="h-8 text-xs" value={endYear} min={startYear} max={currentYear} onChange={setEndYear} />
+            </div>
+            <div>
+              <Label className="text-xs text-muted-foreground">Monthly Breakdown Year</Label>
+              <YearPicker className="h-8 text-xs" value={selectedYear} min={startYear} max={endYear} onChange={setPickedYear} />
             </div>
             <div>
               <Button
@@ -526,7 +507,9 @@ export default function AnnualProfitLossReport({ onBack }) {
             {selectedYearSummary.marginPercentage}%
           </span>
           <span className="text-[10.5px] font-semibold whitespace-nowrap">
-            {selectedYearSummary.yoyGrowth >= 0 ? (
+            {selectedYearSummary.yoyGrowth == null ? (
+              <span className="text-muted-foreground">No previous-year revenue to compare</span>
+            ) : selectedYearSummary.yoyGrowth >= 0 ? (
               <span className="text-emerald-600 inline-flex items-center">
                 <ArrowUpRight className="h-3 w-3 inline mr-0.5" />+{selectedYearSummary.yoyGrowth}%
               </span>
@@ -668,7 +651,7 @@ export default function AnnualProfitLossReport({ onBack }) {
                     <TableRow
                       key={row.year}
                       className={`hover:bg-slate-50/60 cursor-pointer ${isSelected ? "bg-blue-50/40 font-semibold" : ""}`}
-                      onClick={() => setSelectedYear(String(row.year))}
+                      onClick={() => setPickedYear(row.year)}
                     >
                       <TableCell>
                         <Badge
@@ -706,7 +689,7 @@ export default function AnnualProfitLossReport({ onBack }) {
                         {row.marginPercentage}%
                       </TableCell>
                       <TableCell className="text-right font-mono text-xs">
-                        {row.yoyGrowth !== 0 ? (
+                        {row.yoyGrowth != null ? (
                           <span className={row.yoyGrowth > 0 ? "text-emerald-600 font-semibold" : "text-rose-600 font-semibold"}>
                             {row.yoyGrowth > 0 ? `+${row.yoyGrowth}%` : `${row.yoyGrowth}%`}
                           </span>

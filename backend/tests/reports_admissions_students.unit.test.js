@@ -416,12 +416,14 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
 
     stubCommonRefs({});
     stubMethod(models.Student, 'findById', () => makeChain(studentDoc));
+    stubMethod(models.Holiday, 'find', () => makeChain([]));
+    stubMethod(models.AttendanceSkip, 'find', () => makeChain([]));
     stubMethod(models.Attendance, 'find', () =>
       makeChain([
         { status: 'PRESENT', date: '2026-10-01' },
         { status: 'PRESENT', date: '2026-10-02' },
         { status: 'ABSENT', date: '2026-10-03' },
-        { status: 'HD', date: '2026-10-04' }, // excluded from denominator
+        { status: 'HOLIDAY', date: '2026-10-04' }, // excluded from denominator
       ])
     );
     const ch1 = new mongoose.Types.ObjectId();

@@ -209,7 +209,7 @@ export default function MostAbsentReportTab({ onBack }) {
         ? selectedSessionObj.startDate.slice(0, 10)
         : new Date(selectedSessionObj.startDate).toISOString().slice(0, 10);
     }
-    return "2026-01-01";
+    return null; // no session dates: nothing is fetched (no guessed range)
   }, [selectedSessionObj]);
 
   const sessionEndDate = useMemo(() => {
@@ -218,10 +218,11 @@ export default function MostAbsentReportTab({ onBack }) {
         ? selectedSessionObj.endDate.slice(0, 10)
         : new Date(selectedSessionObj.endDate).toISOString().slice(0, 10);
     }
-    return new Date().toISOString().slice(0, 10);
+    return null;
   }, [selectedSessionObj]);
 
   const sessionDateDisplay = useMemo(() => {
+    if (!sessionStartDate || !sessionEndDate) return "Session has no start / end date";
     try {
       const s = new Date(`${sessionStartDate}T00:00:00`).toLocaleDateString("en-US", {
         month: "short",
@@ -326,7 +327,7 @@ export default function MostAbsentReportTab({ onBack }) {
 
   // Query is ready once a Session is selected and at least one Program is chosen (or if user selects classes)
   const isFilterReady = Boolean(
-    reportSessionId &&
+    reportSessionId && sessionStartDate && sessionEndDate &&
       (selectedProgramIds.length > 0 || selectedClassIds.length > 0)
   );
 
@@ -394,31 +395,18 @@ export default function MostAbsentReportTab({ onBack }) {
         return true;
       })
       .map((student) => {
-        let present = 0;
-        let absent = 0;
-        let leave = 0;
-        let holiday = 0;
-
-        const attList = student.attendance || student.subjects?.[0]?.attendance || [];
-        attList.forEach((att) => {
-          const st = String(att.status || "").toLowerCase();
-          if (st === "present" || st === "short_leave" || st === "half_day" || st === "hd" || st === "late") {
-            present++;
-          } else if (st === "absent") {
-            absent++;
-          } else if (st === "leave") {
-            leave++;
-          } else if (st === "holiday") {
-            holiday++;
-          }
-        });
-
-        const totalClasses = present + absent + leave + holiday;
-        const effectiveTotal = totalClasses - holiday > 0 ? totalClasses - holiday : totalClasses;
+        // Counts from the server (utils/attendanceStatus.js): % = Present ÷ (Present + Absent + Leave)
+        const st = student.stats || {};
+        const present = st.present || 0;
+        const absent = st.absent || 0;
+        const leave = st.leave || 0;
+        const holiday = st.holiday || 0;
+        const shortLeave = st.shortLeave || 0;
+        const effectiveTotal = present + absent + leave;
+        const totalClasses = effectiveTotal;
         const absenceRate =
           effectiveTotal > 0 ? Math.round((absent / effectiveTotal) * 1000) / 10 : 0;
-        const attendanceRate =
-          effectiveTotal > 0 ? Math.round((present / effectiveTotal) * 1000) / 10 : 0;
+        const attendanceRate = st.attendanceRate ?? 0;
 
         return {
           id: student.id || student._id,
@@ -436,6 +424,7 @@ export default function MostAbsentReportTab({ onBack }) {
           absent,
           leave,
           holiday,
+          shortLeave,
           totalClasses,
           effectiveTotal,
           absenceRate,
@@ -550,6 +539,9 @@ export default function MostAbsentReportTab({ onBack }) {
             <td style="padding: 3px 4px; border: 1px solid #cbd5e1; text-align: center; font-size: 9px; color: #92400e;">
               ${s.leave}
             </td>
+            <td style="padding: 3px 4px; border: 1px solid #cbd5e1; text-align: center; font-size: 9px; color: #0284c7;">
+              ${s.shortLeave}
+            </td>
             <td style="padding: 3px 4px; border: 1px solid #cbd5e1; text-align: center; font-weight: 700; font-size: 9px; color: #dc2626;">
               ${s.absenceRate}%
             </td>
@@ -643,12 +635,13 @@ export default function MostAbsentReportTab({ onBack }) {
               <th style="width: 56px; background: #fee2e2; color: #991b1b;">Absences</th>
               <th style="width: 48px;">Present</th>
               <th style="width: 48px;">Leaves</th>
+              <th style="width: 48px;">Short Leave</th>
               <th style="width: 56px;">Absence %</th>
               <th style="width: 56px;">Att. %</th>
             </tr>
           </thead>
           <tbody>
-            ${rowsHtml || `<tr><td colspan="9" style="padding: 12px; text-align: center; color: #64748b;">No absent students recorded for this criteria.</td></tr>`}
+            ${rowsHtml || `<tr><td colspan="10" style="padding: 12px; text-align: center; color: #64748b;">No absent students recorded for this criteria.</td></tr>`}
           </tbody>
         </table>
 
@@ -888,6 +881,9 @@ export default function MostAbsentReportTab({ onBack }) {
                   <th className="py-2 px-2 text-center font-bold text-foreground border border-border w-16">
                     Leave
                   </th>
+                  <th className="py-2 px-2 text-center font-bold text-sky-700 dark:text-sky-400 border border-border w-16" title="Short leave: not in the %">
+                    Short Leave
+                  </th>
                   <th className="py-2 px-2 text-center font-bold text-rose-600 dark:text-rose-400 border border-border w-20">
                     Absence %
                   </th>
@@ -964,6 +960,10 @@ export default function MostAbsentReportTab({ onBack }) {
 
                       <td className="py-1 px-2 text-center font-mono font-semibold text-amber-700 dark:text-amber-400 border border-border">
                         {s.leave}
+                      </td>
+
+                      <td className="py-1 px-2 text-center font-mono font-semibold text-sky-700 dark:text-sky-400 border border-border">
+                        {s.shortLeave}
                       </td>
 
                       <td className="py-1 px-2 text-center font-mono font-bold text-rose-600 dark:text-rose-400 border border-border">

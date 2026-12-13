@@ -210,7 +210,7 @@ export default function RegularStudentsReportTab({ onBack }) {
         ? selectedSessionObj.startDate.slice(0, 10)
         : new Date(selectedSessionObj.startDate).toISOString().slice(0, 10);
     }
-    return "2026-01-01";
+    return null; // no session dates: nothing is fetched (no guessed range)
   }, [selectedSessionObj]);
 
   const sessionEndDate = useMemo(() => {
@@ -219,10 +219,11 @@ export default function RegularStudentsReportTab({ onBack }) {
         ? selectedSessionObj.endDate.slice(0, 10)
         : new Date(selectedSessionObj.endDate).toISOString().slice(0, 10);
     }
-    return new Date().toISOString().slice(0, 10);
+    return null;
   }, [selectedSessionObj]);
 
   const sessionDateDisplay = useMemo(() => {
+    if (!sessionStartDate || !sessionEndDate) return "Session has no start / end date";
     try {
       const s = new Date(`${sessionStartDate}T00:00:00`).toLocaleDateString("en-US", {
         month: "short",
@@ -325,7 +326,7 @@ export default function RegularStudentsReportTab({ onBack }) {
 
   // Query is ready once a Session is selected and at least one Program is chosen (or class selected)
   const isFilterReady = Boolean(
-    reportSessionId &&
+    reportSessionId && sessionStartDate && sessionEndDate &&
       (selectedProgramIds.length > 0 || selectedClassIds.length > 0)
   );
 
@@ -392,31 +393,19 @@ export default function RegularStudentsReportTab({ onBack }) {
         return true;
       })
       .map((student) => {
-        let present = 0;
-        let absent = 0;
-        let leave = 0;
-        let holiday = 0;
+        // Counts from the server (utils/attendanceStatus.js): % = Present ÷ (Present + Absent + Leave)
+        const st = student.stats || {};
+        const present = st.present || 0;
+        const absent = st.absent || 0;
+        const leave = st.leave || 0;
+        const holiday = st.holiday || 0;
+        const shortLeave = st.shortLeave || 0;
+        const effectiveTotal = present + absent + leave;
+        const totalClasses = effectiveTotal;
+        const attendanceRate = st.attendanceRate ?? 0;
 
-        const attList = student.attendance || student.subjects?.[0]?.attendance || [];
-        attList.forEach((att) => {
-          const st = String(att.status || "").toLowerCase();
-          if (st === "present" || st === "short_leave" || st === "half_day" || st === "hd" || st === "late") {
-            present++;
-          } else if (st === "absent") {
-            absent++;
-          } else if (st === "leave") {
-            leave++;
-          } else if (st === "holiday") {
-            holiday++;
-          }
-        });
-
-        const totalClasses = present + absent + leave + holiday;
-        const effectiveTotal = totalClasses - holiday > 0 ? totalClasses - holiday : totalClasses;
-        const attendanceRate =
-          effectiveTotal > 0 ? Math.round((present / effectiveTotal) * 1000) / 10 : 0;
-
-        const is100Percent = absent === 0 && leave === 0 && present > 0 && attendanceRate === 100;
+        // Fully regular: present every counted day, no absence, no leave and no short leave
+        const is100Percent = present > 0 && absent === 0 && leave === 0 && shortLeave === 0;
 
         return {
           id: student.id || student._id,
@@ -434,6 +423,7 @@ export default function RegularStudentsReportTab({ onBack }) {
           absent,
           leave,
           holiday,
+          shortLeave,
           totalClasses,
           effectiveTotal,
           attendanceRate,
@@ -687,11 +677,11 @@ export default function RegularStudentsReportTab({ onBack }) {
                 100% Regular Students Report
               </h1>
               <Badge variant="outline" className="text-[10.5px] border-emerald-300 text-emerald-700 dark:text-emerald-400 bg-emerald-50/50 dark:bg-emerald-950/30">
-                No Absences • No Leaves
+                No Absences • No Leaves • No Short Leaves
               </Badge>
             </div>
             <p className="text-xs text-muted-foreground mt-0.5">
-              Honor roll of students who maintained 100% attendance (0 absences and 0 leaves) during the academic session.
+              Honor roll of students who maintained 100% attendance (0 absences, 0 leaves and 0 short leaves) during the academic session.
             </p>
           </div>
         </div>

@@ -49,7 +49,7 @@ function sanitizeInstallments(installments, body = {}) {
 class StudentController {
   async getStudents(req, res, next) {
     try {
-      const students = await studentService.getStudents(req.query);
+      const students = await studentService.getStudents(req.query, req.teacherScope);
       res.json(students);
     } catch (err) {
       next(err);

@@ -5,15 +5,11 @@ const {
   Attendance,
   Leave,
   Payroll,
-  FinanceIncome,
   FinanceExpense,
-  HostelExpense,
-  InventoryExpense,
-  FeePaymentReceipt,
-  Holiday,
   Wallet,
   WalletTransaction,
   User,
+  ExtraChallan,
 } = require('../../models');
 const {
   parseMulti,
@@ -32,6 +28,8 @@ const {
   loadUserPermissions,
   canViewPrivateData,
 } = require('./reportHelpers');
+const { loadCalendar, datesBetween } = require('../workingDays');
+const { loadCashFlows } = require('../financeFlows');
 
 // ---------------------------------------------------------------------------
 // Shared Helpers (ponytail: keep permission, date, and dept matching concise)
@@ -318,7 +316,7 @@ async function buildStaffAttendancePunctuality(query = {}) {
     staffIds.length
       ? Attendance.find({
           staffId: { $in: staffIds },
-          role: { $in: ['STAFF', 'TEACHER', 'staff', 'teacher'] },
+          role: 'STAFF',
           date: { $regex: `^${escapeRegex(month)}` },
         }).lean()
       : [],
@@ -331,22 +329,11 @@ async function buildStaffAttendancePunctuality(query = {}) {
           toDate: { $gte: startStr },
         }).lean()
       : [],
-    Holiday.find({
-      $or: [
-        { date: { $regex: `^${escapeRegex(month)}` } },
-        { date: { $lte: endStr }, endDate: { $gte: startStr } },
-      ],
-    }).lean(),
+    loadCalendar(startStr, endStr),
   ]);
 
-  const holidayDates = new Set();
-  holidays.forEach(h => {
-    const s = String(h.date || '').slice(0, 10);
-    const e = String(h.endDate || s).slice(0, 10);
-    enumerateDateStrings(s, e).forEach(d => {
-      if (d.startsWith(month)) holidayDates.add(d);
-    });
-  });
+  // Holidays for everyone, ranges and yearly ones (services/workingDays.js)
+  const holidayDates = new Set(datesBetween(startStr, endStr).filter(d => holidays.holidayOn(d)));
 
   // Approved leave dates per staff (kept strictly separate from unapproved absence)
   const approvedLeaveDatesByStaff = new Map();
@@ -395,7 +382,7 @@ async function buildStaffAttendancePunctuality(query = {}) {
       const rec = recMap.get(d);
       if (!rec || !rec.status) return;
       const st = String(rec.status).toUpperCase();
-      if (st === 'HOLIDAY' || st === 'HD') return;
+      if (st === 'HOLIDAY') return;
       if (st === 'LEAVE') {
         approvedLeave += 1;
       } else if (st === 'LATE') {
@@ -859,7 +846,7 @@ async function buildFinanceIncomeExpense(query = {}) {
   const { start, end, startStr, endStr } = range;
 
   const expenseStatusMatch = hasAllStatus
-    ? { status: { $ne: 'Rejected' } }
+    ? { status: { $not: /^rejected$/i } }
     : rawStatuses.length > 0
       ? (() => {
           const cond = {};
@@ -870,25 +857,13 @@ async function buildFinanceIncomeExpense(query = {}) {
 
   const startMonth = startStr.slice(0, 7);
   const endMonth = endStr.slice(0, 7);
+  const defaultStatus = rawStatuses.length === 0;
 
-  const [feeReceipts, directIncomes, financeExpenses, hostelExpenses, inventoryExpenses, payrolls] = await Promise.all([
-    FeePaymentReceipt.find({
-      status: { $ne: 'VOID' },
-      paidDate: { $gte: start, $lte: end },
-    }).lean(),
-    FinanceIncome.find({ date: { $gte: startStr, $lte: endStr } }).lean(),
-    FinanceExpense.find({ ...expenseStatusMatch, date: { $gte: startStr, $lte: endStr } }).lean(),
-    HostelExpense.find({ date: { $gte: startStr, $lte: endStr } }).lean(),
-    InventoryExpense.find({ date: { $gte: startStr, $lte: endStr } }).lean(),
-    basis === 'ACCRUAL'
-      ? Payroll.find({ month: { $gte: startMonth, $lte: endMonth } }).lean()
-      : Payroll.find({
-          $or: [
-            { paymentDate: { $gte: start, $lte: end } },
-            { 'payments.paidAt': { $gte: start, $lte: end } },
-            { paymentDate: null, paidAmount: { $gt: 0 }, month: { $gte: startMonth, $lte: endMonth } },
-          ],
-        }).lean(),
+  // Same cash flows as every Finance screen; only accrual payroll and a non-default expense status read their own rows
+  const [flows, accrualPayrolls, statusExpenses] = await Promise.all([
+    loadCashFlows({ from: startStr, to: endStr }),
+    basis === 'ACCRUAL' ? Payroll.find({ month: { $gte: startMonth, $lte: endMonth } }).lean() : [],
+    defaultStatus ? [] : FinanceExpense.find({ ...expenseStatusMatch, date: { $gte: startStr, $lte: endStr } }).lean(),
   ]);
 
   const bucketMap = new Map();
@@ -900,53 +875,31 @@ async function buildFinanceIncomeExpense(query = {}) {
     row.expense += Number(exp || 0);
   };
 
-  feeReceipts.forEach(r => {
-    const label = r.challanType === 'HostelChallan'
-      ? 'Hostel / Boarding Fees'
-      : (r.challanType === 'ExtraChallan' ? 'Extra Challan Fees' : 'Tuition & Academic Fees');
-    addEntry(label, Number(r.amountPaid || 0), 0);
-  });
-
-  let otherIncomeTotal = 0;
-  directIncomes.forEach(inc => {
-    const amt = Number(inc.amount || 0);
-    otherIncomeTotal += amt;
-    addEntry(inc.category || 'Other Income', amt, 0);
-  });
-
-  // Payroll: CASH uses actual payments in period; ACCRUAL uses accrued netSalary
-  payrolls.forEach(p => {
-    let amt = 0;
-    if (basis === 'ACCRUAL') {
-      amt = Number(p.netSalary || 0);
-    } else if (Array.isArray(p.payments) && p.payments.length > 0) {
-      const inRangePayments = p.payments.filter(pay => {
-        const dt = pay.paidAt ? new Date(pay.paidAt) : (pay.paymentDate ? new Date(pay.paymentDate) : null);
-        return dt && dt >= start && dt <= end;
-      });
-      amt = inRangePayments.length > 0
-        ? inRangePayments.reduce((s, pay) => s + Number(pay.amount || 0), 0)
-        : (p.paymentDate && new Date(p.paymentDate) >= start && new Date(p.paymentDate) <= end
-          ? Number(p.paidAmount || 0)
-          : (p.paymentDate ? 0 : Number(p.paidAmount || 0)));
-    } else {
-      amt = Number(p.paidAmount || 0);
-    }
-    if (amt > 0) addEntry('Staff Payroll', 0, amt);
-  });
-
-  financeExpenses.forEach(e => addEntry(e.category || 'General Operations', 0, Number(e.amount || 0)));
-  hostelExpenses.forEach(e => addEntry(`Hostel — ${e.category || 'Operations'}`, 0, Number(e.amount || 0)));
-  inventoryExpenses.forEach(e => addEntry(`Inventory — ${e.expenseType || 'Maintenance'}`, 0, Number(e.amount || 0)));
+  const feeLabel = { 'Tuition Fee': 'Tuition & Academic Fees', 'Extra Challan': 'Extra Challan Fees', 'Hostel Challan': 'Hostel / Boarding Fees' };
+  for (const f of flows) {
+    if (f.group === 'FEE') addEntry(feeLabel[f.category], f.amount, 0);
+    else if (f.group === 'INCOME') addEntry(f.category || 'Other Income', f.amount, 0);
+    else if (f.group === 'PAYROLL') { if (basis === 'CASH') addEntry('Staff Payroll', 0, f.amount); }
+    else if (f.group === 'EXPENSE') { if (defaultStatus) addEntry(f.category || 'General Operations', 0, f.amount); }
+    else if (f.group === 'HOSTEL') addEntry(`Hostel — ${f.subCategory || 'Operations'}`, 0, f.amount);
+    else if (f.group === 'INVENTORY') addEntry(`Inventory — ${f.subCategory || 'Maintenance'}`, 0, f.amount);
+  }
+  accrualPayrolls.forEach(p => addEntry('Staff Payroll', 0, Number(p.netSalary || 0)));
+  statusExpenses.forEach(e => addEntry(e.category || 'General Operations', 0, Number(e.amount || 0)));
 
   let entries = Array.from(bucketMap.values());
-  if (query.category && query.category !== 'ALL' && query.category !== 'all') {
-    const target = String(query.category).trim().toLowerCase();
-    entries = entries.filter(e => e.category.toLowerCase().includes(target));
+  // Category filter: exact names; "Hostel Expenses" / "Inventory Expenses" pick every "Hostel — …" / "Inventory — …" row
+  const wanted = new Set(parseMulti(query.category).map(c => c.trim().toLowerCase()).filter(c => c && c !== 'all'));
+  if (wanted.size) {
+    const groupOf = (cat) => (cat.startsWith('Hostel — ') ? 'hostel expenses' : cat.startsWith('Inventory — ') ? 'inventory expenses' : null);
+    entries = entries.filter(e => wanted.has(e.category.toLowerCase()) || wanted.has(groupOf(e.category)));
   }
   entries.sort((a, b) => (b.income + b.expense) - (a.income + a.expense));
 
   const totalIncome = entries.reduce((s, e) => s + e.income, 0);
+  // Income that is not fee collection (Finance → Income), after the category filter like every other figure
+  const feeLabels = new Set(Object.values(feeLabel));
+  const otherIncomeTotal = entries.filter(e => !feeLabels.has(e.category)).reduce((s, e) => s + e.income, 0);
   const totalExpense = entries.reduce((s, e) => s + e.expense, 0);
   const netMovement = totalIncome - totalExpense;
 
@@ -1024,7 +977,13 @@ async function buildFinanceIncomeExpense(query = {}) {
 // Page 37 — Cash & Bank Book
 // ---------------------------------------------------------------------------
 
-async function buildFinanceCashBankBook(query = {}) {
+/**
+ * Wallet movements in a period, shared by the Cash & Bank Book and the Wallet Report.
+ * credit = money into a wallet, debit = money out (a reversal is stored as a negative amount, so it lands on the
+ * opposite side). Opening = the wallet's own opening entry + everything before the period; a wallet without an
+ * opening entry is worked back from today's balance (balance - in-period net - after-period net).
+ */
+async function loadWalletPeriod(query = {}) {
   const { startStr, endStr } = safeDateRange(query.dateFrom, query.dateTo, 30);
 
   const walletFilter = {};
@@ -1037,139 +996,114 @@ async function buildFinanceCashBankBook(query = {}) {
   applyMultiIdFilter(walletFilter, '_id', query.walletId);
 
   const wallets = await Wallet.find(walletFilter).sort({ type: 1, name: 1 }).lean();
-  const walletMap = new Map(wallets.map(w => [String(w._id), w]));
   const walletIds = wallets.map(w => w._id);
+  const [txList, allWallets] = await Promise.all([
+    walletIds.length
+      ? WalletTransaction.find({
+          $or: [{ sourceWallet: { $in: walletIds } }, { destinationWallet: { $in: walletIds } }],
+          transactionType: { $nin: ['OPENING_BALANCE', 'WALLET_CREATED', 'WALLET_UPDATED'] },
+        }).sort({ date: 1, createdAt: 1 }).lean()
+      : [],
+    Wallet.find({}).select('name').lean(), // names of the other side of transfers
+  ]);
+  const nameOf = new Map(allWallets.map(w => [String(w._id), w.name]));
 
-  const txList = walletIds.length
-    ? await WalletTransaction.find({
-        $or: [{ sourceWallet: { $in: walletIds } }, { destinationWallet: { $in: walletIds } }],
-        transactionType: { $nin: ['OPENING_BALANCE', 'WALLET_CREATED', 'WALLET_UPDATED'] },
-      })
-        .sort({ date: 1, createdAt: 1 })
-        .lean()
-    : [];
-
-  // Track per-wallet opening, pre-period net, in-period receipts/payments, post-period net
-  const walletStats = new Map();
-  wallets.forEach(w => {
-    walletStats.set(String(w._id), {
-      wallet: w,
-      preNet: 0,
-      inReceipts: 0,
-      inPayments: 0,
-      postNet: 0,
-    });
-  });
-
-  const ledgerEvents = [];
-
+  const stats = new Map(wallets.map(w => [String(w._id), { wallet: w, preNet: 0, credit: 0, debit: 0, postNet: 0 }]));
+  const events = [];
   for (const tx of txList) {
     const txDate = String(tx.date || toLocalDateStr(tx.createdAt || new Date())).slice(0, 10);
     const amt = Number(tx.amount || 0);
-    const srcId = tx.sourceWallet ? String(tx.sourceWallet) : null;
-    const dstId = tx.destinationWallet ? String(tx.destinationWallet) : null;
-
-    const recordImpact = (wId, delta) => {
-      const st = walletStats.get(wId);
+    const impact = (walletId, delta, side) => {
+      const st = stats.get(walletId);
       if (!st) return;
-      if (txDate < startStr) {
-        st.preNet += delta;
-      } else if (txDate > endStr) {
-        st.postNet += delta;
-      } else {
-        const receipt = delta >= 0 ? delta : 0;
-        const payment = delta < 0 ? Math.abs(delta) : 0;
-        st.inReceipts += receipt;
-        st.inPayments += payment;
-        ledgerEvents.push({
-          txDate,
-          createdAt: tx.createdAt ? new Date(tx.createdAt).getTime() : 0,
-          voucherNo: tx.referenceNo || tx.challanNumber || `TX-${String(tx._id).slice(-6).toUpperCase()}`,
-          description: tx.description || tx.sourceCategory || tx.transactionType || 'Transaction',
-          account: st.wallet.name,
-          accountType: st.wallet.type,
-          receipt,
-          payment,
-        });
-      }
+      if (txDate < startStr) { st.preNet += delta; return; }
+      if (txDate > endStr) { st.postNet += delta; return; }
+      const credit = delta >= 0 ? delta : 0;
+      const debit = delta < 0 ? -delta : 0;
+      st.credit += credit;
+      st.debit += debit;
+      events.push({ tx, txDate, walletId, wallet: st.wallet, side, credit, debit, createdAt: tx.createdAt ? new Date(tx.createdAt).getTime() : 0 });
     };
-
-    if (srcId && walletMap.has(srcId)) {
-      recordImpact(srcId, -amt);
-    }
-    if (dstId && walletMap.has(dstId)) {
-      recordImpact(dstId, amt);
-    }
+    if (tx.sourceWallet) impact(String(tx.sourceWallet), -amt, 'source');
+    if (tx.destinationWallet) impact(String(tx.destinationWallet), amt, 'destination');
   }
+  events.sort((a, b) => a.txDate.localeCompare(b.txDate) || a.createdAt - b.createdAt);
 
-  let totalOpening = 0;
-  let totalReceipts = 0;
-  let totalPayments = 0;
-  let totalClosing = 0;
-  let activeCashClosing = 0;
-  let activeBankClosing = 0;
-
-  const walletClosingRows = wallets.map(w => {
-    const st = walletStats.get(String(w._id));
+  const balances = wallets.map(w => {
+    const st = stats.get(String(w._id));
     const hasExplicitOpening = Number(w.openingDebit || 0) !== 0 || Number(w.openingCredit || 0) !== 0;
-    // Use openingDebit - openingCredit + pre-period flows; if zero-opening wallet relies on currentBalance, back-calculate
     const opening = hasExplicitOpening
       ? (Number(w.openingDebit || 0) - Number(w.openingCredit || 0)) + st.preNet
-      : (Number(w.currentBalance || 0) - (st.inReceipts - st.inPayments) - st.postNet);
-    const closing = opening + st.inReceipts - st.inPayments;
-
-    totalOpening += opening;
-    totalReceipts += st.inReceipts;
-    totalPayments += st.inPayments;
-    totalClosing += closing;
-
-    if (w.status === 'ACTIVE') {
-      if (w.type === 'CASH') activeCashClosing += closing;
-      else if (w.type === 'BANK') activeBankClosing += closing;
-    }
-
-    return {
-      walletName: w.name,
-      type: w.type,
-      status: w.status,
-      openingBalance: formatRs(opening),
-      receipts: formatRs(st.inReceipts),
-      payments: formatRs(st.inPayments),
-      closingBalance: formatRs(closing),
-    };
+      : Number(w.currentBalance || 0) - (st.credit - st.debit) - st.postNet;
+    return { wallet: w, opening, credit: st.credit, debit: st.debit, closing: opening + st.credit - st.debit };
   });
+  const sum = (k) => balances.reduce((s, b) => s + b[k], 0);
+  const typeTotals = { CASH: 0, BANK: 0, DIGITAL_WALLET: 0 };
+  balances.forEach(b => { if (typeTotals[b.wallet.type] !== undefined) typeTotals[b.wallet.type] += b.closing; });
 
-  ledgerEvents.sort((a, b) => {
-    const dCmp = a.txDate.localeCompare(b.txDate);
-    return dCmp !== 0 ? dCmp : a.createdAt - b.createdAt;
-  });
+  return {
+    startStr, endStr, wallets, events, balances, nameOf, typeTotals,
+    totals: { opening: sum('opening'), credit: sum('credit'), debit: sum('debit'), closing: sum('closing') },
+    typeLine: `Cash: ${formatRs(typeTotals.CASH)} | Bank: ${formatRs(typeTotals.BANK)} | Digital wallets: ${formatRs(typeTotals.DIGITAL_WALLET)} | Total: ${formatRs(sum('closing'))}`,
+  };
+}
+
+const balanceRows = (balances) => balances.map(b => ({
+  walletName: b.wallet.name,
+  type: b.wallet.type,
+  status: b.wallet.status,
+  openingBalance: formatRs(b.opening),
+  credit: formatRs(b.credit),
+  debit: formatRs(b.debit),
+  closingBalance: formatRs(b.closing),
+}));
+const BALANCE_COLUMNS = [
+  { key: 'walletName', label: 'Account / Wallet', align: 'left' },
+  { key: 'type', label: 'Type', align: 'center' },
+  { key: 'status', label: 'Status', align: 'center' },
+  { key: 'openingBalance', label: 'Opening balance', align: 'right' },
+  { key: 'credit', label: 'Credit', align: 'right' },
+  { key: 'debit', label: 'Debit', align: 'right' },
+  { key: 'closingBalance', label: 'Closing balance', align: 'right' },
+];
+
+async function buildFinanceCashBankBook(query = {}) {
+  const { startStr, endStr, wallets, events, balances, totals, typeLine } = await loadWalletPeriod(query);
+  const totalOpening = totals.opening;
+  const totalCredit = totals.credit;
+  const totalDebit = totals.debit;
+  const totalClosing = totals.closing;
+  const walletClosingRows = balanceRows(balances);
+  const ledgerEvents = events.map(ev => ({
+    txDate: ev.txDate,
+    createdAt: ev.createdAt,
+    voucherNo: ev.tx.referenceNo || ev.tx.challanNumber || `TX-${String(ev.tx._id).slice(-6).toUpperCase()}`,
+    description: ev.tx.description || ev.tx.sourceCategory || ev.tx.transactionType || 'Transaction',
+    account: ev.wallet.name,
+    credit: ev.credit,
+    debit: ev.debit,
+    performedBy: ev.tx.performedByName || '—',
+  }));
+
+  ledgerEvents.sort((a, b) => a.txDate.localeCompare(b.txDate) || a.createdAt - b.createdAt);
 
   let runningBalance = totalOpening;
   const rows = ledgerEvents.map(ev => {
-    runningBalance += ev.receipt - ev.payment;
+    runningBalance += ev.credit - ev.debit;
     return {
       date: formatDate(ev.txDate),
       voucherNo: ev.voucherNo,
       description: ev.description,
       account: ev.account,
-      receipt: ev.receipt > 0 ? formatRs(ev.receipt) : '—',
-      payment: ev.payment > 0 ? formatRs(ev.payment) : '—',
+      credit: ev.credit > 0 ? formatRs(ev.credit) : '—',
+      debit: ev.debit > 0 ? formatRs(ev.debit) : '—',
       balance: formatRs(runningBalance),
-      rawReceipt: ev.receipt,
-      rawPayment: ev.payment,
+      performedBy: ev.performedBy,
+      rawCredit: ev.credit,
+      rawDebit: ev.debit,
       rawBalance: runningBalance,
     };
   });
-
-  const totalsRow = {
-    date: 'Period Total',
-    voucherNo: `${rows.length} entry(s)`,
-    description: `Opening ${formatRs(totalOpening)} -> Closing ${formatRs(totalClosing)}`,
-    account: `${wallets.length} wallet(s)`,
-    receipt: formatRs(totalReceipts),
-    payment: formatRs(totalPayments),
-    balance: formatRs(totalClosing),
-  };
 
   return {
     selectedFilters: buildSelectedFilters([
@@ -1181,41 +1115,180 @@ async function buildFinanceCashBankBook(query = {}) {
     ]),
     kpis: [
       { label: 'Opening', value: formatRs(totalOpening), tone: 'default' },
-      { label: 'Receipts', value: formatRs(totalReceipts), tone: 'success' },
-      { label: 'Payments', value: formatRs(totalPayments), tone: 'warning' },
+      { label: 'Credit (in)', value: formatRs(totalCredit), tone: 'success' },
+      { label: 'Debit (out)', value: formatRs(totalDebit), tone: 'warning' },
       { label: 'Closing', value: formatRs(totalClosing), tone: 'info' },
     ],
     columns: [
       { key: 'date', label: 'Date', align: 'left' },
       { key: 'voucherNo', label: 'Voucher', align: 'left' },
-      { key: 'description', label: 'Description', align: 'left' },
+      { key: 'description', label: 'Description', align: 'left', className: 'max-w-[240px] whitespace-normal break-words leading-tight' },
       { key: 'account', label: 'Account', align: 'left' },
-      { key: 'receipt', label: 'Receipt', align: 'right' },
-      { key: 'payment', label: 'Payment', align: 'right' },
+      { key: 'credit', label: 'Credit', align: 'right' },
+      { key: 'debit', label: 'Debit', align: 'right' },
       { key: 'balance', label: 'Balance', align: 'right' },
+      { key: 'performedBy', label: 'Performed By', align: 'left' },
     ],
     rows,
-    totalsRow,
+    groupRowsBy: 'date',
+    totalsRow: {
+      date: 'Period Total',
+      voucherNo: `${rows.length} entry(s)`,
+      description: `Opening ${formatRs(totalOpening)} -> Closing ${formatRs(totalClosing)}`,
+      account: `${wallets.length} wallet(s)`,
+      credit: formatRs(totalCredit),
+      debit: formatRs(totalDebit),
+      balance: formatRs(totalClosing),
+      performedBy: '',
+    },
     charts: [],
     secondaryTables: [
       {
-        title: 'Active Cash vs Bank Wallet Closing Balances',
-        subtitle: `Cash closing: ${formatRs(activeCashClosing)} | Bank closing: ${formatRs(activeBankClosing)}`,
-        columns: [
-          { key: 'walletName', label: 'Account / Wallet', align: 'left' },
-          { key: 'type', label: 'Type', align: 'center' },
-          { key: 'status', label: 'Status', align: 'center' },
-          { key: 'openingBalance', label: 'Opening balance', align: 'right' },
-          { key: 'receipts', label: 'Receipts', align: 'right' },
-          { key: 'payments', label: 'Payments', align: 'right' },
-          { key: 'closingBalance', label: 'Closing balance', align: 'right' },
-        ],
+        title: 'Closing Balances by Account',
+        subtitle: typeLine,
+        columns: BALANCE_COLUMNS,
         rows: walletClosingRows,
       },
     ],
     insight: {
       severity: totalClosing < 0 ? 'warning' : 'info',
-      message: `${startStr} to ${endStr}: Opening ${formatRs(totalOpening)} + Receipts ${formatRs(totalReceipts)} - Payments ${formatRs(totalPayments)} = Closing ${formatRs(totalClosing)} (Active Cash: ${formatRs(activeCashClosing)}, Active Bank: ${formatRs(activeBankClosing)}).`,
+      message: `${startStr} to ${endStr}: Opening ${formatRs(totalOpening)} + Credit ${formatRs(totalCredit)} - Debit ${formatRs(totalDebit)} = Closing ${formatRs(totalClosing)}. ${typeLine}.`,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Wallet Report — where each wallet's money came from and went to
+// ---------------------------------------------------------------------------
+
+// The source / purpose of one wallet movement, from that wallet's side
+function walletSourceOf(ev, nameOf, extraChallans) {
+  const { tx, side } = ev;
+  const type = tx.transactionType || '';
+  const cat = tx.category || '';
+  const src = tx.sourceCategory || '';
+  if (type === 'CONTRA_TRANSFER' || cat === 'TRANSFER') {
+    const other = side === 'destination' ? tx.sourceWallet : tx.destinationWallet;
+    const otherName = nameOf.get(String(other)) || 'another account';
+    return side === 'destination' ? `Transfer from ${otherName}` : `Transfer to ${otherName}`;
+  }
+  // Older reversals were saved as a negative FEE / HOSTEL_FEE entry rather than a *_REVERSAL type
+  const reversed = tx.isReversal || Number(tx.amount) < 0;
+  // Older extra-challan payments carry no sourceModule: their challan identifies them
+  const extra = tx.sourceModule === 'Extra Challan'
+    || extraChallans.has(String(tx.challanId || '')) || extraChallans.has(String(tx.challanNumber || ''));
+  if (type === 'FEE_REVERSAL' || (type === 'FEE' && reversed)) return extra ? 'Extra challan payment reversals' : 'Fee payment reversals';
+  if (type === 'FEE') return extra ? 'Extra challan collections' : 'Tuition fee collections';
+  if (type === 'HOSTEL_FEE') return reversed ? 'Hostel fee reversals' : 'Hostel fee collections';
+  if (type === 'PAYROLL') return 'Salary payments';
+  if (src === 'FINANCE_INCOME') return 'Finance income';
+  if (src === 'FINANCE_INCOME_REVERSAL') return 'Finance income reversals';
+  if (src === 'FINANCE_EXPENSE') return 'Finance expenses';
+  if (src === 'FINANCE_EXPENSE_REVERSAL') return 'Finance expense refunds';
+  if (cat.includes('HOSTEL') || src.includes('HOSTEL')) return tx.isReversal ? 'Hostel expense refunds' : 'Hostel expenses';
+  if (cat.includes('INVENTORY') || src.includes('INVENTORY')) return tx.isReversal ? 'Inventory refunds' : 'Inventory purchases & expenses';
+  if (type === 'DEPOSIT') return 'Direct deposits';
+  if (type === 'EXPENSE') return 'Other expenses';
+  return type || 'Other';
+}
+
+async function buildFinanceWalletReport(query = {}) {
+  const { startStr, endStr, events, balances, nameOf, totals, typeLine } = await loadWalletPeriod(query);
+
+  const feeTx = events.map(ev => ev.tx).filter(tx => tx.transactionType === 'FEE' || tx.transactionType === 'FEE_REVERSAL');
+  const ids = feeTx.map(tx => tx.challanId).filter(Boolean);
+  const nos = feeTx.map(tx => tx.challanNumber).filter(Boolean);
+  const extras = feeTx.length
+    ? await ExtraChallan.find({ $or: [{ _id: { $in: ids } }, { challanNo: { $in: nos } }] }).select('_id challanNo').lean()
+    : [];
+  const extraChallans = new Set(extras.flatMap(c => [String(c._id), String(c.challanNo || '')]).filter(Boolean));
+
+  // One row per wallet and source, in wallet order then largest movement first
+  const groups = new Map();
+  for (const ev of events) {
+    const source = walletSourceOf(ev, nameOf, extraChallans);
+    const key = `${ev.walletId}|${source}`;
+    if (!groups.has(key)) groups.set(key, { walletId: ev.walletId, wallet: ev.wallet.name, source, credit: 0, debit: 0, entries: 0, first: ev.txDate, last: ev.txDate });
+    const g = groups.get(key);
+    g.credit += ev.credit;
+    g.debit += ev.debit;
+    g.entries += 1;
+    g.last = ev.txDate;
+  }
+  const walletOrder = new Map(balances.map((b, i) => [String(b.wallet._id), i]));
+  const list = [...groups.values()].sort((a, b) =>
+    (walletOrder.get(a.walletId) - walletOrder.get(b.walletId)) || ((b.credit + b.debit) - (a.credit + a.debit)));
+
+  const rows = list.map(g => ({
+    wallet: g.wallet,
+    source: g.source,
+    credit: g.credit ? formatRs(g.credit) : '—',
+    debit: g.debit ? formatRs(g.debit) : '—',
+    net: formatRs(g.credit - g.debit),
+    entries: formatNum(g.entries),
+    period: g.first === g.last ? formatDate(g.first) : `${formatDate(g.first)} – ${formatDate(g.last)}`,
+    rawCredit: g.credit,
+    rawDebit: g.debit,
+  }));
+
+  // Chart: credit vs debit per source across the selected wallets
+  const bySource = new Map();
+  list.forEach(g => {
+    const row = bySource.get(g.source) || { source: g.source, credit: 0, debit: 0 };
+    row.credit += g.credit;
+    row.debit += g.debit;
+    bySource.set(g.source, row);
+  });
+
+  return {
+    selectedFilters: buildSelectedFilters([
+      ['dateFrom', startStr, 'From'],
+      ['dateTo', endStr, 'To'],
+      ['accountType', query.accountType, 'Account type'],
+      ['walletId', query.walletId, 'Wallet'],
+      ['status', query.status, 'Wallet status'],
+    ]),
+    kpis: [
+      { label: 'Opening', value: formatRs(totals.opening), tone: 'default' },
+      { label: 'Credit (in)', value: formatRs(totals.credit), tone: 'success' },
+      { label: 'Debit (out)', value: formatRs(totals.debit), tone: 'warning' },
+      { label: 'Closing', value: formatRs(totals.closing), tone: 'info' },
+    ],
+    columns: [
+      { key: 'wallet', label: 'Account / Wallet', align: 'left' },
+      { key: 'source', label: 'Source / Purpose', align: 'left' },
+      { key: 'credit', label: 'Credit', align: 'right' },
+      { key: 'debit', label: 'Debit', align: 'right' },
+      { key: 'net', label: 'Net', align: 'right' },
+      { key: 'entries', label: 'Entries', align: 'right' },
+      { key: 'period', label: 'Dates', align: 'left' },
+    ],
+    rows,
+    groupRowsBy: 'wallet',
+    totalsRow: rows.length
+      ? { wallet: 'Total', source: `${rows.length} line(s)`, credit: formatRs(totals.credit), debit: formatRs(totals.debit), net: formatRs(totals.credit - totals.debit), entries: formatNum(events.length), period: '' }
+      : null,
+    charts: bySource.size
+      ? [{
+          id: 'wallet-sources-bar',
+          title: 'Credit vs Debit by Source',
+          type: 'bar',
+          xKey: 'source',
+          yKey: 'credit',
+          dataKey: 'credit',
+          series: [
+            { dataKey: 'credit', label: 'Credit', color: '#16a34a' },
+            { dataKey: 'debit', label: 'Debit', color: '#dc2626' },
+          ],
+          data: [...bySource.values()],
+        }]
+      : [],
+    secondaryTables: [
+      { title: 'Balances by Account', subtitle: typeLine, columns: BALANCE_COLUMNS, rows: balanceRows(balances) },
+    ],
+    insight: {
+      severity: totals.closing < 0 ? 'warning' : 'info',
+      message: `${startStr} to ${endStr}: Opening ${formatRs(totals.opening)} + Credit ${formatRs(totals.credit)} - Debit ${formatRs(totals.debit)} = Closing ${formatRs(totals.closing)}. Transfers between accounts appear on both accounts (out of one, into the other).`,
     },
   };
 }
@@ -1364,14 +1437,13 @@ const CATALOG = [
       { key: 'month', label: 'Month (YYYY-MM)', type: 'month' },
       { key: 'dateFrom', label: 'From Date', type: 'date' },
       { key: 'dateTo', label: 'To Date', type: 'date' },
-      { key: 'category', label: 'Category', type: 'text' },
+      { key: 'category', label: 'Category', type: 'multiselect', optionsSource: 'financeCategories' },
       {
         key: 'status',
         label: 'Expense Status',
         type: 'select',
         options: [
           { value: 'Approved', label: 'Approved' },
-          { value: 'Posted', label: 'Posted' },
           { value: 'ALL', label: 'All (excl. Rejected)' },
         ],
       },
@@ -1397,8 +1469,45 @@ const CATALOG = [
     title: 'Cash & Bank Book',
     purpose: 'Chronological treasury ledger of cash, bank, and digital wallet inflows, outflows, and closing balances.',
     filterSchema: [
-      { key: 'dateFrom', label: 'From Date', type: 'date' },
-      { key: 'dateTo', label: 'To Date', type: 'date' },
+      { key: 'dateFrom', label: 'From Date', type: 'date', defaultValue: 'month-start' },
+      { key: 'dateTo', label: 'To Date', type: 'date', defaultValue: 'month-end' },
+      {
+        key: 'accountType',
+        label: 'Account Type',
+        type: 'select',
+        options: [
+          { value: 'ALL', label: 'All' },
+          { value: 'CASH', label: 'Cash' },
+          { value: 'BANK', label: 'Bank' },
+          { value: 'DIGITAL_WALLET', label: 'Digital Wallet' },
+        ],
+      },
+      { key: 'walletId', label: 'Wallet / Account', type: 'select', optionsSource: 'wallets' },
+      {
+        key: 'status',
+        label: 'Wallet Status',
+        type: 'select',
+        options: [
+          { value: 'ACTIVE', label: 'Active' },
+          { value: 'INACTIVE', label: 'Inactive' },
+          { value: 'ALL', label: 'All' },
+        ],
+      },
+    ],
+  },
+  {
+    key: 'finance-wallet-report',
+    pageNumber: 53,
+    module: 'Finance',
+    category: 'Finance',
+    categoryKey: 'Finance',
+    rbacModule: 'Finance',
+    rbacSubModule: 'reports',
+    title: 'Wallet Report',
+    purpose: 'Where each wallet\'s money came from and went to: credits and debits by source, with opening and closing balances.',
+    filterSchema: [
+      { key: 'dateFrom', label: 'From Date', type: 'date', defaultValue: 'month-start' },
+      { key: 'dateTo', label: 'To Date', type: 'date', defaultValue: 'month-end' },
       {
         key: 'accountType',
         label: 'Account Type',
@@ -1432,6 +1541,7 @@ const HANDLERS = {
   'payroll-monthly-register': buildPayrollMonthlyRegister,
   'finance-income-expense': buildFinanceIncomeExpense,
   'finance-cash-bank-book': buildFinanceCashBankBook,
+  'finance-wallet-report': buildFinanceWalletReport,
 };
 
 const ACTIONS = {};

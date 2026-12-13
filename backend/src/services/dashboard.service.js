@@ -38,6 +38,7 @@ const {
   getActiveStudentIds,
 } = require('../utils/studentStatus');
 const { loadChallanLines } = require('./reports/feeCalculations');
+const { tally } = require('../utils/attendanceStatus');
 const { loadExtraChallanLines } = require('./extra.payment.service');
 const { loadHostelChallanLines } = require('./hostel.payment.service');
 
@@ -344,45 +345,31 @@ class DashboardService {
     const { studentSessionMatch } = this._buildSessionFilters(sessionId);
 
     const activeStudentIds = await getActiveStudentIds(Student, studentSessionMatch).catch(() => []);
-    const attnFilter = {
-      $or: [
-        { studentId: { $in: activeStudentIds } },
-        { role: { $ne: 'STUDENT' }, studentId: { $exists: false } },
-        { role: { $ne: 'STUDENT' }, studentId: null },
-      ]
-    };
-
-    const allAttn = await Attendance.find(attnFilter).lean().catch(() => []);
+    // Student attendance only, counted with the shared rules (utils/attendanceStatus.js)
+    const allAttn = await Attendance.find({ role: 'STUDENT', studentId: { $in: activeStudentIds } })
+      .select('date status').lean().catch(() => []);
     const today = new Date().toISOString().split('T')[0];
-
-    const todayRecords = allAttn.filter(a => a.date === today);
-    const todayPresent = todayRecords.filter(a => ['PRESENT', 'present', 'Present'].includes(a.status)).length;
-    const todayAbsent = todayRecords.filter(a => ['ABSENT', 'absent', 'Absent'].includes(a.status)).length;
-    const todayLeave = todayRecords.filter(a => ['LEAVE', 'leave', 'Leave', 'HALF_DAY'].includes(a.status)).length;
-    const todayTotal = todayPresent + todayAbsent + todayLeave;
-    const todayRate = todayTotal > 0 ? Math.round((todayPresent / todayTotal) * 100) : 0;
-
-    const sessionPresent = allAttn.filter(a => ['PRESENT', 'present', 'Present'].includes(a.status)).length;
-    const sessionAbsent = allAttn.filter(a => ['ABSENT', 'absent', 'Absent'].includes(a.status)).length;
-    const sessionLeave = allAttn.filter(a => ['LEAVE', 'leave', 'Leave', 'HALF_DAY'].includes(a.status)).length;
-    const sessionTotal = sessionPresent + sessionAbsent + sessionLeave;
-    const overallRate = sessionTotal > 0 ? Math.round((sessionPresent / sessionTotal) * 100) : 0;
+    const t = tally(allAttn.filter(a => a.date === today));
+    const all = tally(allAttn);
+    const todayTotal = t.present + t.absent + t.leave;
+    const sessionTotal = all.present + all.absent + all.leave;
 
     return {
       today: {
-        present: todayPresent,
-        absent: todayAbsent,
-        leave: todayLeave,
+        present: t.present,
+        absent: t.absent,
+        leave: t.leave,
+        shortLeave: t.shortLeave,
         total: todayTotal,
-        rate: todayRate
+        rate: t.rate ?? 0
       },
-      todayAttendance: todayPresent,
+      todayAttendance: t.present,
       totalRecords: sessionTotal,
-      overallRate,
+      overallRate: all.rate ?? 0,
       byStatus: {
-        present: todayTotal > 0 ? todayPresent : sessionPresent,
-        absent: todayTotal > 0 ? todayAbsent : sessionAbsent,
-        leave: todayTotal > 0 ? todayLeave : sessionLeave
+        present: todayTotal > 0 ? t.present : all.present,
+        absent: todayTotal > 0 ? t.absent : all.absent,
+        leave: todayTotal > 0 ? t.leave : all.leave
       }
     };
   }
@@ -478,13 +465,8 @@ class DashboardService {
     const scope = await this._feeScope(sessionId);
 
     const activeSessionAttendanceIds = await getActiveStudentIds(Student, studentSessionMatch).catch(() => []);
-    const allAttn = await Attendance.find({
-      $or: [
-        { studentId: { $in: activeSessionAttendanceIds } },
-        { role: { $ne: 'STUDENT' }, studentId: { $exists: false } },
-        { role: { $ne: 'STUDENT' }, studentId: null },
-      ]
-    }).lean().catch(() => []);
+    const allAttn = await Attendance.find({ role: 'STUDENT', studentId: { $in: activeSessionAttendanceIds } })
+      .select('date status').lean().catch(() => []);
 
     // Months: the session's months up to this month (and on to the last due date still owed); "all" starts at
     // the first challan. Money is loaded once for the whole span (same rules as the Fee Collection report) and
@@ -554,7 +536,7 @@ class DashboardService {
     const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     const weekdayMap = {};
     for (const day of weekdays) {
-      weekdayMap[day] = { present: 0, total: 0 };
+      weekdayMap[day] = { statuses: [] };
     }
 
     // Weekday by lookup (toLocaleDateString per record is slow on thousands of records). Attendance dates are
@@ -566,20 +548,11 @@ class DashboardService {
       if (Number.isNaN(d.getTime())) continue;
       const isDateOnly = typeof a.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(a.date);
       const dayName = DAY_NAMES[isDateOnly ? d.getUTCDay() : d.getDay()];
-      if (weekdayMap[dayName]) {
-        const st = (a.status || '').toUpperCase();
-        if (st === 'PRESENT') {
-          weekdayMap[dayName].present++;
-          weekdayMap[dayName].total++;
-        } else if (['ABSENT', 'LEAVE', 'HALF_DAY'].includes(st)) {
-          weekdayMap[dayName].total++;
-        }
-      }
+      if (weekdayMap[dayName]) weekdayMap[dayName].statuses.push(a.status);
     }
 
     const weeklyAttendance = weekdays.map(day => {
-      const stats = weekdayMap[day];
-      const rate = stats.total > 0 ? Math.round((stats.present / stats.total) * 100) : 0;
+      const rate = tally(weekdayMap[day].statuses).rate ?? 0;
       return { day, rate };
     });
 

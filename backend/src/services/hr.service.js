@@ -11,6 +11,7 @@ const {
   User
 } = require('../models');
 const mongoose = require('mongoose');
+const { loadSessions } = require('./workingDays');
 const getDateRangeStrings = (startStr, endStr) => {
   const dates = [];
   if (!startStr) return dates;
@@ -987,6 +988,7 @@ class HrService {
     if (String(normStatus).toUpperCase() === 'APPROVED' && staffId) {
       try {
         const newDates = getDateRangeStrings(startDate, endDate);
+        const { sessionOn } = await loadSessions();
         for (const dStr of newDates) {
           await Attendance.findOneAndUpdate(
             { staffId, date: dStr, role: 'STAFF' },
@@ -994,6 +996,7 @@ class HrService {
               staffId,
               date: dStr,
               role: 'STAFF',
+              sessionId: sessionOn(dStr),
               status: 'LEAVE',
               leaveType: leaveType || 'CASUAL',
               notes: reason || 'Approved Staff Leave',
@@ -1059,6 +1062,7 @@ class HrService {
 
     if (String(status).toUpperCase() === 'APPROVED' && leave.staffId) {
       try {
+        const { sessionOn } = await loadSessions();
         for (const dStr of dates) {
           await Attendance.findOneAndUpdate(
             { staffId: leave.staffId, date: dStr, role: 'STAFF' },
@@ -1066,6 +1070,7 @@ class HrService {
               staffId: leave.staffId,
               date: dStr,
               role: 'STAFF',
+              sessionId: sessionOn(dStr),
               status: 'LEAVE',
               leaveType: leave.leaveType || 'CASUAL',
               notes: leave.reason || 'Approved Staff Leave',

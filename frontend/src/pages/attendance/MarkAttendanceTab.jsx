@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   Card,
   CardContent,
@@ -35,10 +35,12 @@ import {
   Timer,
   LockKeyhole,
   SlidersHorizontal,
+  AlertCircle,
+  Undo2,
+  Printer,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import usePermissions from "@/hooks/usePermissions";
-import AttendanceConfirmationDialog from "@/components/AttendanceConfirmationDialog";
 import {
   getProgramNames,
   getClasses,
@@ -48,13 +50,14 @@ import {
   deleteStudentAttendanceRecord,
   getTeacherClasses,
   getAcademicSessions,
-  undoGenerateAttendance,
   getHolidays,
-  createAttendanceSkip,
-  deleteAttendanceSkip,
   getAttendanceSkips,
 } from "../../../config/apis";
 import { hasExplicitModuleAccess, isDualRoleStaff } from "@/lib/navigation.jsx";
+import { STATUS, STATUS_LABEL, tally, formatRate } from "@/lib/attendanceStatus";
+import { holidayCoversDate } from "@/pages/hr-payroll/holidayCalendar";
+import { openManagedPrintWindow } from "@/lib/managedPrint";
+import { buildBlankAttendanceSheetHtml } from "./attendanceSheet";
 
 const extractId = (val) => {
   if (!val) return "";
@@ -62,13 +65,16 @@ const extractId = (val) => {
   return String(val);
 };
 
-const normalizeAttendanceStatus = (status) => String(status || "").toLowerCase();
-const toStudentAttendanceApiStatus = (status) => normalizeAttendanceStatus(status).toUpperCase();
-const ATTENDANCE_EDIT_WINDOW_MS = 48 * 60 * 60 * 1000;
+// Statuses are the upper-case names everywhere (lib/attendanceStatus.js); a day with no marking has none
+const normalizeAttendanceStatus = (status) => status || "";
+// Local YYYY-MM-DD (toISOString gives the UTC date: yesterday before 5 AM in Pakistan)
+const localToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
 
 export default function MarkAttendanceTab({ isTeacherPortal = false }) {
   const { toast } = useToast();
-  const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
   const initialClassId = searchParams.get("classId") || "";
   const initialSectionId = searchParams.get("sectionId") || "";
@@ -81,23 +87,26 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
   const canUseAllClasses = isSuperAdmin || (!isTeacher && hasAttendancePermission) || (dualRoleStaff && hasAttendancePermission);
   const isTeacherScoped = isTeacherPortal || (isTeacher && !canUseAllClasses);
   const canMarkAttendance = isTeacherPortal || isTeacher || isSuperAdmin || canCreate || canUpdate;
+  const canUndoAttendance = isTeacherPortal || isTeacher || isSuperAdmin || canDelete;
 
-  const [markDate, setMarkDate] = useState(initialDate || new Date().toISOString().split("T")[0]);
+  const [markDate, setMarkDate] = useState(initialDate || localToday());
   const [selectedProgramId, setSelectedProgramId] = useState("");
   const [selectedClassId, setSelectedClassId] = useState(initialClassId || "");
   const [selectedSectionId, setSelectedSectionId] = useState(initialSectionId || "");
   const [fetchedStudents, setFetchedStudents] = useState([]);
   const [hasLoadedStudents, setHasLoadedStudents] = useState(false);
   const [attendanceChanges, setAttendanceChanges] = useState({});
+  // Why the loaded date cannot be marked / changed / undone ('' = open); from the server, which enforces it
+  const [lockReason, setLockReason] = useState("");
+  const [undoingId, setUndoingId] = useState(null);
   const [showMarkFilters, setShowMarkFilters] = useState(true);
 
   // Undo confirmation dialog state
-  const [confirmDialog, setConfirmDialog] = useState(null);
   // Transient status alert
   const [statusAlert, setStatusAlert] = useState(null);
   const statusAlertTimerRef = useRef(null);
 
-  const showStatusAlert = useCallback((message, icon = "present") => {
+  const showStatusAlert = useCallback((message, icon = STATUS.PRESENT) => {
     if (statusAlertTimerRef.current) clearTimeout(statusAlertTimerRef.current);
     setStatusAlert({ message, icon });
     statusAlertTimerRef.current = setTimeout(() => setStatusAlert(null), 1800);
@@ -150,11 +159,7 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
 
   const isGlobalHoliday = useMemo(() => {
     if (!markDate || !holidays.length) return false;
-    return holidays.some(h => {
-      const s = toLocalDateStr(h.date);
-      const e = h.endDate ? toLocalDateStr(h.endDate) : s;
-      return markDate >= s && markDate <= e;
-    });
+    return holidays.some(h => holidayCoversDate(h, markDate));
   }, [markDate, holidays]);
 
   const isClassHoliday = useMemo(() => {
@@ -163,16 +168,14 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
   }, [markDate, classSkips]);
 
   const isDateHoliday = useMemo(() => {
-    return isGlobalHoliday || isClassHoliday || fetchedStudents.some(s => s.isHoliday || s.attendance?.[0]?.isHoliday);
-  }, [isGlobalHoliday, isClassHoliday, fetchedStudents]);
+    // The whole page is off only on a holiday, or when every listed student has a class holiday
+    // (with "All Sections" one section may be off while the others are not: see each row)
+    return isGlobalHoliday || (fetchedStudents.length > 0 && fetchedStudents.every(s => s.attendance?.[0]?.isHoliday));
+  }, [isGlobalHoliday, fetchedStudents]);
 
   const activeHolidayTitle = useMemo(() => {
     if (isGlobalHoliday) {
-      const h = holidays.find(h => {
-        const s = toLocalDateStr(h.date);
-        const e = h.endDate ? toLocalDateStr(h.endDate) : s;
-        return markDate >= s && markDate <= e;
-      });
+      const h = holidays.find(h => holidayCoversDate(h, markDate));
       if (h) return h.title || "Holiday";
     }
     if (isClassHoliday) {
@@ -218,30 +221,6 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
       return fetchStudentAttendance(selectedClassId, sectionParam, markDate, activeSessionId);
     },
     enabled: false
-  });
-
-  const undoGenerateMutation = useMutation({
-    mutationFn: (date) => undoGenerateAttendance(date),
-    onSuccess: () => {
-      setConfirmDialog(null);
-      setFetchedStudents([]);
-      setHasLoadedStudents(false);
-      setAttendanceChanges({});
-    },
-    onError: (error) => {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
-    },
-  });
-
-  const undoHolidayMutation = useMutation({
-    mutationFn: (id) => id ? deleteAttendanceSkip(id) : Promise.resolve(),
-    onSuccess: () => {
-      setConfirmDialog(null);
-      queryClient.invalidateQueries({ queryKey: ["attendanceSkips"] });
-    },
-    onError: (error) => {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
-    },
   });
 
   // Programs for selection
@@ -309,11 +288,10 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
   }, [selectedClassId, isSectionApplicable, isTeacherScoped, teacherClassMappings, selectedClass, sectionsData]);
 
   // Synchronize URL search params and auto-select single options for teacher
+  // Only when the link's date changes (it used to undo every date the user picked)
   useEffect(() => {
-    if (initialDate && markDate !== initialDate) {
-      setMarkDate(initialDate);
-    }
-  }, [initialDate, markDate]);
+    if (initialDate) setMarkDate(initialDate);
+  }, [initialDate]);
 
   useEffect(() => {
     if (initialClassId && !selectedClassId) {
@@ -411,39 +389,13 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
     }
     const studentId = extractId(student?.id || student?._id);
     const att = student?.attendance?.[0];
+    if (lockReason || att?.id || att?.isHoliday) return;
     const dbStatus = normalizeAttendanceStatus(att?.status);
     const draftStatus = normalizeAttendanceStatus(attendanceChanges[studentId]);
     const currentStatus = draftStatus || dbStatus;
 
+    // Clicking the picked status again clears the pick (saved days are undone with the Undo button)
     if (currentStatus === status) {
-      if (att?.id && dbStatus === status) {
-        try {
-          const sectionId = isSectionApplicable && selectedSectionId && selectedSectionId !== "*"
-            ? selectedSectionId
-            : (student?.section?.id ?? student?.sectionId ?? null);
-          await deleteStudentAttendanceRecord({
-            studentId,
-            classId: selectedClassId,
-            sectionId,
-            date: markDate,
-            attendanceId: att.id,
-          });
-          setAttendanceChanges(prev => {
-            const next = { ...prev };
-            delete next[studentId];
-            return next;
-          });
-          const result = await refetchAttendance({ throwOnError: true });
-          const list = result?.data?.attendance || (Array.isArray(result?.data) ? result.data : []);
-          setFetchedStudents(list);
-          setHasLoadedStudents(true);
-          toast({ title: "Attendance removed", description: "Student row is now Not Marked.", variant: "success" });
-        } catch (error) {
-          toast({ title: "Failed to remove attendance", description: error?.message, variant: "destructive" });
-        }
-        return;
-      }
-
       setAttendanceChanges(prev => {
         const next = { ...prev };
         delete next[studentId];
@@ -453,19 +405,31 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
     }
 
     setAttendanceChanges(prev => ({ ...prev, [studentId]: status }));
-    const icons = { present: "present", absent: "absent", leave: "leave", short_leave: "short_leave" };
-    const labels = { present: "Present", absent: "Absent", leave: "Leave", short_leave: "Short Leave" };
-    showStatusAlert(labels[status] || status, icons[status] || "present");
+    showStatusAlert(STATUS_LABEL[status] || status, status);
   };
 
-  const isHolidayDisabled = useMemo(() => {
-    if (!markDate) return true;
-    const d = new Date(markDate);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    if (d > today) return true;
-    return false;
-  }, [markDate]);
+  const applyFetched = (result) => {
+    const data = result?.data;
+    setFetchedStudents(data?.attendance || (Array.isArray(data) ? data : []));
+    setLockReason(data?.lockReason || "");
+    setHasLoadedStudents(true);
+  };
+
+  const handleUndo = async (student) => {
+    const studentId = extractId(student.id || student._id);
+    const att = student.attendance?.[0];
+    if (!att?.id) return;
+    setUndoingId(studentId);
+    try {
+      await deleteStudentAttendanceRecord({ studentId, classId: selectedClassId, date: markDate, attendanceId: att.id });
+      applyFetched(await refetchAttendance({ throwOnError: true }));
+      toast({ title: "Attendance undone", description: `${getFullName(student)} is Not Marked again.`, variant: "success" });
+    } catch (error) {
+      toast({ title: "Could not undo attendance", description: error?.message, variant: "destructive" });
+    } finally {
+      setUndoingId(null);
+    }
+  };
 
   const handleLoadStudents = async () => {
     const missing = [];
@@ -480,10 +444,7 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
       setFetchedStudents([]);
       setHasLoadedStudents(false);
       setAttendanceChanges({});
-      const result = await refetchAttendance({ throwOnError: true });
-      const list = result?.data?.attendance || (Array.isArray(result?.data) ? result.data : []);
-      setFetchedStudents(list);
-      setHasLoadedStudents(true);
+      applyFetched(await refetchAttendance({ throwOnError: true }));
     } catch (error) {
       toast({ title: error?.message || "Failed to fetch students", variant: "destructive" });
     }
@@ -495,30 +456,26 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
       return;
     }
 
-    const editableStudents = fetchedStudents.filter((student) => {
-      const att = student.attendance?.[0];
-      const lockTimestamp = att?.generatedAt || att?.markedAt;
-      return !lockTimestamp || (Date.now() - new Date(lockTimestamp).getTime()) <= ATTENDANCE_EDIT_WINDOW_MS;
-    });
-    const editableStudentIds = new Set(editableStudents.map((student) => extractId(student.id || student._id)));
+    if (lockReason) {
+      toast({ title: "Attendance locked", description: lockReason, variant: "destructive" });
+      return;
+    }
 
+    // Only what this screen changes. Saved days are not re-sent (that rewrote who marked them and when);
+    // approved leaves are saved when the leave is approved.
     const studentsToSave = fetchedStudents
       .map((student) => {
         const studentId = String(extractId(student.id || student._id));
-        if (!editableStudentIds.has(studentId)) return null;
         const att = student.attendance?.[0];
-        const status = attendanceChanges[studentId] || att?.status;
-        if (!status) return null;
-        return {
-          studentId,
-          status: toStudentAttendanceApiStatus(status),
-          notes: att?.notes || (att?.isHoliday ? (att.holidayTitle || "Holiday") : "")
-        };
+        if (att?.id) return null;
+        const status = attendanceChanges[studentId];
+        if (!status || att?.isHoliday) return null;
+        return { studentId, status, notes: "" };
       })
       .filter(Boolean);
 
     if (studentsToSave.length === 0) {
-      toast({ title: "No students to save", variant: "default" });
+      toast({ title: "Nothing new to save", description: "Mark students first. Saved days are changed with Undo.", variant: "default" });
       return;
     }
 
@@ -529,50 +486,52 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
       sectionId: sectionParam,
       sessionId: activeSessionId,
       date: markDate,
-      teacherId: isTeacherScoped ? (currentUser?.id || null) : null,
-      userId: currentUser?.id || currentUser?._id || null,
-      staffId: currentUser?.refId || currentUser?.staffDbId || null,
       students: studentsToSave,
     };
 
     try {
       await updateStudentAttendance(payload);
-      toast({ title: "Attendance saved", description: "Student statuses have been recorded successfully.", variant: "success" });
-      const result = await refetchAttendance({ throwOnError: true });
-      const list = result?.data?.attendance || (Array.isArray(result?.data) ? result.data : []);
-      setFetchedStudents(list);
-      setHasLoadedStudents(true);
+      toast({ title: "Attendance saved", description: `${studentsToSave.length} student(s) recorded.`, variant: "success" });
       setAttendanceChanges({});
+      applyFetched(await refetchAttendance({ throwOnError: true }));
     } catch (error) {
       toast({ title: "Failed to save attendance", description: error?.message, variant: "destructive" });
     }
+  };
+
+  const handlePrintBlankSheet = async () => {
+    if (!fetchedStudents.length) {
+      toast({ title: "Load students first", description: "The sheet lists the loaded students.", variant: "destructive" });
+      return;
+    }
+    const program = availablePrograms.find(p => extractId(p) === selectedProgramId);
+    const section = selectedSectionId && selectedSectionId !== "*" ? availableSections.find(s => extractId(s) === selectedSectionId) : null;
+    const origin = typeof window !== "undefined" ? window.location.origin : "";
+    await openManagedPrintWindow({
+      report: true,
+      title: "Attendance Sheet",
+      toast,
+      html: buildBlankAttendanceSheetHtml({
+        students: fetchedStudents,
+        programName: program?.name,
+        className: selectedClass?.name,
+        sectionName: !isSectionApplicable ? "Not applicable" : section?.name || "All sections",
+        date: markDate,
+        logoUrl: `${origin}/logo.png`,
+      }),
+    });
   };
 
   const getFullName = (student) => {
     return `${student.fName} ${student.lName || ""}`.trim();
   };
 
+  // Shared rules (lib/attendanceStatus.js): unmarked students and holidays are not in the rate
   const calculateStats = () => {
-    if (!fetchedStudents.length) return { present: 0, absent: 0, leave: 0, rate: 0 };
-
-    let present = 0, absent = 0, leave = 0;
-    fetchedStudents.forEach(student => {
-      const sId = extractId(student.id || student._id);
-      const status = attendanceChanges[sId] ||
-        student.attendance?.[0]?.status?.toLowerCase();
-
-      if (status === 'present') present++;
-      else if (status === 'absent') absent++;
-      else if (status === 'leave' || status === 'on-leave') leave++;
-    });
-
-    const total = fetchedStudents.length;
-    return {
-      present,
-      absent,
-      leave,
-      rate: total > 0 ? ((present / total) * 100).toFixed(1) : 0
-    };
+    const t = tally(fetchedStudents
+      .filter(student => !student.attendance?.[0]?.isHoliday)
+      .map(student => attendanceChanges[extractId(student.id || student._id)] || student.attendance?.[0]?.status || null));
+    return { present: t.present, absent: t.absent, leave: t.leave, shortLeave: t.shortLeave, notMarked: t.unmarked, rate: t.rate };
   };
 
   const stats = calculateStats();
@@ -612,9 +571,11 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
                 <Label>Date</Label>
                 <Input
                   type="date"
+                  max={localToday()}
                   value={markDate}
                   onChange={e => {
                     setMarkDate(e.target.value);
+                    setLockReason("");
                     setFetchedStudents([]);
                     setHasLoadedStudents(false);
                     setAttendanceChanges({});
@@ -692,8 +653,18 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
               {isFetching ? "Loading Students..." : "Load Students"}
             </Button>
 
+            <Button
+              variant="outline"
+              onClick={handlePrintBlankSheet}
+              disabled={!hasLoadedStudents || fetchedStudents.length === 0}
+              className="w-full sm:w-auto gap-2"
+              title="Print or save as PDF an empty sheet (P / A boxes) for the loaded students"
+            >
+              <Printer className="w-4 h-4" /> Print blank sheet
+            </Button>
+
             {canMarkAttendance && (
-              <Button onClick={handleSaveAttendance} disabled={!fetchedStudents.length} className="w-full sm:w-auto">
+              <Button onClick={handleSaveAttendance} disabled={!fetchedStudents.length || !!lockReason || isDateHoliday} className="w-full sm:w-auto">
                 Save Attendance
               </Button>
             )}
@@ -724,7 +695,7 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
           </Card>
           <Card>
             <CardContent className="p-2.5 sm:pt-6 sm:p-6">
-              <div className="text-base sm:text-2xl font-bold text-amber-600">{stats.rate}%</div>
+              <div className="text-base sm:text-2xl font-bold text-amber-600">{formatRate(stats.rate)}</div>
               <p className="text-[10px] sm:text-xs text-muted-foreground">Attendance Rate</p>
             </CardContent>
           </Card>
@@ -738,13 +709,13 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
             size="sm"
             variant="outline"
             className="text-xs h-7 sm:h-8 px-2 sm:px-3 text-green-600 hover:text-green-700 hover:bg-green-50"
-            disabled={isDateHoliday}
+            disabled={isDateHoliday || !!lockReason}
             onClick={() => {
-              if (isDateHoliday) return;
+              if (isDateHoliday || lockReason) return;
               const newChanges = {};
-              fetchedStudents.forEach(s => { newChanges[extractId(s.id || s._id)] = "present"; });
+              fetchedStudents.forEach(s => { if (!s.attendance?.[0]?.id && !s.attendance?.[0]?.isHoliday) newChanges[extractId(s.id || s._id)] = STATUS.PRESENT; });
               setAttendanceChanges(newChanges);
-              showStatusAlert("All Present", "present");
+              showStatusAlert("All Present", STATUS.PRESENT);
             }}
           >
             Mark All Present
@@ -753,13 +724,13 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
             size="sm"
             variant="outline"
             className="text-xs h-7 sm:h-8 px-2 sm:px-3 text-red-600 hover:text-red-700 hover:bg-red-50"
-            disabled={isDateHoliday}
+            disabled={isDateHoliday || !!lockReason}
             onClick={() => {
-              if (isDateHoliday) return;
+              if (isDateHoliday || lockReason) return;
               const newChanges = {};
-              fetchedStudents.forEach(s => { newChanges[extractId(s.id || s._id)] = "absent"; });
+              fetchedStudents.forEach(s => { if (!s.attendance?.[0]?.id && !s.attendance?.[0]?.isHoliday) newChanges[extractId(s.id || s._id)] = STATUS.ABSENT; });
               setAttendanceChanges(newChanges);
-              showStatusAlert("All Absent", "absent");
+              showStatusAlert("All Absent", STATUS.ABSENT);
             }}
           >
             Mark All Absent
@@ -768,13 +739,13 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
             size="sm"
             variant="outline"
             className="text-xs h-7 sm:h-8 px-2 sm:px-3 text-amber-600 hover:text-amber-700 hover:bg-amber-50"
-            disabled={isDateHoliday}
+            disabled={isDateHoliday || !!lockReason}
             onClick={() => {
-              if (isDateHoliday) return;
+              if (isDateHoliday || lockReason) return;
               const newChanges = {};
-              fetchedStudents.forEach(s => { newChanges[extractId(s.id || s._id)] = "leave"; });
+              fetchedStudents.forEach(s => { if (!s.attendance?.[0]?.id && !s.attendance?.[0]?.isHoliday) newChanges[extractId(s.id || s._id)] = STATUS.LEAVE; });
               setAttendanceChanges(newChanges);
-              showStatusAlert("All Leave", "leave");
+              showStatusAlert("All Leave", STATUS.LEAVE);
             }}
           >
             Mark All Leave
@@ -785,6 +756,11 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
               className="text-xs bg-purple-50 text-purple-700 border-purple-300 dark:bg-purple-950 dark:text-purple-300"
             >
               {activeHolidayTitle || "Holiday"} · Actions Blocked
+            </Badge>
+          )}
+          {lockReason && (
+            <Badge variant="outline" className="text-xs bg-amber-50 text-amber-800 border-amber-300 gap-1">
+              <LockKeyhole className="w-3 h-3" /> {lockReason}
             </Badge>
           )}
         </div>
@@ -800,8 +776,7 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
             <Table>
               <TableHeader>
                 <TableRow className="bg-muted/50 hover:bg-muted/50">
-                  <TableHead className="py-2 px-2 sm:px-3 text-xs font-semibold hidden sm:table-cell">Roll No</TableHead>
-                  <TableHead className="py-2 px-2 sm:px-3 text-xs font-semibold">Student</TableHead>
+                  <TableHead className="py-2 px-2 sm:px-3 text-xs font-semibold w-[300px]">Student</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs font-semibold hidden md:table-cell">Class / Section</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs font-semibold hidden sm:table-cell">Current Status</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs font-semibold text-right sm:text-left">Actions</TableHead>
@@ -810,13 +785,13 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
               <TableBody>
                 {!hasLoadedStudents ? (
                   <TableRow>
-                    <TableCell colSpan={5} className="py-6 px-3 text-xs sm:text-sm text-center text-muted-foreground">
+                    <TableCell colSpan={4} className="py-6 px-3 text-xs sm:text-sm text-center text-muted-foreground">
                       Select filters and click "Load Students" to view attendance
                     </TableCell>
                   </TableRow>
                 ) : fetchedStudents.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={5} className="py-6 px-3 text-xs sm:text-sm text-center text-muted-foreground">
+                    <TableCell colSpan={4} className="py-6 px-3 text-xs sm:text-sm text-center text-muted-foreground">
                       No students found for this class and section
                     </TableCell>
                   </TableRow>
@@ -824,50 +799,65 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
                   fetchedStudents.map(student => {
                     const studentId = extractId(student.id || student._id);
                     const att = student.attendance?.[0];
-                    const lockTimestamp = att?.generatedAt || att?.markedAt;
-                    const isLocked = lockTimestamp && (Date.now() - new Date(lockTimestamp).getTime()) > ATTENDANCE_EDIT_WINDOW_MS;
+                    const isSaved = Boolean(att?.id);
+                    const fatherName = student.fatherOrguardian || "—";
                     const effectiveStatus = attendanceChanges[studentId] || normalizeAttendanceStatus(att?.status) || "not_marked";
 
                     return (
                       <TableRow key={studentId} className="hover:bg-muted/40 transition-colors">
-                        <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-medium font-mono hidden sm:table-cell">
-                          {student.rollNumber}
-                        </TableCell>
-                        <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm">
-                          <div className="font-medium text-foreground">{getFullName(student)}</div>
-                          <div className="sm:hidden text-[10px] text-muted-foreground flex items-center gap-1.5 mt-0.5">
-                            <span className="font-mono font-medium bg-muted px-1 rounded">{student.rollNumber}</span>
-                            <span>{student.class?.name}{student.section?.name ? ` (${student.section.name})` : ""}</span>
+                        {/* Roll, name and father in one fixed-size cell: two lines, long text cut with … (full text on hover) */}
+                        <TableCell className="py-2 px-2 sm:px-3 w-[300px] max-w-[300px]">
+                          <div className="flex items-center gap-2.5 min-w-0 h-9">
+                            <span
+                              className="shrink-0 w-[76px] truncate rounded bg-muted px-1.5 py-0.5 text-center font-mono text-[11px] font-semibold"
+                              title={student.rollNumber || ""}
+                            >
+                              {student.rollNumber || "—"}
+                            </span>
+                            <div className="min-w-0 leading-tight">
+                              <div className="truncate text-[13px] font-medium text-foreground" title={getFullName(student)}>
+                                {getFullName(student)}
+                              </div>
+                              <div className="truncate text-[11px] text-muted-foreground" title={`Father: ${fatherName}`}>
+                                Father: {fatherName}
+                              </div>
+                            </div>
                           </div>
                         </TableCell>
                         <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm hidden md:table-cell">
                           {student.class?.name} {student.section?.name ? `(${student.section.name})` : ""}
                         </TableCell>
                         <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm hidden sm:table-cell">
-                          {effectiveStatus === "present" && <Badge className="bg-green-500 text-xs">Present</Badge>}
-                          {effectiveStatus === "absent" && <Badge className="bg-red-500 text-xs">Absent</Badge>}
-                          {effectiveStatus === "leave" && (
+                          {effectiveStatus === STATUS.PRESENT && <Badge className="bg-green-500 text-xs">Present</Badge>}
+                          {effectiveStatus === STATUS.ABSENT && <Badge className="bg-red-500 text-xs">Absent</Badge>}
+                          {effectiveStatus === STATUS.LEAVE && (
                             <Badge className="bg-amber-500 text-xs">
                               Leave {att?.isApprovedLeave ? "(Approved)" : ""}
                             </Badge>
                           )}
-                          {effectiveStatus === "short_leave" && <Badge className="bg-blue-500 text-xs">Short Leave</Badge>}
-                          {(effectiveStatus === "holiday" || effectiveStatus === "hd") && (
-                            <Badge className="bg-purple-600 text-white text-xs">Holiday (HD)</Badge>
-                          )}
+                          {effectiveStatus === STATUS.SHORT_LEAVE && <Badge className="bg-blue-500 text-xs">Short Leave</Badge>}
                           {effectiveStatus === "not_marked" && <Badge variant="outline" className="text-xs">Not Marked</Badge>}
+                          {student.pendingLeave && (
+                            <Badge
+                              variant="outline"
+                              className="ml-1 text-[10px] bg-amber-50 text-amber-700 border-amber-200"
+                              title={`Leave requested ${student.pendingLeave.fromDate} to ${student.pendingLeave.toDate}: ${student.pendingLeave.reason || ""}. It counts only after approval.`}
+                            >
+                              Leave requested
+                            </Badge>
+                          )}
                         </TableCell>
                         <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm">
-                          {isLocked ? (
+                          {lockReason ? (
                             <Tooltip>
                               <TooltipTrigger asChild>
                                 <span className="flex items-center gap-1 text-xs text-muted-foreground cursor-help justify-end sm:justify-start">
                                   <LockKeyhole className="w-3.5 h-3.5 text-amber-500" /> Locked
                                 </span>
                               </TooltipTrigger>
-                              <TooltipContent>Attendance locked after 48h</TooltipContent>
+                              <TooltipContent>{lockReason}</TooltipContent>
                             </Tooltip>
-                          ) : isDateHoliday ? (
+                          ) : isDateHoliday || att?.isHoliday ? (
                             <Tooltip>
                               <TooltipTrigger asChild>
                                 <span className="flex items-center gap-1 text-xs text-purple-600 cursor-not-allowed font-medium justify-end sm:justify-start">
@@ -878,15 +868,43 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
                               </TooltipTrigger>
                               <TooltipContent>Attendance actions are blocked on holidays</TooltipContent>
                             </Tooltip>
+                          ) : isSaved && att?.leaveId ? (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span className="flex justify-end sm:justify-start cursor-help">
+                                  <Badge variant="outline" className="text-[10px] sm:text-xs bg-amber-50 text-amber-700 border-amber-200">
+                                    Approved leave
+                                  </Badge>
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent>This day comes from an approved leave. Cancel the leave in Leave Management to change it.</TooltipContent>
+                            </Tooltip>
+                          ) : isSaved ? (
+                            <div className="flex justify-end sm:justify-start">
+                              {canUndoAttendance ? (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-8 gap-1.5 px-3 text-xs"
+                                  disabled={undoingId !== null}
+                                  onClick={() => handleUndo(student)}
+                                >
+                                  <Undo2 className="w-3.5 h-3.5" />
+                                  {undoingId === studentId ? "Undoing…" : "Undo"}
+                                </Button>
+                              ) : (
+                                <span className="text-xs text-muted-foreground">Saved</span>
+                              )}
+                            </div>
                           ) : !canMarkAttendance ? (
                             <div className="flex justify-end sm:justify-start">
                               <Badge
                                 variant="outline"
                                 className={`text-[10px] sm:text-xs capitalize font-medium ${
-                                  effectiveStatus === "present" ? "bg-green-50 text-green-700 border-green-200" :
-                                  effectiveStatus === "absent" ? "bg-red-50 text-red-700 border-red-200" :
-                                  effectiveStatus === "leave" ? "bg-amber-50 text-amber-700 border-amber-200" :
-                                  effectiveStatus === "short_leave" ? "bg-blue-50 text-blue-700 border-blue-200" :
+                                  effectiveStatus === STATUS.PRESENT ? "bg-green-50 text-green-700 border-green-200" :
+                                  effectiveStatus === STATUS.ABSENT ? "bg-red-50 text-red-700 border-red-200" :
+                                  effectiveStatus === STATUS.LEAVE ? "bg-amber-50 text-amber-700 border-amber-200" :
+                                  effectiveStatus === STATUS.SHORT_LEAVE ? "bg-blue-50 text-blue-700 border-blue-200" :
                                   "bg-muted text-muted-foreground"
                                 }`}
                               >
@@ -897,33 +915,33 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
                             <div className="flex gap-1 justify-end sm:justify-start">
                               <Button
                                 size="sm"
-                                variant={effectiveStatus === "present" ? "default" : "outline"}
-                                className={`h-7 w-7 sm:h-8 sm:w-8 p-0 text-xs font-bold ${effectiveStatus === "present" ? "bg-green-600 hover:bg-green-700 text-white" : ""}`}
-                                onClick={() => handleStatusChange(student, "present")}
+                                variant={effectiveStatus === STATUS.PRESENT ? "default" : "outline"}
+                                className={`h-7 w-7 sm:h-8 sm:w-8 p-0 text-xs font-bold ${effectiveStatus === STATUS.PRESENT ? "bg-green-600 hover:bg-green-700 text-white" : ""}`}
+                                onClick={() => handleStatusChange(student, STATUS.PRESENT)}
                               >
                                 P
                               </Button>
                               <Button
                                 size="sm"
-                                variant={effectiveStatus === "absent" ? "default" : "outline"}
-                                className={`h-7 w-7 sm:h-8 sm:w-8 p-0 text-xs font-bold ${effectiveStatus === "absent" ? "bg-red-600 hover:bg-red-700 text-white" : ""}`}
-                                onClick={() => handleStatusChange(student, "absent")}
+                                variant={effectiveStatus === STATUS.ABSENT ? "default" : "outline"}
+                                className={`h-7 w-7 sm:h-8 sm:w-8 p-0 text-xs font-bold ${effectiveStatus === STATUS.ABSENT ? "bg-red-600 hover:bg-red-700 text-white" : ""}`}
+                                onClick={() => handleStatusChange(student, STATUS.ABSENT)}
                               >
                                 A
                               </Button>
                               <Button
                                 size="sm"
-                                variant={effectiveStatus === "leave" ? "default" : "outline"}
-                                className={`h-7 w-7 sm:h-8 sm:w-8 p-0 text-xs font-bold ${effectiveStatus === "leave" ? "bg-amber-600 hover:bg-amber-700 text-white" : ""}`}
-                                onClick={() => handleStatusChange(student, "leave")}
+                                variant={effectiveStatus === STATUS.LEAVE ? "default" : "outline"}
+                                className={`h-7 w-7 sm:h-8 sm:w-8 p-0 text-xs font-bold ${effectiveStatus === STATUS.LEAVE ? "bg-amber-600 hover:bg-amber-700 text-white" : ""}`}
+                                onClick={() => handleStatusChange(student, STATUS.LEAVE)}
                               >
                                 L
                               </Button>
                               <Button
                                 size="sm"
-                                variant={effectiveStatus === "short_leave" ? "default" : "outline"}
-                                className={`h-7 w-7 sm:h-8 sm:w-8 p-0 text-xs font-bold ${effectiveStatus === "short_leave" ? "bg-blue-600 hover:bg-blue-700 text-white" : ""}`}
-                                onClick={() => handleStatusChange(student, "short_leave")}
+                                variant={effectiveStatus === STATUS.SHORT_LEAVE ? "default" : "outline"}
+                                className={`h-7 w-7 sm:h-8 sm:w-8 p-0 text-xs font-bold ${effectiveStatus === STATUS.SHORT_LEAVE ? "bg-blue-600 hover:bg-blue-700 text-white" : ""}`}
+                                onClick={() => handleStatusChange(student, STATUS.SHORT_LEAVE)}
                               >
                                 SL
                               </Button>
@@ -944,36 +962,20 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
       {statusAlert && (
         <div className="fixed inset-0 pointer-events-none flex items-center justify-center z-50">
           <div className={`flex items-center gap-2 px-5 py-3 rounded-2xl shadow-lg text-white text-sm font-semibold transition-all duration-300 ${
-            statusAlert.icon === "present" ? "bg-green-600/90" :
-            statusAlert.icon === "absent" ? "bg-red-600/90" :
-            statusAlert.icon === "short_leave" ? "bg-blue-600/90" :
+            statusAlert.icon === STATUS.PRESENT ? "bg-green-600/90" :
+            statusAlert.icon === STATUS.ABSENT ? "bg-red-600/90" :
+            statusAlert.icon === STATUS.SHORT_LEAVE ? "bg-blue-600/90" :
             "bg-amber-600/90"
           }`}>
-            {statusAlert.icon === "present" && <CheckCircle2 className="w-5 h-5" />}
-            {statusAlert.icon === "absent" && <XCircle className="w-5 h-5" />}
-            {statusAlert.icon === "leave" && <Clock className="w-5 h-5" />}
-            {statusAlert.icon === "short_leave" && <Timer className="w-5 h-5" />}
+            {statusAlert.icon === STATUS.PRESENT && <CheckCircle2 className="w-5 h-5" />}
+            {statusAlert.icon === STATUS.ABSENT && <XCircle className="w-5 h-5" />}
+            {statusAlert.icon === STATUS.LEAVE && <Clock className="w-5 h-5" />}
+            {statusAlert.icon === STATUS.SHORT_LEAVE && <Timer className="w-5 h-5" />}
             {statusAlert.message}
           </div>
         </div>
       )}
 
-      {/* Undo confirmation dialog */}
-      <AttendanceConfirmationDialog
-        open={confirmDialog !== null}
-        actionType={confirmDialog?.type}
-        date={confirmDialog?.date}
-        holidayId={confirmDialog?.holidayId}
-        onUndo={() => {
-          if (confirmDialog?.type === 'generate') {
-            undoGenerateMutation.mutate(confirmDialog.date);
-          } else if (confirmDialog?.type === 'holiday') {
-            undoHolidayMutation.mutate(confirmDialog.holidayId);
-          }
-        }}
-        onClose={() => setConfirmDialog(null)}
-        isUndoing={undoGenerateMutation.isPending || undoHolidayMutation.isPending}
-      />
     </div>
   );
 }

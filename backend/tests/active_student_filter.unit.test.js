@@ -356,7 +356,13 @@ describe('Canonical Active-Student Filtering Across Backend Modules', () => {
 
       const classId = new mongoose.Types.ObjectId().toString();
       stubMethod(models.Class, 'findById', () => makeChain({ _id: classId, allowSections: true }));
-      stubMethod(models.Student, 'find', () => makeChain(['active1']));
+      // Student.find returns only active students (the query filters them); inactive1 is skipped
+      stubMethod(models.Student, 'find', () => makeChain([{ _id: 'active1', classId }]));
+      stubMethod(models.Holiday, 'find', () => makeChain([]));
+      stubMethod(models.AttendanceSkip, 'find', () => makeChain([]));
+      stubMethod(models.AcademicSession, 'find', () => makeChain([{ _id: 'ses1', name: '2026 - 2027', startDate: new Date('2026-07-01'), endDate: new Date('2027-06-30') }]));
+      stubMethod(models.Attendance, 'find', () => makeChain([]));
+      stubMethod(require('../src/utils/attendanceWindow').clock, 'today', () => '2026-11-11');
       stubMethod(feeService, 'syncStudentAbsenteeFineForMonth', async () => {});
       const writtenIds = [];
       stubMethod(models.Attendance, 'findOneAndUpdate', async (query) => {

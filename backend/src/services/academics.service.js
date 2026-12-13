@@ -12,6 +12,7 @@ const {
 } = require('../models');
 const { toObjectIds, applyMultiIdFilter } = require('../utils/filterHelpers');
 const { getClassSubjects } = require('./studentSubjects');
+const mongoose = require('mongoose');
 
 class AcademicsService {
   // Sessions
@@ -436,168 +437,87 @@ class AcademicsService {
     });
   }
 
-  async createTeacherMapping(data) {
-    return TeacherMapping.create(data);
+  /**
+   * Class-wise teacher setup for one class / section / session: each class subject with its teacher, and the
+   * class teacher. Reads only mappings of exactly this scope, the same scope saveClassTeachers writes.
+   */
+  async getClassTeachers({ classId, sectionId, sessionId }) {
+    const scope = this.classTeacherScope({ classId, sectionId, sessionId });
+    const [subjects, mappings] = await Promise.all([
+      getClassSubjects(scope.classId, scope.sessionId),
+      TeacherMapping.find(scope).populate('teacherId', 'name staffId').lean(),
+    ]);
+    const teacherOf = (m) => (m.teacherId?._id ? { id: String(m.teacherId._id), name: m.teacherId.name, staffId: m.teacherId.staffId } : null);
+    const bySubject = new Map(
+      mappings.filter((m) => m.mappingType === 'SUBJECT' && m.subjectId).map((m) => [String(m.subjectId), teacherOf(m)])
+    );
+    const classTeacher = mappings.find((m) => m.mappingType === 'CLASS' && m.isClassTeacher);
+    return {
+      subjects: subjects.map((s) => ({ ...s, teacher: bySubject.get(s.subjectId) || null })),
+      classTeacherId: classTeacher ? String(classTeacher.teacherId?._id || classTeacher.teacherId) : null,
+    };
   }
 
-  async updateTeacherMapping(id, data) {
-    return TeacherMapping.findByIdAndUpdate(id, data, { returnDocument: 'after' });
+  /**
+   * Saves the whole class setup at once: one teacher per subject, and a class teacher picked from those subject
+   * teachers (or none). Mappings of this class / section / session that are no longer wanted are removed, so the
+   * class has at most one class teacher.
+   * ponytail: no transaction (production runs standalone Mongo); a failure midway leaves a partial save that the
+   * next save corrects. Wrap in a session once production is a replica set.
+   */
+  async saveClassTeachers(data) {
+    const scope = this.classTeacherScope(data);
+    const fail = (message) => { throw Object.assign(new Error(message), { status: 400, statusCode: 400 }); };
+    const isId = (v) => mongoose.Types.ObjectId.isValid(String(v || ''));
+
+    const classSubjectIds = new Set((await getClassSubjects(scope.classId, scope.sessionId)).map((s) => s.subjectId));
+    const wanted = new Map(); // subjectId -> teacherId
+    for (const row of Array.isArray(data.subjects) ? data.subjects : []) {
+      const subjectId = String(row?.subjectId || '');
+      const teacherId = String(row?.teacherId || '');
+      if (!teacherId) continue;
+      if (!classSubjectIds.has(subjectId)) fail('A subject is not mapped to this class.');
+      if (!isId(teacherId)) fail('A teacher id is not valid.');
+      if (wanted.has(subjectId)) fail('A subject can have only one teacher.');
+      wanted.set(subjectId, teacherId);
+    }
+    const teacherIds = [...new Set(wanted.values())];
+    if ((await Staff.countDocuments({ _id: { $in: teacherIds } })) !== teacherIds.length) fail('A selected teacher was not found.');
+    const classTeacherId = data.classTeacherId ? String(data.classTeacherId) : null;
+    if (classTeacherId && !teacherIds.includes(classTeacherId)) fail('The class teacher must teach a subject in this class.');
+
+    const current = await TeacherMapping.find(scope).lean();
+    const keep = (m) => (m.mappingType === 'SUBJECT'
+      ? wanted.get(String(m.subjectId)) === String(m.teacherId)
+      : teacherIds.includes(String(m.teacherId)));
+    const removeIds = current.filter((m) => !keep(m)).map((m) => m._id);
+    if (removeIds.length) await TeacherMapping.deleteMany({ _id: { $in: removeIds } });
+
+    const ops = [];
+    for (const [subjectId, teacherId] of wanted) {
+      const filter = { ...scope, mappingType: 'SUBJECT', subjectId, teacherId };
+      ops.push({ updateOne: { filter, update: { $setOnInsert: filter }, upsert: true } });
+    }
+    for (const teacherId of teacherIds) {
+      const filter = { ...scope, mappingType: 'CLASS', teacherId };
+      ops.push({ updateOne: { filter, update: { $set: { isClassTeacher: teacherId === classTeacherId } }, upsert: true } });
+    }
+    if (ops.length) await TeacherMapping.bulkWrite(ops);
+    return this.getClassTeachers(scope);
   }
 
-  async deleteTeacherMapping(id) {
-    return TeacherMapping.findByIdAndDelete(id);
-  }
-
-  async bulkAssignTeacherToClassSubjects(data) {
-    const { id } = data;
-    const teacherId = data.teacherId?.toString();
-    const classId = data.classId?.toString();
-    const subjectIds = Array.isArray(data.subjectIds) ? data.subjectIds : [];
-    const isClassTeacher = Boolean(data.isClassTeacher);
-    let sessionId = data.sessionId;
-    let sectionId = data.sectionId;
-
-    if (!sessionId || sessionId === 'none' || sessionId === 'all' || sessionId === 'null') {
-      sessionId = null;
-    }
-    if (!sectionId || sectionId === 'none' || sectionId === 'all' || sectionId === 'null') {
-      sectionId = null;
-    }
-
-    let classMapping = null;
-
-    if (id) {
-      const existing = await TeacherMapping.findById(id);
-      if (existing) {
-        const oldTeacherId = existing.teacherId?.toString();
-        const oldClassId = existing.classId?.toString();
-        const oldSectionId = existing.sectionId ? existing.sectionId.toString() : null;
-        const oldSessionId = existing.sessionId ? existing.sessionId.toString() : null;
-
-        const changed =
-          oldTeacherId !== teacherId ||
-          oldClassId !== classId ||
-          oldSectionId !== (sectionId ? sectionId.toString() : null) ||
-          oldSessionId !== (sessionId ? sessionId.toString() : null);
-
-        if (changed) {
-          await TeacherMapping.deleteMany({
-            teacherId: oldTeacherId,
-            classId: oldClassId,
-            sectionId: oldSectionId,
-            sessionId: oldSessionId,
-            mappingType: 'SUBJECT',
-          });
-        }
-
-        existing.teacherId = teacherId;
-        existing.classId = classId;
-        existing.sectionId = sectionId;
-        existing.sessionId = sessionId;
-        existing.mappingType = 'CLASS';
-        if (data.isClassTeacher !== undefined) {
-          existing.isClassTeacher = isClassTeacher;
-        }
-        await existing.save();
-        classMapping = existing;
-      }
-    }
-
-    if (!classMapping) {
-      const classQuery = {
-        teacherId,
-        classId,
-        sectionId: sectionId || null,
-        sessionId: sessionId || null,
-        mappingType: 'CLASS',
-      };
-      classMapping = await TeacherMapping.findOne(classQuery);
-      if (!classMapping) {
-        classMapping = await TeacherMapping.create({
-          ...classQuery,
-          isClassTeacher: data.isClassTeacher !== undefined ? isClassTeacher : false,
-        });
-      } else {
-        if (data.isClassTeacher !== undefined) {
-          classMapping.isClassTeacher = isClassTeacher;
-          await classMapping.save();
-        }
-      }
-    }
-
-    // Sync SUBJECT mappings
-    const currentSubjectMappings = await TeacherMapping.find({
-      teacherId,
-      classId,
-      sectionId: sectionId || null,
-      sessionId: sessionId || null,
-      mappingType: 'SUBJECT',
-    });
-
-    const currentSubjectIds = currentSubjectMappings
-      .map((m) => (m.subjectId?._id || m.subjectId || '').toString())
-      .filter(Boolean);
-
-    const targetSubjectIds = subjectIds
-      .map((s) => (s?._id || s?.id || s || '').toString())
-      .filter(Boolean);
-
-    const targetSet = new Set(targetSubjectIds);
-
-    // Remove obsolete
-    for (const mapping of currentSubjectMappings) {
-      const sId = (mapping.subjectId?._id || mapping.subjectId || '').toString();
-      if (!targetSet.has(sId)) {
-        await TeacherMapping.findByIdAndDelete(mapping._id);
-      }
-    }
-
-    // Add newly selected
-    for (const sId of targetSubjectIds) {
-      if (!currentSubjectIds.includes(sId)) {
-        await TeacherMapping.create({
-          teacherId,
-          classId,
-          sectionId: sectionId || null,
-          sessionId: sessionId || null,
-          subjectId: sId,
-          mappingType: 'SUBJECT',
-        });
-      }
-    }
-
-    return TeacherMapping.findById(classMapping._id)
-      .populate('teacherId')
-      .populate({ path: 'classId', populate: { path: 'programId' } })
-      .populate('sectionId')
-      .populate('sessionId');
-  }
-
-  async updateTeacherClassMapping(id, data) {
-    if (data.subjectIds && Array.isArray(data.subjectIds)) {
-      return this.bulkAssignTeacherToClassSubjects({ id, ...data });
-    }
-    return TeacherMapping.findByIdAndUpdate(id, data, { returnDocument: 'after' })
-      .populate('teacherId')
-      .populate({ path: 'classId', populate: { path: 'programId' } })
-      .populate('sectionId')
-      .populate('sessionId');
-  }
-
-  async deleteTeacherClassMapping(id) {
-    const mapping = await TeacherMapping.findById(id);
-    if (!mapping) return null;
-
-    // Delete corresponding subject mappings
-    await TeacherMapping.deleteMany({
-      teacherId: mapping.teacherId,
-      classId: mapping.classId,
-      sectionId: mapping.sectionId || null,
-      sessionId: mapping.sessionId || null,
-      mappingType: 'SUBJECT',
-    });
-
-    return TeacherMapping.findByIdAndDelete(id);
+  /** The exact mapping scope of a class setup. A session and a class are required; no section means the whole class. */
+  classTeacherScope({ classId, sectionId, sessionId }) {
+    const isId = (v) => mongoose.Types.ObjectId.isValid(String(v || ''));
+    const blank = (v) => !v || ['none', 'all', 'null'].includes(String(v));
+    if (!isId(classId)) throw Object.assign(new Error('Select a class.'), { status: 400, statusCode: 400 });
+    if (!isId(sessionId)) throw Object.assign(new Error('Select an academic session.'), { status: 400, statusCode: 400 });
+    if (!blank(sectionId) && !isId(sectionId)) throw Object.assign(new Error('Section id is not valid.'), { status: 400, statusCode: 400 });
+    return {
+      classId: new mongoose.Types.ObjectId(String(classId)),
+      sessionId: new mongoose.Types.ObjectId(String(sessionId)),
+      sectionId: blank(sectionId) ? null : new mongoose.Types.ObjectId(String(sectionId)),
+    };
   }
 
   // Timetables
@@ -663,7 +583,8 @@ class AcademicsService {
 
   // Search Staff
   async searchStaff(query) {
-    const re = new RegExp(query || '', 'i');
+    // Escape the text: raw input like "(" would throw, and a crafted pattern could hang the regex engine
+    const re = new RegExp(String(query || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     return Staff.find({
       $or: [{ name: re }, { staffId: re }]
     }).select('name staffId isTeaching isNonTeaching designation');

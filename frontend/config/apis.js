@@ -772,26 +772,6 @@ export const deleteTeacher = async (teacherID) => {
   }
 };
 
-// mark teacher attendance
-export const markTeacherAttendance = async (id, status, date) => {
-  try {
-    const response = await axios.patch(
-      `${base_url}/admin/mark/teacher?id=${id}`,
-      { status, date },
-      { withCredentials: true }
-    );
-    return response.data;
-  } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
-
-    throw { message, status: error.response?.status || 500 };
-  }
-};
-
 // student attendance
 // Get teacher's assigned classes (requires authentication)
 export const getTeacherClasses = async (teacherId) => {
@@ -1395,23 +1375,30 @@ export const searchAcademicsStaff = async (q) => {
   }
 };
 
-export const bulkAssignTeacherToClassSubjects = async (data) => {
+// Class-wise teacher setup: { subjects: [{ subjectId, name, code, creditHours, teacher }], classTeacherId }
+export const getClassTeachers = async ({ classId, sectionId, sessionId }) => {
   try {
-    const response = await axios.post(
-      `${base_url}/academics/tcm/assign-with-subjects`,
-      data,
-      { withCredentials: true }
-    );
+    const params = new URLSearchParams({ classId, sessionId });
+    if (sectionId) params.set("sectionId", sectionId);
+    const response = await axios.get(`${base_url}/academics/tcm/class?${params}`, { withCredentials: true });
     return response.data;
   } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
+    const message = error.response?.data?.message || error.response?.data?.error || error.message || "Something went wrong";
     throw { message, status: error.response?.status || 500 };
   }
 };
+
+// Saves every subject teacher and the class teacher of one class / section / session at once
+export const saveClassTeachers = async (data) => {
+  try {
+    const response = await axios.put(`${base_url}/academics/tcm/class`, data, { withCredentials: true });
+    return response.data;
+  } catch (error) {
+    const message = error.response?.data?.message || error.response?.data?.error || error.message || "Something went wrong";
+    throw { message, status: error.response?.status || 500 };
+  }
+};
+
 export const createSubjectClassMapping = async (data) => {
   try {
     const response = await axios.post(
@@ -1480,61 +1467,6 @@ export const getTeacherSubjectMappings = async () => {
     throw { message, status: error.response?.status || 500 };
   }
 };
-export const createTeacherSubjectMapping = async (data) => {
-  try {
-    const response = await axios.post(
-      `${base_url}/academics/tsm/create`,
-      data,
-      { withCredentials: true }
-    );
-    return response.data;
-  } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
-
-    throw { message, status: error.response?.status || 500 };
-  }
-};
-export const updateTeacherSubjectMapping = async (tsmID, data) => {
-  try {
-    const response = await axios.patch(
-      `${base_url}/academics/tsm/update?tsmID=${tsmID}`,
-      data,
-      { withCredentials: true }
-    );
-    return response.data;
-  } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
-
-    throw { message, status: error.response?.status || 500 };
-  }
-};
-export const deleteTeacherSubjectMapping = async (tsmID) => {
-  try {
-    const response = await axios.delete(
-      `${base_url}/academics/tsm/remove?tsmID=${tsmID}`,
-      { withCredentials: true }
-    );
-    return response.data;
-  } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
-
-    throw { message, status: error.response?.status || 500 };
-  }
-};
-
-// teacherClassMappings
 export const getTeacherClassMappings = async (sessionId) => {
   try {
     const url = sessionId
@@ -1543,59 +1475,6 @@ export const getTeacherClassMappings = async (sessionId) => {
     const response = await axios.get(url, {
       withCredentials: true,
     });
-    return response.data;
-  } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
-
-    throw { message, status: error.response?.status || 500 };
-  }
-};
-export const createTeacherClassMappings = async (data) => {
-  try {
-    const response = await axios.post(
-      `${base_url}/academics/tcm/create`,
-      data,
-      { withCredentials: true }
-    );
-    return response.data;
-  } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
-
-    throw { message, status: error.response?.status || 500 };
-  }
-};
-export const updateTeacherClassMappings = async (tcmID, data) => {
-  try {
-    const response = await axios.patch(
-      `${base_url}/academics/tcm/update?tcmID=${tcmID}`,
-      data,
-      { withCredentials: true }
-    );
-    return response.data;
-  } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
-
-    throw { message, status: error.response?.status || 500 };
-  }
-};
-export const deleteTeacherClassMappings = async (tcmID) => {
-  try {
-    const response = await axios.delete(
-      `${base_url}/academics/tcm/remove?tcmID=${tcmID}`,
-      { withCredentials: true }
-    );
     return response.data;
   } catch (error) {
     const message =
@@ -2035,109 +1914,6 @@ export const searchStudents = async (query, options = {}) => {
   }
 };
 
-// will return attendance, if not available then return students of the class/section
-export const getClasseOrSectionAttendance = async (id, date, fetchFor, subjectId, sessionId) => {
-  try {
-    const params = new URLSearchParams();
-    if (id) params.append("id", id);
-    if (date) params.append("date", date);
-    if (fetchFor) params.append("fetchFor", fetchFor);
-    if (subjectId && subjectId !== "undefined" && subjectId !== "null" && subjectId !== "all") {
-      params.append("subjectId", subjectId);
-    }
-    if (sessionId && sessionId !== "undefined" && sessionId !== "null" && sessionId !== "all") {
-      params.append("sessionId", sessionId);
-    }
-    const response = await axios.get(
-      `${base_url}/teacher/get/class/students/attendance?${params.toString()}`,
-      { withCredentials: true }
-    );
-    return response.data;
-  } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
-
-    throw { message, status: error.response?.status || 500 };
-  }
-};
-
-export const updateAttendance = async (classId, sectionId, subjectId, date, payload) => {
-  try {
-    const params = new URLSearchParams({ classId, date });
-
-    if (sectionId) params.append("sectionId", sectionId);
-    if (subjectId && subjectId !== "*" && subjectId !== "all") params.append("subjectId", subjectId);
-
-    const { data } = await axios.patch(
-      `${base_url}/teacher/update/class/students/attendance?${params.toString()}`,
-      payload,
-      { withCredentials: true }
-    );
-    return data;
-  } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
-
-    throw { message, status: error.response?.status || 500 };
-  }
-};
-
-
-export const getWeeklyMonthlyReport = async (reportType, reportClass) => {
-  try {
-    const today = new Date();
-    const startDate = new Date(today);
-
-    // Calculate start date based on report type
-    if (reportType === "weekly") {
-      startDate.setDate(today.getDate() - 7);
-    } else {
-      startDate.setMonth(today.getMonth() - 1);
-    }
-
-    const start = startDate.toISOString().split("T")[0];
-    const end = today.toISOString().split("T")[0];
-
-    // Build URL dynamically
-    const url = `${base_url}/attendance/report?start=${start}&end=${end}${reportClass && reportClass !== "all" ? `&classId=${reportClass}` : ""
-      }`;
-
-    const { data } = await axios.get(url, { withCredentials: true });
-    return data;
-  } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
-    throw { message, status: error.response?.status || 500 };
-  }
-};
-
-// teacher attendance
-export const getTeacherAttendance = async (date) => {
-  try {
-    const response = await axios.get(`${base_url}/admin/get/teacher/attendance?date=${date}`, {
-      withCredentials: true,
-    });
-    return response.data;
-  } catch (error) {
-    const message =
-      error.response?.data?.message ||
-      error.response?.data?.error ||
-      error.message ||
-      "Something went wrong";
-
-    throw { message, status: error.response?.status || 500 };
-  }
-};
-
 // leaves
 export const getLeaves = async ({ pageParam = 1, type = "ALL", month } = {}) => {
   try {
@@ -2175,6 +1951,17 @@ export const createLeave = async (payload) => {
       error.response?.data?.error ||
       error.message ||
       "Something went wrong";
+    throw { message, status: error.response?.status || 500 };
+  }
+};
+
+// Edit a pending or approved leave: { fromDate, toDate, reason, leaveType } (dates YYYY-MM-DD, both included)
+export const editLeave = async (id, fields) => {
+  try {
+    const { data } = await axios.patch(`${base_url}/attendance/leaves/update?id=${id}`, fields, { withCredentials: true });
+    return data;
+  } catch (error) {
+    const message = error.response?.data?.message || error.response?.data?.error || error.message || "Something went wrong";
     throw { message, status: error.response?.status || 500 };
   }
 };
@@ -6022,9 +5809,10 @@ export const undoMarkHoliday = async (id) => {
 };
 
 // Per-class/section attendance skip
-export const createAttendanceSkip = async (classId, sectionId, date, reason) => {
+// { classId, sectionId?, date, endDate?, reason, confirmClear? } — dates YYYY-MM-DD
+export const createAttendanceSkip = async ({ classId, sectionId, date, endDate, reason, confirmClear = false }) => {
   try {
-    const response = await axios.post(`${base_url}/attendance/skip`, { classId, sectionId: sectionId || null, date, reason }, { withCredentials: true });
+    const response = await axios.post(`${base_url}/attendance/skip`, { classId, sectionId: sectionId || null, date, endDate: endDate || date, reason, confirmClear }, { withCredentials: true });
     return response.data;
   } catch (error) {
     const message = error.response?.data?.message || error.message;

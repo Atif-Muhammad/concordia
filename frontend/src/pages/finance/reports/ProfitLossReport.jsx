@@ -1,4 +1,6 @@
 import React, { useState, useMemo, useEffect } from "react";
+import ReportError from "./ReportError";
+import { DatePicker } from "@/components/ui/date-picker";
 import { useQuery } from "@tanstack/react-query";
 import * as XLSX from "xlsx";
 import { format, startOfMonth, endOfMonth, subMonths, startOfYear, endOfYear } from "date-fns";
@@ -103,6 +105,8 @@ export default function ProfitLossReport({ onBack }) {
     data: reportData,
     isLoading,
     isFetching,
+    isError,
+    error,
     refetch,
   } = useQuery({
     queryKey: [
@@ -413,6 +417,8 @@ export default function ProfitLossReport({ onBack }) {
 
   const isProfitable = kpis.netProfit >= 0;
 
+  if (isError) return <ReportError title="Profit & Loss Statement" error={error} onRetry={refetch} onBack={onBack} />;
+
   return (
     <div className="space-y-6">
       {/* Back to Reports Button */}
@@ -508,19 +514,17 @@ export default function ProfitLossReport({ onBack }) {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end pt-1">
             <div>
               <Label className="text-xs text-muted-foreground">From Date</Label>
-              <Input
-                type="date"
+              <DatePicker
                 value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
+                onChange={(v) => setDateFrom(v)}
                 className="h-8 text-xs"
               />
             </div>
             <div>
               <Label className="text-xs text-muted-foreground">To Date</Label>
-              <Input
-                type="date"
+              <DatePicker
                 value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
+                onChange={(v) => setDateTo(v)}
                 className="h-8 text-xs"
               />
             </div>

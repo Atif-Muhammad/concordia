@@ -83,6 +83,7 @@ import { BoardingRegistrationHistoryPanel } from "./BoardingRegistrationHistoryP
 import { StudentProfilePrintDialog } from "./StudentProfilePrintTemplate";
 import { StudentProfileSkeleton } from "@/skeletons/StudentProfileSkeleton";
 import { getRequiredDocumentsForLevel, isDocumentSubmitted } from "./studentDocumentUtils";
+import { tally } from "@/lib/attendanceStatus";
 
 export const StudentProfileDialog = ({
   open,
@@ -562,14 +563,19 @@ export const StudentProfileDialog = ({
           </Badge>
         );
       case "LEAVE":
-      case "HD":
-      case "SHORT_LEAVE":
         return (
           <Badge className="bg-sky-600 hover:bg-sky-700 text-white gap-1 font-medium">
-            <AlertCircle className="w-3.5 h-3.5" />{" "}
-            {st === "SHORT_LEAVE" ? "Short Leave" : "Leave"}
+            <AlertCircle className="w-3.5 h-3.5" /> Leave
           </Badge>
         );
+      case "SHORT_LEAVE":
+        return (
+          <Badge className="bg-indigo-600 hover:bg-indigo-700 text-white gap-1 font-medium">
+            <AlertCircle className="w-3.5 h-3.5" /> Short Leave
+          </Badge>
+        );
+      case "HOLIDAY":
+        return <Badge variant="secondary" className="font-medium">Holiday</Badge>;
       default:
         return <Badge variant="outline">{status || "Unknown"}</Badge>;
     }
@@ -802,60 +808,35 @@ export const StudentProfileDialog = ({
     academicTimelineOptions,
   ]);
 
-  // Attendance Statistics
-  const attendanceStats = useMemo(() => {
-    const total = filteredAttendance.length;
-    let present = 0,
-      absent = 0,
-      late = 0,
-      leave = 0;
-    filteredAttendance.forEach((r) => {
-      const st = (r.status || "").toUpperCase();
-      if (st === "PRESENT") present++;
-      else if (st === "ABSENT") absent++;
-      else if (st === "LATE") late++;
-      else if (st === "LEAVE" || st === "HD" || st === "SHORT_LEAVE") leave++;
-    });
-    const rate = total > 0 ? Math.round((present / total) * 100) : 0;
-    return { total, present, absent, late, leave, rate };
-  }, [filteredAttendance]);
+  // Attendance statistics, shared rules (lib/attendanceStatus.js): held = present + absent + leave,
+  // rate = present ÷ held (late counts as present); short leave is its own state, not in the rate
+  const summarize = (records) => {
+    const t = tally(records);
+    return {
+      total: t.present + t.absent + t.leave,
+      present: t.present,
+      absent: t.absent,
+      late: t.late,
+      leave: t.leave,
+      shortLeave: t.shortLeave,
+      rate: t.rate === null ? 0 : Math.round(t.rate),
+    };
+  };
+  const attendanceStats = useMemo(() => summarize(filteredAttendance), [filteredAttendance]);
 
   // Monthly Breakdown
   const monthlyAttendance = useMemo(() => {
     const months = {};
     filteredAttendance.forEach((r) => {
-      if (!r.date) return;
-      const d = new Date(r.date);
-      if (isNaN(d.getTime())) return;
-      const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-      const monthLabel = d.toLocaleDateString("en-US", {
-        year: "numeric",
-        month: "long",
-      });
-      if (!months[monthKey]) {
-        months[monthKey] = {
-          key: monthKey,
-          label: monthLabel,
-          total: 0,
-          present: 0,
-          absent: 0,
-          late: 0,
-          leave: 0,
-        };
-      }
-      months[monthKey].total++;
-      const st = (r.status || "").toUpperCase();
-      if (st === "PRESENT") months[monthKey].present++;
-      else if (st === "ABSENT") months[monthKey].absent++;
-      else if (st === "LATE") months[monthKey].late++;
-      else if (st === "LEAVE" || st === "HD" || st === "SHORT_LEAVE")
-        months[monthKey].leave++;
+      const key = String(r.date || "").slice(0, 7);
+      if (!/^\d{4}-\d{2}$/.test(key)) return;
+      (months[key] = months[key] || []).push(r);
     });
-    return Object.values(months)
-      .map((m) => ({
-        ...m,
-        rate: m.total > 0 ? Math.round((m.present / m.total) * 100) : 0,
-      }))
+    return Object.entries(months)
+      .map(([key, recs]) => {
+        const [y, m] = key.split("-").map(Number);
+        return { key, label: new Date(y, m - 1, 1).toLocaleDateString("en-US", { year: "numeric", month: "long" }), ...summarize(recs) };
+      })
       .sort((a, b) => b.key.localeCompare(a.key));
   }, [filteredAttendance]);
 
@@ -2378,6 +2359,7 @@ export const StudentProfileDialog = ({
                               <SelectItem value="ABSENT">Absent</SelectItem>
                               <SelectItem value="LATE">Late</SelectItem>
                               <SelectItem value="LEAVE">Leave</SelectItem>
+                              <SelectItem value="SHORT_LEAVE">Short Leave</SelectItem>
                             </SelectContent>
                           </Select>
                         </div>
@@ -2587,6 +2569,7 @@ export const StudentProfileDialog = ({
                               <span className="text-rose-600">A: {m.absent}</span>
                               <span className="text-amber-600">L: {m.late}</span>
                               <span className="text-sky-600">Lv: {m.leave}</span>
+                              <span className="text-indigo-600">SL: {m.shortLeave}</span>
                             </div>
                           </div>
                         ))}

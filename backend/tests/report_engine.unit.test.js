@@ -77,13 +77,13 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
   }
 
   it('registers all active unique report templates with zero campus references', () => {
-    assert.strictEqual(REPORT_CATALOG.length, 47);
+    assert.strictEqual(REPORT_CATALOG.length, 49);
 
     const pages = REPORT_CATALOG.map((r) => r.pageNumber).sort((a, b) => a - b);
-    assert.strictEqual(pages.length, 47);
+    assert.strictEqual(pages.length, 49);
 
     const keys = new Set(REPORT_CATALOG.map((r) => r.key));
-    assert.strictEqual(keys.size, 47);
+    assert.strictEqual(keys.size, 49);
 
     const serialized = JSON.stringify(REPORT_CATALOG).toLowerCase();
     assert(!serialized.includes('campusname'));
@@ -533,7 +533,7 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
         assert.ok(Array.isArray(act.fields) && act.fields.length > 0, `Action ${act.name} missing modal fields`);
       }
     }
-    assert.strictEqual(actionsSeen.length, 12); // 12 action definitions across active reports (fee concessions & close-counter removed)
+    assert.strictEqual(actionsSeen.length, 13); // 13 action definitions (incl. the guardian contact log on the shortage list)
 
     await assert.rejects(
       () => reportEngineService.runAction('exam-grade-distribution', undefined, {}, superUser),

@@ -38,27 +38,6 @@ class AdminController {
       next(err);
     }
   }
-
-  async markTeacher(req, res, next) {
-    try {
-      const id = req.query.id || req.body.id;
-      const { status, date } = req.body;
-      const record = await adminService.markTeacherAttendance(id, status, date);
-      res.json(record);
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  async getTeacherAttendance(req, res, next) {
-    try {
-      const { date } = req.query;
-      const records = await adminService.getTeacherAttendance(date);
-      res.json(records);
-    } catch (err) {
-      next(err);
-    }
-  }
 }
 
 module.exports = new AdminController();

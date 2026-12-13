@@ -443,9 +443,12 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
       ])
     );
     stubMethod(models.Leave, 'find', () => makeChain([]));
+    stubMethod(models.TeacherMapping, 'find', () => makeChain([]));
+    stubMethod(models.GuardianContact, 'find', () => makeChain([]));
+    stubMethod(models.User, 'findById', () => makeChain(null));
 
     // P28 Daily Student Attendance + multi-select status
-    const p28 = await attAcadReports.HANDLERS['attendance-daily-student']({ date: '2026-10-15', status: 'PRESENT,ABSENT' }, adminUser);
+    const p28 = await attAcadReports.HANDLERS['attendance-daily-student']({ asOfDate: '2026-10-15', status: 'PRESENT,ABSENT' }, adminUser);
     assert.strictEqual(p28.rows.length, 2);
     assert.strictEqual(p28.rows[0].actionContext.studentId, String(stu1));
 
@@ -456,7 +459,9 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     // P30 Low Attendance Shortage (< 75%)
     const p30 = await attAcadReports.HANDLERS['attendance-low-shortage']({ asOfDate: '2026-10-31', threshold: 75 }, adminUser);
     assert.strictEqual(p30.rows.length, 1);
-    assert.strictEqual(p30.rows[0].studentName, 'Saad Raza');
+    assert.strictEqual(p30.rows[0].studentName, 'A-2\nSaad Raza');
+    assert.strictEqual(p30.rows[0]._tone, 'danger');
+    assert.strictEqual(p30.rows[0].lastContact, 'Not contacted');
 
     // P31 Syllabus Coverage + disabledActions when 0 topics
     stubMethod(models.SyllabusPlan, 'find', () =>
@@ -485,14 +490,15 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     );
     const attDoc = { _id: OID('at2'), studentId: stu2, date: '2026-10-15', status: 'ABSENT', correctionPending: true, correctionAudit: [], async save() { this.saved = true; }, toObject() { return { _id: this._id, studentId: this.studentId, date: this.date, status: this.status, correctionPending: this.correctionPending }; } };
     stubMethod(models.Student, 'findById', () => makeChain({ _id: stu2, fName: 'Saad', lName: 'Raza', status: 'ACTIVE' }));
-    stubMethod(models.Attendance, 'findById', () => Promise.resolve(attDoc));
+    stubMethod(models.Attendance, 'findOne', () => Promise.resolve(attDoc));
+    stubMethod(require('../src/services/fee.service'), 'syncStudentAbsenteeFineForMonth', async () => {});
     const corrRes = await attAcadReports.ACTIONS['correct-attendance'](
-      { attendanceId: String(attDoc._id), studentId: String(stu2), date: '2026-10-15', newStatus: 'LATE', correctionPending: 'false', reason: 'Medical slip' },
+      { attendanceId: String(attDoc._id), studentId: String(stu2), date: '2026-10-15', newStatus: 'SHORT_LEAVE', correctionPending: 'false', reason: 'Medical slip' },
       { reqUser: adminUser }
     );
     assert.ok(corrRes);
     assert.strictEqual(attDoc.saved, true);
-    assert.strictEqual(attDoc.status, 'LATE');
+    assert.strictEqual(attDoc.status, 'SHORT_LEAVE');
     assert.strictEqual(attDoc.correctionPending, false);
     assert.strictEqual(attDoc.correctionAudit.length, 1);
 

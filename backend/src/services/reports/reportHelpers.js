@@ -172,6 +172,7 @@ function buildReportEnvelope({
   resultCards = undefined,
   cellNotesLabel = undefined,
   blankSheetKeys = undefined,
+  groupRowsBy = undefined,
 }) {
   return {
     meta,
@@ -202,6 +203,8 @@ function buildReportEnvelope({
     ...(resultCards ? { resultCards } : {}),
     ...(cellNotesLabel ? { cellNotesLabel } : {}),
     ...(blankSheetKeys ? { blankSheetKeys } : {}),
+    // Column key whose value change gets a blank separator row on screen (e.g. one block per date)
+    ...(groupRowsBy ? { groupRowsBy } : {}),
   };
 }
 

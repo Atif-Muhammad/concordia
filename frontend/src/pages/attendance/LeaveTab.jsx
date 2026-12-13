@@ -42,16 +42,33 @@ import {
 } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
-import { Search, Plus, Loader2 } from "lucide-react";
+import { Search, Plus, Loader2, Pencil, Calendar as CalendarIcon } from "lucide-react";
+import { format } from "date-fns";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Calendar } from "@/components/ui/calendar";
+import { inclusiveDays, holidaysInRange } from "@/pages/hr-payroll/holidayCalendar";
 import { useToast } from "@/hooks/use-toast";
 import usePermissions from "@/hooks/usePermissions";
 import {
   getLeaves,
   createLeave,
   updateLeave,
+  editLeave,
   searchStudents,
+  getHolidays,
 } from "../../../config/apis";
 import { extractId } from "@/lib/utils.jsx";
+
+// Local YYYY-MM-DD (toISOString gives the UTC date, i.e. yesterday before 5 AM in Pakistan)
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const toDate = (s) => (s ? new Date(`${s}T12:00:00`) : undefined);
+// Leave days (holidays inside the range are not leave) next to the calendar days, both ends included
+const dayWord = (n) => `${n} ${n === 1 ? "day" : "days"}`;
+const leaveDaysLabel = (leave) => {
+  const calendar = inclusiveDays(leave.fromDate, leave.toDate || leave.fromDate);
+  const days = leave.days ?? calendar;
+  return days === calendar ? dayWord(days) : `${dayWord(days)} (${calendar} calendar, ${calendar - days} holiday)`;
+};
 
 export default function LeaveTab() {
   const { toast } = useToast();
@@ -67,14 +84,15 @@ export default function LeaveTab() {
   const [leaveOpen, setLeaveOpen] = useState(false);
   const [confirmAction, setConfirmAction] = useState(null);
   const [selectedLeave, setSelectedLeave] = useState(null);
+  const [editingLeave, setEditingLeave] = useState(null); // the leave being edited; null = new request
 
   const [leaveFormData, setLeaveFormData] = useState({
     applicantType: "STUDENT",
     studentId: "",
     leaveType: "CASUAL",
     reason: "",
-    fromDate: new Date().toISOString().split("T")[0],
-    toDate: new Date().toISOString().split("T")[0],
+    fromDate: "",
+    toDate: "",
   });
 
   // Student Search state
@@ -86,6 +104,10 @@ export default function LeaveTab() {
   const monthQueryParam = `${selectedYear}-${String(selectedMonth).padStart(2, "0")}`;
 
   // Queries - fetch only STUDENT leaves for the selected month/year
+  const { data: holidays = [] } = useQuery({ queryKey: ["holidays"], queryFn: getHolidays });
+  const formHolidays = holidaysInRange(holidays, leaveFormData.fromDate, leaveFormData.toDate);
+  const formCalendarDays = inclusiveDays(leaveFormData.fromDate, leaveFormData.toDate);
+
   const { data: leavesData = { data: [], total: 0 }, refetch: refetchLeaves, isLoading } = useQuery({
     queryKey: ["leaves", "STUDENT", monthQueryParam],
     queryFn: () => getLeaves({ pageParam: 1, type: "STUDENT", month: monthQueryParam }),
@@ -108,8 +130,9 @@ export default function LeaveTab() {
 
   const updateLeaveMutation = useMutation({
     mutationFn: ({ id, status }) => updateLeave(id, status),
-    onSuccess: () => {
-      toast({ title: "Leave status updated successfully" });
+    onSuccess: (res, { status }) => {
+      toast({ title: status === "CANCELLED" ? "Leave cancelled. Its attendance days were taken back." : "Leave status updated successfully" });
+      if (res?.warning) toast({ title: "Check absentee fines", description: res.warning, variant: "destructive" });
       refetchLeaves();
       queryClient.invalidateQueries({ queryKey: ["studentAttendance"] });
       queryClient.invalidateQueries({ queryKey: ["leaves"] });
@@ -119,14 +142,48 @@ export default function LeaveTab() {
     },
   });
 
+  const editLeaveMutation = useMutation({
+    mutationFn: ({ id, fields }) => editLeave(id, fields),
+    onSuccess: (res) => {
+      toast({ title: "Leave updated" });
+      if (res?.warning) toast({ title: "Check absentee fines", description: res.warning, variant: "destructive" });
+      refetchLeaves();
+      queryClient.invalidateQueries({ queryKey: ["studentAttendance"] });
+      queryClient.invalidateQueries({ queryKey: ["leaves"] });
+      setLeaveOpen(false);
+      resetForm();
+    },
+    onError: (error) => {
+      toast({ title: "Failed to update leave", description: error.message, variant: "destructive" });
+    },
+  });
+  const isSaving = createLeaveMutation.isPending || editLeaveMutation.isPending;
+
+  const openEdit = (leave, displayName) => {
+    setEditingLeave(leave);
+    setLeaveFormData({
+      applicantType: "STUDENT",
+      studentId: extractId(leave.studentId || leave.student?.id),
+      leaveType: leave.leaveType || "CASUAL",
+      reason: leave.reason || "",
+      fromDate: leave.fromDate,
+      toDate: leave.toDate || leave.fromDate,
+    });
+    setSelectedStudent(null);
+    setStudentSearchQuery(displayName || "");
+    setSearchResults([]);
+    setLeaveOpen(true);
+  };
+
   const resetForm = () => {
+    setEditingLeave(null);
     setLeaveFormData({
       applicantType: "STUDENT",
       studentId: "",
       leaveType: "CASUAL",
       reason: "",
-      fromDate: new Date().toISOString().split("T")[0],
-      toDate: new Date().toISOString().split("T")[0],
+      fromDate: "",
+      toDate: "",
     });
     setStudentSearchQuery("");
     setSearchResults([]);
@@ -163,15 +220,24 @@ export default function LeaveTab() {
     setSearchResults([]);
   };
 
-  const calculateDays = (from, to) => {
-    if (!from || !to) return 1;
-    const f = new Date(from);
-    const t = new Date(to);
-    const diff = Math.round(Math.abs(t - f) / (1000 * 60 * 60 * 24)) + 1;
-    return isNaN(diff) || diff < 1 ? 1 : diff;
-  };
 
   const handleSubmitLeave = () => {
+    if (editingLeave) {
+      if (!leaveFormData.reason || !leaveFormData.fromDate || !leaveFormData.toDate) {
+        toast({ title: "Please fill all required fields", variant: "destructive" });
+        return;
+      }
+      editLeaveMutation.mutate({
+        id: extractId(editingLeave.id || editingLeave._id),
+        fields: {
+          fromDate: leaveFormData.fromDate,
+          toDate: leaveFormData.toDate,
+          reason: leaveFormData.reason,
+          leaveType: leaveFormData.leaveType || "CASUAL",
+        },
+      });
+      return;
+    }
     if (!leaveFormData.studentId) {
       toast({ title: "Please select a student", variant: "destructive" });
       return;
@@ -181,13 +247,11 @@ export default function LeaveTab() {
       return;
     }
 
-    const days = calculateDays(leaveFormData.fromDate, leaveFormData.toDate);
     const payload = {
       applicantType: "STUDENT",
       studentId: leaveFormData.studentId,
       fromDate: leaveFormData.fromDate,
       toDate: leaveFormData.toDate,
-      days,
       reason: leaveFormData.reason,
       leaveType: leaveFormData.leaveType || "CASUAL",
     };
@@ -298,6 +362,7 @@ export default function LeaveTab() {
                     <SelectItem value="PENDING">Pending</SelectItem>
                     <SelectItem value="APPROVED">Approved</SelectItem>
                     <SelectItem value="REJECTED">Rejected</SelectItem>
+                    <SelectItem value="CANCELLED">Cancelled</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -341,7 +406,7 @@ export default function LeaveTab() {
                     const displayName = s ? `${s.fName || ""} ${s.lName || ""}`.trim() : "Student";
                     const details = `${s?.rollNumber ? `Roll: ${s.rollNumber}` : ""} ${s?.class?.name ? `(${s.class.name})` : ""}`.trim();
                     const leaveId = leave.id || leave._id;
-                    const days = leave.days || calculateDays(leave.fromDate, leave.toDate);
+                    const days = leaveDaysLabel(leave);
 
                     return (
                       <TableRow
@@ -381,7 +446,7 @@ export default function LeaveTab() {
                           {leave.fromDate} {leave.toDate && leave.toDate !== leave.fromDate ? `to ${leave.toDate}` : ""}
                         </TableCell>
                         <TableCell className="py-2.5 px-3 text-xs sm:text-sm text-right sm:text-center font-medium font-mono">
-                          {days} {days === 1 ? "day" : "days"}
+                          {days}
                         </TableCell>
                         <TableCell className="hidden xl:table-cell py-2.5 px-3 text-sm max-w-[180px] truncate">
                           {leave.reason || "—"}
@@ -393,6 +458,8 @@ export default function LeaveTab() {
                                 ? "bg-green-600 hover:bg-green-600"
                                 : leave.status === "REJECTED"
                                 ? "bg-red-600 hover:bg-red-600"
+                                : leave.status === "CANCELLED"
+                                ? "bg-slate-500 hover:bg-slate-500"
                                 : "bg-amber-500 hover:bg-amber-500"
                             }`}
                           >
@@ -402,6 +469,18 @@ export default function LeaveTab() {
                         <TableCell className="hidden sm:table-cell py-2.5 px-3 text-sm text-right">
                           {canUpdate && leave.status === "PENDING" ? (
                             <div className="flex gap-1.5 justify-end">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 px-2 text-xs gap-1"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openEdit(leave, displayName);
+                                }}
+                                disabled={updateLeaveMutation.isPending}
+                              >
+                                <Pencil className="h-3 w-3" /> Edit
+                              </Button>
                               <Button
                                 size="sm"
                                 variant="outline"
@@ -441,6 +520,40 @@ export default function LeaveTab() {
                                 Reject
                               </Button>
                             </div>
+                          ) : canUpdate && leave.status === "APPROVED" ? (
+                            <div className="flex gap-1.5 justify-end">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 px-2 text-xs gap-1"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openEdit(leave, displayName);
+                                }}
+                                disabled={updateLeaveMutation.isPending}
+                              >
+                                <Pencil className="h-3 w-3" /> Edit
+                              </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2 text-slate-700 hover:bg-slate-50 text-xs"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmAction({
+                                  id: leaveId,
+                                  status: "CANCELLED",
+                                  applicantName: displayName,
+                                  leaveType: leave.leaveType || "CASUAL",
+                                  fromDate: leave.fromDate,
+                                  toDate: leave.toDate,
+                                });
+                              }}
+                              disabled={updateLeaveMutation.isPending}
+                            >
+                              Cancel leave
+                            </Button>
+                            </div>
                           ) : (
                             <span className="text-xs text-muted-foreground">-</span>
                           )}
@@ -459,21 +572,30 @@ export default function LeaveTab() {
       <Dialog
         open={leaveOpen}
         onOpenChange={(val) => {
-          if (createLeaveMutation.isPending) return;
+          if (isSaving) return;
           setLeaveOpen(val);
           if (!val) resetForm();
         }}
       >
         <DialogContent
           className="max-w-lg"
-          onPointerDownOutside={(e) => createLeaveMutation.isPending && e.preventDefault()}
-          onEscapeKeyDown={(e) => createLeaveMutation.isPending && e.preventDefault()}
+          onPointerDownOutside={(e) => isSaving && e.preventDefault()}
+          onEscapeKeyDown={(e) => isSaving && e.preventDefault()}
         >
           <DialogHeader>
-            <DialogTitle>Submit Student Leave Request</DialogTitle>
+            <DialogTitle>{editingLeave ? "Edit Student Leave" : "Submit Student Leave Request"}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 pt-1">
-            {/* Student Search Section */}
+            {editingLeave ? (
+              <div className="p-2.5 bg-accent/60 border rounded-md text-xs space-y-1">
+                <p className="font-medium text-foreground">{studentSearchQuery}</p>
+                {String(editingLeave.status).toUpperCase() === "APPROVED" && (
+                  <p className="text-muted-foreground">
+                    This leave is approved. Saving takes back its current attendance days and writes the new ones; absentee fines are updated.
+                  </p>
+                )}
+              </div>
+            ) : (
             <div className="space-y-2">
               <Label>Search Student (by name or roll number)</Label>
               <div className="relative">
@@ -483,7 +605,7 @@ export default function LeaveTab() {
                   value={studentSearchQuery}
                   onChange={(e) => handleStudentSearch(e.target.value)}
                   className="pl-9"
-                  disabled={createLeaveMutation.isPending}
+                  disabled={isSaving}
                 />
               </div>
               {isSearching && <p className="text-xs text-muted-foreground">Searching...</p>}
@@ -514,6 +636,7 @@ export default function LeaveTab() {
                 </div>
               )}
             </div>
+            )}
 
             {/* Leave Type (Casual, Sick, Annual) */}
             <div className="space-y-2">
@@ -521,7 +644,7 @@ export default function LeaveTab() {
               <Select
                 value={leaveFormData.leaveType}
                 onValueChange={(val) => setLeaveFormData({ ...leaveFormData, leaveType: val })}
-                disabled={createLeaveMutation.isPending}
+                disabled={isSaving}
               >
                 <SelectTrigger>
                   <SelectValue placeholder="Select leave type" />
@@ -534,34 +657,46 @@ export default function LeaveTab() {
               </Select>
             </div>
 
-            {/* Dates Row */}
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-2">
-                <Label>From Date</Label>
-                <Input
-                  type="date"
-                  value={leaveFormData.fromDate}
-                  onChange={(e) => setLeaveFormData({ ...leaveFormData, fromDate: e.target.value })}
-                  disabled={createLeaveMutation.isPending}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label>To Date</Label>
-                <Input
-                  type="date"
-                  value={leaveFormData.toDate}
-                  onChange={(e) => setLeaveFormData({ ...leaveFormData, toDate: e.target.value })}
-                  disabled={createLeaveMutation.isPending}
-                />
-              </div>
-            </div>
-
-            {/* Days duration helper */}
-            <div className="text-xs text-muted-foreground bg-muted/40 p-2 rounded flex items-center justify-between">
-              <span>Total Duration:</span>
-              <span className="font-semibold text-foreground">
-                {calculateDays(leaveFormData.fromDate, leaveFormData.toDate)} day(s)
-              </span>
+            {/* Dates: one range picker; the first and last day are both part of the leave */}
+            <div className="space-y-2">
+              <Label>Dates</Label>
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button variant="outline" className="w-full justify-start text-left font-normal" disabled={isSaving}>
+                    <CalendarIcon className="mr-2 h-4 w-4" />
+                    {leaveFormData.fromDate
+                      ? leaveFormData.toDate && leaveFormData.toDate !== leaveFormData.fromDate
+                        ? `${format(toDate(leaveFormData.fromDate), "d MMM yyyy")} – ${format(toDate(leaveFormData.toDate), "d MMM yyyy")}`
+                        : format(toDate(leaveFormData.fromDate), "d MMM yyyy")
+                      : "Pick the leave dates"}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent className="w-auto p-0" align="start">
+                  <Calendar
+                    mode="range"
+                    numberOfMonths={2}
+                    defaultMonth={toDate(leaveFormData.fromDate)}
+                    selected={{ from: toDate(leaveFormData.fromDate), to: toDate(leaveFormData.toDate) }}
+                    onSelect={(range) =>
+                      setLeaveFormData({
+                        ...leaveFormData,
+                        fromDate: range?.from ? ymd(range.from) : "",
+                        toDate: range?.from ? ymd(range.to || range.from) : "",
+                      })
+                    }
+                    initialFocus
+                  />
+                </PopoverContent>
+              </Popover>
+              <p className="text-xs text-muted-foreground">
+                {formCalendarDays > 0
+                  ? `${dayWord(formCalendarDays - formHolidays.length)} of leave: ${dayWord(formCalendarDays)} from the first to the last day (both included)${
+                      formHolidays.length
+                        ? `, minus ${formHolidays.length} holiday${formHolidays.length === 1 ? "" : "s"} (${formHolidays.map((h) => `${format(toDate(h.date), "d MMM")} ${h.title}`).join(", ")})`
+                        : ""
+                    }. Class holidays are also left out when saved.`
+                  : "Pick the first and last day; both are part of the leave."}
+              </p>
             </div>
 
             {/* Reason */}
@@ -572,7 +707,7 @@ export default function LeaveTab() {
                 onChange={(e) => setLeaveFormData({ ...leaveFormData, reason: e.target.value })}
                 placeholder="Enter detailed reason for leave..."
                 rows={3}
-                disabled={createLeaveMutation.isPending}
+                disabled={isSaving}
               />
             </div>
 
@@ -581,18 +716,18 @@ export default function LeaveTab() {
               <Button
                 variant="outline"
                 onClick={() => setLeaveOpen(false)}
-                disabled={createLeaveMutation.isPending}
+                disabled={isSaving}
               >
                 Cancel
               </Button>
               <Button
                 onClick={handleSubmitLeave}
-                disabled={createLeaveMutation.isPending}
+                disabled={isSaving}
               >
-                {createLeaveMutation.isPending && (
+                {isSaving && (
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                 )}
-                Submit Request
+                {editingLeave ? "Save Changes" : "Submit Request"}
               </Button>
             </div>
           </div>
@@ -631,7 +766,7 @@ export default function LeaveTab() {
               </div>
               <div className="flex justify-between items-center py-1.5 border-b">
                 <span className="text-muted-foreground">Duration:</span>
-                <span className="font-semibold">{selectedLeave.days} {selectedLeave.days === 1 ? "day" : "days"}</span>
+                <span className="font-semibold">{selectedLeave.days}</span>
               </div>
               <div className="flex justify-between items-center py-1.5 border-b">
                 <span className="text-muted-foreground">Status:</span>
@@ -641,6 +776,8 @@ export default function LeaveTab() {
                       ? "bg-green-600 hover:bg-green-600"
                       : selectedLeave.leave.status === "REJECTED"
                       ? "bg-red-600 hover:bg-red-600"
+                      : selectedLeave.leave.status === "CANCELLED"
+                      ? "bg-slate-500 hover:bg-slate-500"
                       : "bg-amber-500 hover:bg-amber-500"
                   }`}
                 >
@@ -696,6 +833,44 @@ export default function LeaveTab() {
                   </Button>
                 </div>
               )}
+              {canUpdate && ["PENDING", "APPROVED"].includes(selectedLeave.leave.status) && (
+                <div className="flex justify-end pt-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="gap-1"
+                    onClick={() => {
+                      const item = selectedLeave;
+                      setSelectedLeave(null);
+                      openEdit(item.leave, item.displayName);
+                    }}
+                  >
+                    <Pencil className="h-3.5 w-3.5" /> Edit Leave
+                  </Button>
+                </div>
+              )}
+              {canUpdate && selectedLeave.leave.status === "APPROVED" && (
+                <div className="flex justify-end pt-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      const item = selectedLeave;
+                      setSelectedLeave(null);
+                      setConfirmAction({
+                        id: item.leaveId,
+                        status: "CANCELLED",
+                        applicantName: item.displayName,
+                        leaveType: item.leave.leaveType || "CASUAL",
+                        fromDate: item.leave.fromDate,
+                        toDate: item.leave.toDate,
+                      });
+                    }}
+                  >
+                    Cancel Leave
+                  </Button>
+                </div>
+              )}
             </div>
           )}
         </DialogContent>
@@ -713,6 +888,8 @@ export default function LeaveTab() {
             <AlertDialogTitle>
               {confirmAction?.status === "APPROVED"
                 ? `Approve Leave Request (${confirmAction?.leaveType || "Leave"})?`
+                : confirmAction?.status === "CANCELLED"
+                ? "Cancel Approved Leave?"
                 : "Reject Leave Request?"}
             </AlertDialogTitle>
             <AlertDialogDescription>
@@ -721,7 +898,11 @@ export default function LeaveTab() {
                     confirmAction?.applicantName
                   } from ${confirmAction?.fromDate} to ${
                     confirmAction?.toDate || confirmAction?.fromDate
-                  }? This will automatically mark their Student Attendance as LEAVE.`
+                  }? Every working day in this period is saved as LEAVE (holidays are skipped). A day already marked is replaced, and the change is logged. Absentee fines are updated.`
+                : confirmAction?.status === "CANCELLED"
+                ? `Cancel the approved leave of ${confirmAction?.applicantName} (${confirmAction?.fromDate} to ${
+                    confirmAction?.toDate || confirmAction?.fromDate
+                  })? Days that were marked before the approval get that marking back; the other days become unmarked. Absentee fines are updated.`
                 : `Are you sure you want to reject the leave request for ${confirmAction?.applicantName}?`}
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -750,7 +931,7 @@ export default function LeaveTab() {
               {updateLeaveMutation.isPending && (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               )}
-              {confirmAction?.status === "APPROVED" ? "Yes, Approve" : "Yes, Reject"}
+              {confirmAction?.status === "APPROVED" ? "Yes, Approve" : confirmAction?.status === "CANCELLED" ? "Yes, Cancel Leave" : "Yes, Reject"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

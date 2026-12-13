@@ -16,6 +16,8 @@ const {
   Staff,
   Attendance,
   FeeChallan,
+  FeeChallanLine,
+  FeeHead,
   FeePaymentReceipt,
   Exam,
   ExamResult,
@@ -44,6 +46,13 @@ const {
   loadUserPermissions,
   canViewPrivateData,
 } = require('./reportHelpers');
+const { classify, tally } = require('../../utils/attendanceStatus');
+const { loadCalendar } = require('../workingDays');
+const { loadChallanLines } = require('./feeCalculations');
+// Challans that owe nothing more (an uncovered amount on them is old bookkeeping, not collectable)
+const FEE_CLOSED = new Set(['PAID', 'SETTLED']);
+// Days in the attendance rate: present (incl. late / half day), absent, leave. Short leave and off days are not.
+const COUNTED = new Set(['present', 'absent', 'leave']);
 
 // ---------------------------------------------------------------------------
 // Shared Helpers (ponytail: local context, date & permission checks)
@@ -1317,11 +1326,10 @@ async function buildExecutiveMonthlyOverview(query = {}) {
     let pres = 0;
     let tot = 0;
     list.forEach(a => {
-      const st = String(a.status || '').toUpperCase();
-      if (st === 'HOLIDAY' || st === 'HD' || !st) return;
+      const kind = classify(a.status);
+      if (!COUNTED.has(kind)) return;
       tot += 1;
-      if (st === 'PRESENT' || st === 'LATE') pres += 1;
-      else if (st === 'HALF_DAY') pres += 0.5;
+      if (kind === 'present') pres += 1;
     });
     return { pct: pctValue(pres, tot), total: tot };
   };
@@ -1491,13 +1499,12 @@ async function buildStudentRiskWatchlist(query = {}) {
   const attMap = new Map();
   attRecords.forEach(a => {
     const sid = String(a.studentId);
-    const st = String(a.status || '').toUpperCase();
-    if (st === 'HOLIDAY' || st === 'HD' || !st) return;
+    const kind = classify(a.status);
+    if (!COUNTED.has(kind)) return;
     if (!attMap.has(sid)) attMap.set(sid, { present: 0, total: 0 });
     const entry = attMap.get(sid);
     entry.total += 1;
-    if (st === 'PRESENT' || st === 'LATE') entry.present += 1;
-    else if (st === 'HALF_DAY') entry.present += 0.5;
+    if (kind === 'present') entry.present += 1;
   });
 
   const feeMap = new Map();
@@ -1624,172 +1631,161 @@ async function buildStudentRiskWatchlist(query = {}) {
 // Page 45 — Program & Class Cohort Health Matrix
 // ---------------------------------------------------------------------------
 
-async function buildCombinedClassHealth(query = {}) {
-  const studentFilter = applyStudentSessionProgramFilter({}, query.sessionId, query.programId, query.classId);
-  const students = await Student.find(studentFilter)
-    .populate('programId', 'name')
-    .populate('classId', 'name')
-    .select('programId classId')
-    .lean();
+/**
+ * One row per class: strength, attendance, exam results and unpaid fee challans of the selected session.
+ * Every figure comes straight from stored records, and each one counts for the class it belongs to:
+ *  - Strength: active students now in the class (and in the session).
+ *  - Attendance: records of active students marked in the class, linked to the session, inside the session dates
+ *    (or the chosen month). Holidays and class holidays beat any marking. Rate = Present ÷ (Present + Absent + Leave).
+ *  - Exams: stored results of active students in the session's exams of that class (stored % and pass / fail,
+ *    so the subject pass rules count). Unlocked exams count too.
+ *  - Fee outstanding: what active students now in the class still owe on the session's fee challans (a debt belongs
+ *    to the student, so it follows them when they change class; same as the Class-wise Fee report). Each challan's
+ *    own unpaid items (the same item engine as the fee reports; arrears stay on the challan that billed them).
+ */
+async function buildCombinedClassHealth(query = {}, ctx = {}) {
+  const sessionCtx = ctx.sessionCtx || (await resolveSession(query.sessionId));
+  const session = sessionCtx.sessionDoc;
+  if (!session || toObjectIds(sessionCtx.sessionId).length !== 1) {
+    const err = new Error('Select one academic session.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const sessionId = session._id;
+  const today = toLocalDateStr(new Date());
+  const isoDay = (d) => (d instanceof Date ? d.toISOString() : String(d || '')).slice(0, 10);
 
-  const studentIds = students.map(s => s._id);
-  const studentCohortMap = new Map();
-  const cohorts = new Map();
-
-  students.forEach(s => {
-    const pId = extractId(s.programId) || 'none';
-    const cId = extractId(s.classId) || 'none';
-    const key = `${pId}__${cId}`;
-    const pName = s.programId?.name || 'General';
-    const cName = s.classId?.name || 'Unassigned';
-    studentCohortMap.set(String(s._id), key);
-    if (!cohorts.has(key)) {
-      cohorts.set(key, {
-        key,
-        programName: `${pName} — ${cName}`,
-        strength: 0,
-        attPresent: 0,
-        attTotal: 0,
-        examSumPct: 0,
-        examCount: 0,
-        examPassed: 0,
-        feeOutstanding: 0,
-      });
-    }
-    cohorts.get(key).strength += 1;
-  });
-
-  const hasDateRange = Boolean(query.dateFrom || query.dateTo);
-  const { startStr: winFrom, endStr: winTo } = hasDateRange
-    ? safeDateRange(query.dateFrom, query.dateTo, 90)
-    : { startStr: '', endStr: '' };
-  const attQuery = studentIds.length
-    ? { studentId: { $in: studentIds }, role: { $in: ['STUDENT', 'student'] } }
-    : { _id: null };
-  if (query.month && /^\d{4}-\d{2}$/.test(String(query.month).trim())) {
-    attQuery.date = { $regex: `^${escapeRegex(String(query.month).trim())}` };
-  } else if (hasDateRange) {
-    attQuery.date = { $gte: winFrom, $lte: winTo };
+  // Period: the session's dates up to today, narrowed to the month when one is chosen
+  let from = isoDay(session.startDate);
+  let to = [isoDay(session.endDate), today].filter(Boolean).sort()[0];
+  const month = String(query.month || '').trim();
+  if (/^\d{4}-\d{2}$/.test(month)) {
+    const [y, m] = month.split('-').map(Number);
+    const monthEnd = `${month}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0')}`;
+    if (`${month}-01` > from) from = `${month}-01`;
+    if (monthEnd < to) to = monthEnd;
   }
 
-  const [attRecords, examResults, unpaidChallans] = studentIds.length
-    ? await Promise.all([
-        Attendance.find(attQuery).select('studentId status date').lean(),
-        ExamResult.find({ studentId: { $in: studentIds } }).populate('examId', 'passPercentage startDate').lean(),
-        FeeChallan.find({
-          studentId: { $in: studentIds },
-          status: { $nin: ['PAID', 'SETTLED', 'VOID', 'SUPERSEDED'] },
-        }).select('studentId netPayable totalAmount amount paidAmount').lean(),
-      ])
-    : [[], [], []];
+  const classFilter = {};
+  applyMultiIdFilter(classFilter, 'programId', query.programId);
+  applyMultiIdFilter(classFilter, '_id', query.classId);
+  const classes = await Class.find(classFilter).populate('programId', 'name').lean();
+  const classIds = classes.map(c => c._id);
+  const activeInSession = { ...ACTIVE_STUDENT_FILTER, $or: [{ sessionId }, { 'academicRecords.sessionId': sessionId }] };
+  const activeStudents = await Student.find(activeInSession).select('classId').lean();
+  const activeIds = activeStudents.map(st => st._id);
+  const classIdSet = new Set(classIds.map(String));
+  const currentClass = new Map(activeStudents.map(st => [String(st._id), String(st.classId)]));
+  const studentsInScope = activeStudents.filter(st => classIdSet.has(String(st.classId))).map(st => st._id);
 
-  let minAttDate = '';
-  let maxAttDate = '';
-  attRecords.forEach(a => {
-    const d = String(a.date || '').slice(0, 10);
-    if (d) {
-      if (!minAttDate || d < minAttDate) minAttDate = d;
-      if (!maxAttDate || d > maxAttDate) maxAttDate = d;
-    }
-    const st = String(a.status || '').toUpperCase();
-    if (st === 'HOLIDAY' || st === 'HD' || !st) return;
-    const cohort = cohorts.get(studentCohortMap.get(String(a.studentId)));
-    if (!cohort) return;
-    cohort.attTotal += 1;
-    if (st === 'PRESENT' || st === 'LATE') cohort.attPresent += 1;
-    else if (st === 'HALF_DAY') cohort.attPresent += 0.5;
+  const periodOk = from && to && from <= to;
+  const [strengthRows, attRecords, exams, challans, cal, unplacedAtt] = await Promise.all([
+    Student.aggregate([{ $match: { ...activeInSession, classId: { $in: classIds } } }, { $group: { _id: '$classId', n: { $sum: 1 } } }]),
+    periodOk
+      ? Attendance.find({ role: 'STUDENT', sessionId, classId: { $in: classIds }, studentId: { $in: activeIds }, date: { $gte: from, $lte: to } })
+          .select('classId sectionId status date').lean()
+      : [],
+    Exam.find({ sessionId, classId: { $in: classIds } }).select('classId').lean(),
+    FeeChallan.find({ sessionId, studentId: { $in: studentsInScope }, status: { $ne: 'VOID' } }).lean(),
+    periodOk ? loadCalendar(from, to) : null,
+    // Records without a class cannot be placed in a row; they are reported, not guessed
+    periodOk ? Attendance.countDocuments({ role: 'STUDENT', sessionId, classId: null, studentId: { $in: activeIds }, date: { $gte: from, $lte: to } }) : 0,
+  ]);
+  const [results, feeLines] = await Promise.all([
+    exams.length ? ExamResult.find({ examId: { $in: exams.map(e => e._id) }, studentId: { $in: activeIds } }).select('examId percentage isPass').lean() : [],
+    loadChallanLines(challans, { FeeChallanLine, FeeHead }),
+  ]);
+
+  const rowsById = new Map(classes.map(c => [String(c._id), { cls: c, strength: 0, statuses: [], examCount: 0, examSum: 0, examPassed: 0, fee: 0 }]));
+  const rowOf = (classId) => rowsById.get(String(classId));
+  strengthRows.forEach(s => { rowOf(s._id).strength = s.n; });
+
+  let offDays = 0;
+  attRecords.forEach(r => {
+    if (cal.offDay(r.date, String(r.classId), r.sectionId ? String(r.sectionId) : null)) { offDays += 1; return; }
+    rowOf(r.classId).statuses.push(r.status);
   });
 
-  let latestExamDate = '';
-  examResults.forEach(r => {
-    const cohort = cohorts.get(studentCohortMap.get(String(r.studentId)));
-    if (!cohort) return;
-    const pct = (r.percentage !== undefined && r.percentage !== null)
-      ? Number(r.percentage)
-      : (Number(r.totalMarks) > 0 ? pctValue(r.obtainedMarks || 0, r.totalMarks) : 0);
-    const passThreshold = Number(r.examId?.passPercentage ?? 50);
-    const exDate = String(r.examId?.startDate || toLocalDateStr(r.createdAt || '')).slice(0, 10);
-    if (exDate && (!latestExamDate || exDate > latestExamDate)) latestExamDate = exDate;
-    cohort.examCount += 1;
-    cohort.examSumPct += pct;
-    if (pct >= passThreshold) cohort.examPassed += 1;
+  const examClass = new Map(exams.map(e => [String(e._id), String(e.classId)]));
+  results.forEach(r => {
+    const row = rowOf(examClass.get(String(r.examId)));
+    row.examCount += 1;
+    row.examSum += Number(r.percentage);
+    if (r.isPass === true) row.examPassed += 1;
   });
 
-  unpaidChallans.forEach(c => {
-    const cohort = cohorts.get(studentCohortMap.get(String(c.studentId)));
-    if (!cohort) return;
-    const total = Number(c.netPayable ?? c.totalAmount ?? c.amount ?? 0);
-    cohort.feeOutstanding += Math.max(0, total - Number(c.paidAmount || 0));
+  const unreadable = [];
+  challans.forEach(c => {
+    const entry = feeLines.get(String(c._id));
+    if (!entry || entry.origin === 'error') { unreadable.push(c.challanNo || String(c._id)); return; }
+    if (FEE_CLOSED.has(String(c.status || '').toUpperCase())) return;
+    rowOf(currentClass.get(String(c.studentId))).fee += entry.lines.reduce((sum, l) => sum + Math.max(0, (Number(l.billed) || 0) - (Number(l.discount) || 0) - (Number(l.paid) || 0)), 0);
   });
 
-  let totStrength = 0;
-  let totAttPresent = 0;
-  let totAttTotal = 0;
-  let totExamSum = 0;
-  let totExamCount = 0;
-  let totExamPassed = 0;
-  let totFeeOut = 0;
+  const pct = (n, d) => (d > 0 ? `${((n / d) * 100).toFixed(1)}%` : '—');
+  const rate = (t) => (t.rate === null ? '—' : `${t.rate.toFixed(1)}%`);
+  const used = [...rowsById.values()]
+    .filter(r => r.strength > 0 || r.statuses.length > 0 || r.examCount > 0 || r.fee > 0)
+    .sort((a, b) => String(a.cls.programId?.name || '').localeCompare(String(b.cls.programId?.name || ''))
+      || String(a.cls.name).localeCompare(String(b.cls.name), undefined, { numeric: true }));
 
-  const rows = Array.from(cohorts.values())
-    .sort((a, b) => a.programName.localeCompare(b.programName))
-    .map(c => {
-      totStrength += c.strength;
-      totAttPresent += c.attPresent;
-      totAttTotal += c.attTotal;
-      totExamSum += c.examSumPct;
-      totExamCount += c.examCount;
-      totExamPassed += c.examPassed;
-      totFeeOut += c.feeOutstanding;
+  const all = { strength: 0, statuses: [], examCount: 0, examSum: 0, examPassed: 0, fee: 0 };
+  const rows = used.map(r => {
+    const t = tally(r.statuses);
+    all.strength += r.strength;
+    all.statuses.push(...r.statuses);
+    all.examCount += r.examCount;
+    all.examSum += r.examSum;
+    all.examPassed += r.examPassed;
+    all.fee += r.fee;
+    const passRate = r.examCount > 0 ? (r.examPassed / r.examCount) * 100 : null;
+    const actions = [];
+    if (t.rate !== null && t.rate < 75) actions.push('Attendance intervention');
+    if (passRate !== null && passRate < 60) actions.push('Academic review');
+    if (r.fee > 0) actions.push('Fee collection drive');
+    return {
+      programName: `${r.cls.programId?.name || '—'} — ${r.cls.name}`,
+      strength: r.strength,
+      daysCounted: t.present + t.absent + t.leave,
+      attendancePct: rate(t),
+      examResults: r.examCount,
+      examAvgPct: r.examCount > 0 ? `${(r.examSum / r.examCount).toFixed(1)}%` : '—',
+      passPct: pct(r.examPassed, r.examCount),
+      feeOutstanding: formatRs(r.fee),
+      action: actions.length ? actions.join(' · ') : 'Healthy',
+    };
+  });
+  const allT = tally(all.statuses);
 
-      const attPct = c.attTotal > 0 ? pctValue(c.attPresent, c.attTotal) : null;
-      const examAvg = c.examCount > 0 ? c.examSumPct / c.examCount : null;
-      const passPct = c.examCount > 0 ? pctValue(c.examPassed, c.examCount) : null;
-
-      const actions = [];
-      if (attPct !== null && attPct < 75) actions.push('Attendance intervention');
-      if (passPct !== null && passPct < 60) actions.push('Academic review');
-      if (c.feeOutstanding > 0) actions.push('Fee collection drive');
-
-      return {
-        programName: c.programName,
-        strength: c.strength,
-        attendancePct: attPct !== null ? `${attPct.toFixed(1)}%` : 'N/A',
-        examAvgPct: examAvg !== null ? `${examAvg.toFixed(1)}%` : 'N/A',
-        passPct: passPct !== null ? `${passPct.toFixed(1)}%` : 'N/A',
-        feeOutstanding: formatRs(c.feeOutstanding),
-        action: actions.length ? actions.join(' · ') : 'Healthy',
-      };
-    });
-
-  const overallAttPct = formatPct(totAttPresent, totAttTotal);
-  const overallPassPct = formatPct(totExamPassed, totExamCount);
-  const overallAvgPct = totExamCount > 0 ? `${(totExamSum / totExamCount).toFixed(1)}%` : '0.0%';
-
-  const sourceDatesDesc = [
-    minAttDate
-      ? `Attendance: ${minAttDate} to ${maxAttDate}`
-      : (hasDateRange ? `Attendance window: ${winFrom} to ${winTo}` : 'Attendance: no records'),
-    latestExamDate ? `Latest exam: ${latestExamDate}` : 'Exams: no results',
-    `Receivables as of ${toLocalDateStr(new Date())}`,
-  ].join(' | ');
+  const notes = [
+    `Session ${session.name}, attendance ${periodOk ? `${formatDate(from)} to ${formatDate(to)}` : 'not in range (the month is outside the session)'}`,
+    'active students only; each figure counts for the class it was recorded in',
+    `holidays and class holidays are not counted${offDays ? ` (${offDays} marked day(s) fell on one)` : ''}`,
+    'exam figures use the stored result % and pass / fail of every exam in the session',
+    'fee outstanding = what students now in the class owe on this session\'s fee challans (it follows a student who changes class)',
+  ];
+  if (unplacedAtt) notes.push(`${unplacedAtt} attendance record(s) have no class and are left out`);
+  if (unreadable.length) notes.push(`${unreadable.length} challan(s) could not be read and are left out: ${unreadable.slice(0, 10).join(', ')}`);
 
   return {
     selectedFilters: buildSelectedFilters([
-      ['sessionId', query.sessionId, 'Session'],
+      ['sessionId', String(sessionId), 'Session'],
       ['programId', query.programId, 'Program'],
       ['classId', query.classId, 'Class'],
       ['month', query.month, 'Month'],
     ]),
     kpis: [
-      { label: 'Students', value: formatNum(totStrength), tone: 'info' },
-      { label: 'Attendance %', value: overallAttPct, tone: 'success' },
-      { label: 'Exam pass rate %', value: overallPassPct, tone: 'success' },
-      { label: 'Outstanding fees', value: formatRs(totFeeOut), tone: totFeeOut > 0 ? 'warning' : 'default' },
+      { label: 'Students', value: formatNum(all.strength), tone: 'info' },
+      { label: 'Attendance %', value: rate(allT), tone: 'success' },
+      { label: 'Exam pass rate %', value: pct(all.examPassed, all.examCount), tone: 'success' },
+      { label: 'Outstanding fees', value: formatRs(all.fee), tone: all.fee > 0 ? 'warning' : 'default' },
     ],
     columns: [
-      { key: 'programName', label: 'Program', align: 'left' },
+      { key: 'programName', label: 'Program — Class', align: 'left' },
       { key: 'strength', label: 'Strength', align: 'right' },
+      { key: 'daysCounted', label: 'Days counted', align: 'right' },
       { key: 'attendancePct', label: 'Attendance %', align: 'right' },
+      { key: 'examResults', label: 'Exam results', align: 'right' },
       { key: 'examAvgPct', label: 'Exam average %', align: 'right' },
       { key: 'passPct', label: 'Pass %', align: 'right' },
       { key: 'feeOutstanding', label: 'Fee outstanding', align: 'right' },
@@ -1799,19 +1795,21 @@ async function buildCombinedClassHealth(query = {}) {
     totalsRow: rows.length
       ? {
           programName: 'Institutional Total',
-          strength: totStrength,
-          attendancePct: overallAttPct,
-          examAvgPct: overallAvgPct,
-          passPct: overallPassPct,
-          feeOutstanding: formatRs(totFeeOut),
-          action: `${rows.length} cohort(s)`,
+          strength: all.strength,
+          daysCounted: allT.present + allT.absent + allT.leave,
+          attendancePct: rate(allT),
+          examResults: all.examCount,
+          examAvgPct: all.examCount > 0 ? `${(all.examSum / all.examCount).toFixed(1)}%` : '—',
+          passPct: pct(all.examPassed, all.examCount),
+          feeOutstanding: formatRs(all.fee),
+          action: `${rows.length} class(es)`,
         }
       : null,
     charts: [],
     secondaryTables: [],
     insight: {
-      severity: totFeeOut > 0 ? 'info' : 'success',
-      message: `${rows.length} cohort(s) analyzed (${totStrength} active students). Source dates — ${sourceDatesDesc}.`,
+      severity: unreadable.length || unplacedAtt ? 'warning' : all.fee > 0 ? 'info' : 'success',
+      message: `${notes.join('; ')}. Attendance % = Present ÷ (Present + Absent + Leave); — means nothing to measure.`,
     },
   };
 }
@@ -2064,14 +2062,13 @@ async function buildManagementExceptions(query = {}) {
   // 2. Students <75% attendance
   const attAgg = new Map();
   attRecords.forEach(a => {
-    const st = String(a.status || '').toUpperCase();
-    if (st === 'HOLIDAY' || st === 'HD' || !st) return;
+    const kind = classify(a.status);
+    if (!COUNTED.has(kind)) return;
     const sid = String(a.studentId);
     if (!attAgg.has(sid)) attAgg.set(sid, { present: 0, total: 0 });
     const entry = attAgg.get(sid);
     entry.total += 1;
-    if (st === 'PRESENT' || st === 'LATE') entry.present += 1;
-    else if (st === 'HALF_DAY') entry.present += 0.5;
+    if (kind === 'present') entry.present += 1;
   });
 
   attAgg.forEach((stats, sid) => {

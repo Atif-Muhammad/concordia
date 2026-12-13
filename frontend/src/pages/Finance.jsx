@@ -1,10 +1,9 @@
 import React from "react";
 import DashboardLayout from "@/components/DashboardLayout";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { TrendingUp, Sliders, ArrowRight, ArrowLeft } from "lucide-react";
+import { TrendingUp, ArrowLeft } from "lucide-react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { getRouteSubmoduleId } from "@/lib/navigation.jsx";
-import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
   FinanceDashboardTab,
@@ -35,21 +34,7 @@ const Finance = () => {
             </p>
           </div>
 
-          {!isSettings ? (
-            <Card
-              className="cursor-pointer hover:border-primary/50 hover:shadow-sm transition-all bg-card p-3 flex items-center gap-3 border"
-              onClick={() => navigate("/finance/settings")}
-            >
-              <div className="p-2 rounded-lg bg-primary/10 text-primary">
-                <Sliders className="w-5 h-5" />
-              </div>
-              <div>
-                <p className="text-sm font-semibold">Settings</p>
-                <p className="text-xs text-muted-foreground">Categories & Sub-categories</p>
-              </div>
-              <ArrowRight className="w-4 h-4 text-muted-foreground ml-2" />
-            </Card>
-          ) : (
+          {isSettings && (
             <Button
               variant="outline"
               size="sm"

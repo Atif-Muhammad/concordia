@@ -1,5 +1,5 @@
 import DashboardLayout from "@/components/DashboardLayout";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { BookOpen } from "lucide-react";
 import { useLocation } from "react-router-dom";
 import { getRouteSubmoduleId } from "@/lib/navigation.jsx";
@@ -13,9 +13,8 @@ import {
   TeacherClassMappingTab,
   TimetableTab,
   AssignmentsTab,
+  AcademicsReportsTab,
 } from "./academics/index.js";
-import ModuleReportsHub from "@/components/reports/ModuleReportsHub";
-import { MODULE_REPORT_LISTS } from "@/components/reports/moduleReportConfigs";
 
 const Academics = () => {
   const location = useLocation();
@@ -37,19 +36,6 @@ const Academics = () => {
         </div>
 
         <Tabs value={routeTab} className="space-y-6">
-          <TabsList className="hidden">
-            <TabsTrigger value="sessions">Sessions</TabsTrigger>
-            <TabsTrigger value="programs">Programs</TabsTrigger>
-            <TabsTrigger value="classes">Classes</TabsTrigger>
-            <TabsTrigger value="sections">Sections</TabsTrigger>
-            <TabsTrigger value="subjects">Subjects</TabsTrigger>
-            <TabsTrigger value="scm">S-Class</TabsTrigger>
-            <TabsTrigger value="classMapping">T-Class</TabsTrigger>
-            <TabsTrigger value="timetable">Timetable</TabsTrigger>
-            <TabsTrigger value="reports">Reports</TabsTrigger>
-            {/* <TabsTrigger value="assignments">Assignments</TabsTrigger> */}
-          </TabsList>
-
           <TabsContent value="sessions">
             <SessionsTab />
           </TabsContent>
@@ -87,7 +73,7 @@ const Academics = () => {
           </TabsContent>
 
           <TabsContent value="reports">
-            <ModuleReportsHub reports={MODULE_REPORT_LISTS.Academics} />
+            <AcademicsReportsTab />
           </TabsContent>
         </Tabs>
       </div>

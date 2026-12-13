@@ -269,15 +269,23 @@ export const MODULE_REPORT_LISTS = {
       icon: AlertTriangle,
       badge: "#30",
     },
+    {
+      key: "attendance-institute-yearly",
+      title: "Institute-wide Yearly Attendance",
+      description: "Every student with P / A / LV / SL counts for each month, January to December.",
+      icon: Calendar,
+      badge: "#52",
+    },
   ],
   Academics: [
-    {
-      key: "academics-syllabus-coverage",
-      title: "Syllabus Coverage & Lesson Progress",
-      description: "Planned vs completed syllabus topics per subject, teacher & class.",
-      icon: BookMarked,
-      badge: "#31",
-    },
+    // Hidden for now (user, 2026-12-12)
+    // {
+    //   key: "academics-syllabus-coverage",
+    //   title: "Syllabus Coverage & Lesson Progress",
+    //   description: "Planned vs completed syllabus topics per subject, teacher & class.",
+    //   icon: BookMarked,
+    //   badge: "#31",
+    // },
     {
       key: "combined-class-health",
       title: "Class Health Report",
@@ -343,9 +351,16 @@ export const MODULE_REPORT_LISTS = {
     {
       key: "finance-cash-bank-book",
       title: "Cash & Bank Book",
-      description: "Chronological opening, receipts, payments & wallet closing reconciliation.",
+      description: "Chronological opening, credits, debits & wallet closing reconciliation.",
       icon: Wallet,
       badge: "#37",
+    },
+    {
+      key: "finance-wallet-report",
+      title: "Wallet Report",
+      description: "Each wallet's credits and debits by source: fees, income, salaries, expenses and transfers.",
+      icon: Wallet,
+      badge: "#53",
     },
     {
       key: "fees-receivables-ageing",

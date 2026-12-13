@@ -1,4 +1,6 @@
 import React, { useState, useMemo } from "react";
+import { DatePicker } from "@/components/ui/date-picker";
+import { MonthPicker } from "@/components/ui/month-picker";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Card,
@@ -67,7 +69,7 @@ import {
   getAcademicSessions,
 } from "../../../config/apis";
 import usePermissions from "@/hooks/usePermissions";
-import { openManagedPrintWindow } from "@/lib/managedPrint";
+import { openManagedPrintWindow, applySafePrintLayout, preparePrintHtml, REPORT_PAGE_MARGIN_MM } from "@/lib/managedPrint";
 
 const formatDateTime = (dateValue) => {
   if (!dateValue) return "N/A";
@@ -227,7 +229,7 @@ export default function ClosingTab() {
       if (active?.name) return active.name;
       if (academicSessions[0]?.name) return academicSessions[0].name;
     }
-    return "2025-2026";
+    return "—";
   }, [academicSessions]);
 
   // Fetch all historical closing records (previous dates checkpoints)
@@ -245,6 +247,8 @@ export default function ClosingTab() {
     [allClosings]
   );
   const isExactCheckpoint = Boolean(dashboardData?.isExactCheckpoint);
+  // History is sorted newest date first; only that closing can be deleted
+  const latestClosingId = allClosings[0]?._id || allClosings[0]?.id;
 
   // Extracted Detailed Data Arrays (only transactions with actual money ledger inflow/outflow)
   const feeCollectionDetails = useMemo(() => {
@@ -366,6 +370,10 @@ export default function ClosingTab() {
   });
 
   const handlePerformClosing = () => {
+    if (closingTargetDate > todayDateStr) {
+      toast({ title: "A closing cannot be made for a future date", variant: "destructive" });
+      return;
+    }
     if (closedDatesSet.has(closingTargetDate)) {
       toast({
         title: "Duplicate Closing Date",
@@ -983,7 +991,7 @@ export default function ClosingTab() {
                     setClosingTargetDate(
                       closingMode === "DAILY"
                         ? (closingDate || todayDateStr)
-                        : (monthlyRange.dateTo || todayDateStr)
+                        : ([monthlyRange.dateTo, todayDateStr].sort()[0] || todayDateStr)
                     );
                     setClosingModalOpen(true);
                   }}
@@ -1026,12 +1034,10 @@ export default function ClosingTab() {
             {/* Right: Date / Month Picker & Presets */}
             {closingMode === "DAILY" ? (
               <div className="flex items-center gap-1.5 bg-muted/40 p-1 rounded-lg border border-border">
-                <Calendar className="w-3.5 h-3.5 text-primary ml-1 shrink-0" />
-                <Input
-                  type="date"
-                  className="h-7 text-xs w-[130px] border-none bg-transparent shadow-none"
+                <DatePicker
+                  className="h-7 text-xs w-[150px] border-none bg-transparent shadow-none"
                   value={closingDate}
-                  onChange={(e) => setClosingDate(e.target.value)}
+                  onChange={(v) => setClosingDate(v)}
                 />
                 {isDataLoading && (
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-primary shrink-0 mr-1" />
@@ -1060,12 +1066,10 @@ export default function ClosingTab() {
               </div>
             ) : (
               <div className="flex items-center gap-1.5 bg-muted/40 p-1 rounded-lg border border-border">
-                <Calendar className="w-3.5 h-3.5 text-primary ml-1 shrink-0" />
-                <Input
-                  type="month"
-                  className="h-7 text-xs w-[130px] border-none bg-transparent shadow-none"
+                <MonthPicker
+                  className="h-7 text-xs w-[150px] border-none bg-transparent shadow-none"
                   value={closingMonth}
-                  onChange={(e) => setClosingMonth(e.target.value)}
+                  onChange={(v) => setClosingMonth(v)}
                 />
                 {isDataLoading && (
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-primary shrink-0 mr-1" />
@@ -2100,7 +2104,7 @@ export default function ClosingTab() {
                             {c.remarks || "—"}
                           </TableCell>
                           <TableCell className="py-1.5 px-2.5 text-right whitespace-nowrap">
-                            {canDelete ? (
+                            {canDelete && (c._id || c.id) === latestClosingId ? (
                               <Button
                                 variant="ghost"
                                 size="icon"
@@ -2151,363 +2155,20 @@ export default function ClosingTab() {
             </DialogDescription>
           </DialogHeader>
 
-          {/* Printable Document Box */}
-          <div className="p-4 sm:p-6 bg-white text-black border rounded-lg shadow-sm space-y-4 my-2 text-xs">
-            {/* Header with Branding */}
-            <div className="flex items-center justify-between border-b-2 border-black pb-3 gap-4">
-              <img src="/logo.png" alt="Concordia College" className="h-14 w-auto object-contain" />
-              <div className="text-center flex-1">
-                <div className="text-base font-extrabold tracking-wide uppercase text-black">
-                  Concordia College Peshawar
-                </div>
-                <div
-                  className="text-2xl font-serif italic font-bold text-black my-0.5"
-                  style={{ fontFamily: "'Playfair Display', Georgia, serif" }}
-                >
-                  {closingMode === "DAILY" ? "Daily Income & Expense Report" : "Monthly Income & Expense Report"}
-                </div>
-                <div className="text-xs text-black font-semibold">
-                  Session: {activeSessionName} &nbsp;|&nbsp;{" "}
-                  {closingMode === "DAILY"
-                    ? `Report Date: ${formatReportDate(closingDate || todayDateStr)}`
-                    : `Period: ${monthlyRange.monthName} (${formatReportDate(monthlyRange.dateFrom)} – ${formatReportDate(monthlyRange.dateTo)})`}
-                </div>
-              </div>
-              <div className="w-14" />
+          {/* Exactly the HTML that is printed, at A4 width (the screen adds the paper margin @page gives on paper) */}
+          {printPreviewOpen && (
+            <div className="bg-muted/50 rounded-md p-3 overflow-auto">
+              <iframe
+                title="Print preview"
+                className="bg-white shadow-sm mx-auto block border"
+                style={{ width: "210mm", height: "70vh" }}
+                srcDoc={applySafePrintLayout(preparePrintHtml(generatePrintHtml())).replace(
+                  /<\/head>/i,
+                  `<style>@media screen { body { padding: ${REPORT_PAGE_MARGIN_MM}mm !important; } }</style></head>`
+                )}
+              />
             </div>
-
-            {/* Income Section with Nested Child Tables (Omitted if empty) */}
-            {(() => {
-              const hasFee = feeCollectionDetails.length > 0;
-              const hasOtherIncome = otherIncomeDetails.length > 0;
-              if (!hasFee && !hasOtherIncome) return null;
-
-              let sNoInc = 1;
-              return (
-                <div className="space-y-2">
-                  <div className="font-bold text-xs uppercase tracking-wider text-black border-b border-black pb-1">
-                    1. Income Details
-                  </div>
-
-                  <table className="w-full table-fixed border-collapse border border-black text-xs">
-                    <thead>
-                      <tr className="bg-slate-100 text-black text-[11px]">
-                        <th className="border border-black p-1.5 text-center w-10">S.No</th>
-                        <th className="border border-black p-1.5 text-left">Income Sector / Particular</th>
-                        <th className="border border-black p-1.5 text-center w-28">Records</th>
-                        <th className="border border-black p-1.5 text-right w-36">Total Amount (Rs.)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {/* Parent Row 1: Fee Collection */}
-                      {hasFee && (
-                        <>
-                          <tr className="bg-slate-50 font-semibold">
-                            <td className="border border-black p-1.5 text-center font-mono">{sNoInc++}</td>
-                            <td className="border border-black p-1.5"><strong>Student Fee Collections</strong></td>
-                            <td className="border border-black p-1.5 text-center font-mono">{feeCollectionDetails.length} Challans</td>
-                            <td className="border border-black p-1.5 text-right font-mono font-bold text-black">
-                              {feeCollectionTotal.toLocaleString()}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td colSpan={4} className="border border-black p-0 bg-white">
-                              <table className="w-full table-fixed border-collapse text-[10px]">
-                                <thead>
-                                  <tr className="bg-slate-100">
-                                    <th className="border border-black p-1 text-center w-[3.5%]">#</th>
-                                    <th className="border border-black p-1 text-left w-[9%]">Challan #</th>
-                                    <th className="border border-black p-1 text-left w-[30%]">Student Details</th>
-                                    <th className="border border-black p-1 text-right w-[6.5%]">Base</th>
-                                    <th className="border border-black p-1 text-right w-[6.5%]">Heads</th>
-                                    <th className="border border-black p-1 text-right w-[6%]">Late Fine</th>
-                                    <th className="border border-black p-1 text-right w-[7.5%]">Gross</th>
-                                    <th className="border border-black p-1 text-right w-[9%] font-bold">Paid (Rs.)</th>
-                                    <th className="border border-black p-1 text-left w-[10%]">Account</th>
-                                    <th className="border border-black p-1 text-left w-[12%]">Logged By</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {feeCollectionDetails.map((c, idx) => (
-                                    <tr key={idx}>
-                                      <td className="border border-black p-1 text-center font-mono">{idx + 1}</td>
-                                      <td className="border border-black p-1 font-mono">{c.challanNo && c.challanNo !== "—" && c.challanNo !== "-" ? `#${c.challanNo.replace(/^#/, "")}` : (c.receiptNo || "—")}{c.type && c.type !== "Tuition Challan" && <span className="ml-1 text-[8px] border border-black px-0.5 rounded font-normal">{c.type}</span>}</td>
-                                      <td className="border border-black p-1 truncate"><strong>{c.studentName}</strong> <span className="text-slate-700">(Father: {c.fatherName || "—"}, Roll: {c.rollNumber || "—"})</span></td>
-                                      <td className="border border-black p-1 text-right font-mono">{Number(c.baseAmount || 0).toLocaleString()}</td>
-                                      <td className="border border-black p-1 text-right font-mono">{Number(getHeadsAmount(c) || 0).toLocaleString()}</td>
-                                      <td className="border border-black p-1 text-right font-mono">{Number(c.lateFeeFine || 0).toLocaleString()}</td>
-                                      <td className="border border-black p-1 text-right font-mono">{Number(c.totalAmount || 0).toLocaleString()}</td>
-                                      <td className="border border-black p-1 text-right font-mono font-bold">{Number(c.paidAmount || 0) > 0 ? Number(c.paidAmount).toLocaleString() : (c.receiptType === 'ARREARS_SETTLEMENT' ? '0 (Arrears)' : '0 (Advance)')}</td>
-                                      <td className="border border-black p-1 text-[9px] truncate">{c.walletName || "Cash in Hand"}</td>
-                                      <td className="border border-black p-1 text-[9px] truncate">{c.loggedBy || "Super Admin"}</td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </td>
-                          </tr>
-                        </>
-                      )}
-
-                      {/* Parent Row 2: Other Revenue */}
-                      {hasOtherIncome && (
-                        <>
-                          <tr className="bg-slate-50 font-semibold">
-                            <td className="border border-black p-1.5 text-center font-mono">{sNoInc++}</td>
-                            <td className="border border-black p-1.5"><strong>Other Revenue &amp; Direct Receipts</strong></td>
-                            <td className="border border-black p-1.5 text-center font-mono">{otherIncomeDetails.length} Entries</td>
-                            <td className="border border-black p-1.5 text-right font-mono font-bold text-black">
-                              {otherIncomeTotal.toLocaleString()}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td colSpan={4} className="border border-black p-0 bg-white">
-                              <table className="w-full table-fixed border-collapse text-[10px]">
-                                <thead>
-                                  <tr className="bg-slate-100">
-                                    <th className="border border-black p-1 text-center w-[4%]">#</th>
-                                    <th className="border border-black p-1 text-left w-[15%]">Category</th>
-                                    <th className="border border-black p-1 text-left w-[31%]">Description / Remarks</th>
-                                    <th className="border border-black p-1 text-left w-[15%]">Source / Ref</th>
-                                    <th className="border border-black p-1 text-left w-[12%]">Account</th>
-                                    <th className="border border-black p-1 text-left w-[12%]">Logged By</th>
-                                    <th className="border border-black p-1 text-right w-[11%] font-bold">Amount (Rs.)</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {otherIncomeDetails.map((inc, idx) => (
-                                    <tr key={idx}>
-                                      <td className="border border-black p-1 text-center font-mono">{idx + 1}</td>
-                                      <td className="border border-black p-1 font-semibold truncate">{inc.category}</td>
-                                      <td className="border border-black p-1 truncate">{inc.remarks || inc.title}</td>
-                                      <td className="border border-black p-1 truncate">{inc.source || "Direct Receipt"}</td>
-                                      <td className="border border-black p-1 text-[9px] truncate">{inc.walletName || "Cash in Hand"}</td>
-                                      <td className="border border-black p-1 text-[9px] truncate">{inc.loggedBy || "Super Admin"}</td>
-                                      <td className="border border-black p-1 text-right font-mono font-bold">{Number(inc.amount || 0).toLocaleString()}</td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </td>
-                          </tr>
-                        </>
-                      )}
-
-                      {/* Total Income Row */}
-                      <tr className="bg-slate-100 font-bold">
-                        <td colSpan={3} className="border border-black p-1.5 text-right uppercase">
-                          Total Income:
-                        </td>
-                        <td className="border border-black p-1.5 text-right font-mono font-extrabold text-black">
-                          Rs. {totalIncome.toLocaleString()}
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              );
-            })()}
-
-            {/* Expense Section with Nested Child Tables (Omitted if empty) */}
-            {(() => {
-              const hasPayroll = payrollDetails.length > 0;
-              const hasOtherExpense = otherExpenseDetails.length > 0;
-              if (!hasPayroll && !hasOtherExpense) return null;
-
-              let sNoExp = 1;
-              return (
-                <div className="space-y-2 pt-2">
-                  <div className="font-bold text-xs uppercase tracking-wider text-black border-b border-black pb-1">
-                    2. Expense Details
-                  </div>
-
-                  <table className="w-full table-fixed border-collapse border border-black text-xs">
-                    <thead>
-                      <tr className="bg-slate-100 text-black text-[11px]">
-                        <th className="border border-black p-1.5 text-center w-10">S.No</th>
-                        <th className="border border-black p-1.5 text-left">Expense Sector / Particular</th>
-                        <th className="border border-black p-1.5 text-center w-28">Records</th>
-                        <th className="border border-black p-1.5 text-right w-36">Total Amount (Rs.)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {/* Parent Row 1: Staff Payroll */}
-                      {hasPayroll && (
-                        <>
-                          <tr className="bg-slate-50 font-semibold">
-                            <td className="border border-black p-1.5 text-center font-mono">{sNoExp++}</td>
-                            <td className="border border-black p-1.5"><strong>Staff Payroll &amp; Salaries</strong></td>
-                            <td className="border border-black p-1.5 text-center font-mono">{payrollDetails.length} Staff</td>
-                            <td className="border border-black p-1.5 text-right font-mono font-bold text-black">
-                              {payrollTotal.toLocaleString()}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td colSpan={4} className="border border-black p-0 bg-white">
-                              <table className="w-full table-fixed border-collapse text-[10px]">
-                                <thead>
-                                  <tr className="bg-slate-100">
-                                    <th className="border border-black p-1 text-center w-[4%]">#</th>
-                                    <th className="border border-black p-1 text-left w-[32%]">Staff Details</th>
-                                    <th className="border border-black p-1 text-left w-[10%]">Month</th>
-                                    <th className="border border-black p-1 text-right w-[8%]">Payable</th>
-                                    <th className="border border-black p-1 text-right w-[8%]">Deductions</th>
-                                    <th className="border border-black p-1 text-right w-[8%]">Allowances</th>
-                                    <th className="border border-black p-1 text-right w-[10%] font-bold">Net Paid</th>
-                                    <th className="border border-black p-1 text-left w-[10%]">Account</th>
-                                    <th className="border border-black p-1 text-left w-[10%]">Disbursed By</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {payrollDetails.map((p, idx) => (
-                                    <tr key={idx}>
-                                      <td className="border border-black p-1 text-center font-mono">{idx + 1}</td>
-                                      <td className="border border-black p-1 truncate"><strong>{p.staffName}</strong> <span className="text-slate-700">(Father: {p.fatherName || "—"}, ID: {p.employeeId || "—"})</span></td>
-                                      <td className="border border-black p-1">{p.month || "—"}</td>
-                                      <td className="border border-black p-1 text-right font-mono">{Number(p.payable || 0).toLocaleString()}</td>
-                                      <td className="border border-black p-1 text-right font-mono">{Number(p.deductions || 0).toLocaleString()}</td>
-                                      <td className="border border-black p-1 text-right font-mono">{Number(p.allowance || 0).toLocaleString()}</td>
-                                      <td className="border border-black p-1 text-right font-mono font-bold">{Number(p.totalAmount || 0).toLocaleString()}</td>
-                                      <td className="border border-black p-1 text-[9px] truncate">{p.walletName || "Cash in Hand"}</td>
-                                      <td className="border border-black p-1 text-[9px] truncate">{p.disbursedBy || "Admin"}</td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </td>
-                          </tr>
-                        </>
-                      )}
-
-                      {/* Parent Row 2: Other Expenses */}
-                      {hasOtherExpense && (
-                        <>
-                          <tr className="bg-slate-50 font-semibold">
-                            <td className="border border-black p-1.5 text-center font-mono">{sNoExp++}</td>
-                            <td className="border border-black p-1.5"><strong>Other Operating Expenses</strong></td>
-                            <td className="border border-black p-1.5 text-center font-mono">{otherExpenseDetails.length} Vouchers</td>
-                            <td className="border border-black p-1.5 text-right font-mono font-bold text-black">
-                              {otherExpenseTotal.toLocaleString()}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td colSpan={4} className="border border-black p-0 bg-white">
-                              <table className="w-full table-fixed border-collapse text-[10px]">
-                                <thead>
-                                  <tr className="bg-slate-100">
-                                    <th className="border border-black p-1 text-center w-[4%]">#</th>
-                                    <th className="border border-black p-1 text-left w-[15%]">Category</th>
-                                    <th className="border border-black p-1 text-left w-[28%]">Description / Purpose</th>
-                                    <th className="border border-black p-1 text-left w-[10%]">Voucher #</th>
-                                    <th className="border border-black p-1 text-left w-[13%]">Vendor / Payee</th>
-                                    <th className="border border-black p-1 text-left w-[10%]">Account</th>
-                                    <th className="border border-black p-1 text-left w-[10%]">Disbursed By</th>
-                                    <th className="border border-black p-1 text-right w-[10%] font-bold">Amount (Rs.)</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {otherExpenseDetails.map((exp, idx) => (
-                                    <tr key={idx}>
-                                      <td className="border border-black p-1 text-center font-mono">{idx + 1}</td>
-                                      <td className="border border-black p-1 font-semibold truncate">{exp.category}</td>
-                                      <td className="border border-black p-1 truncate">{exp.remarks || exp.title}</td>
-                                      <td className="border border-black p-1 font-mono">#{exp.voucherNo}</td>
-                                      <td className="border border-black p-1 truncate">{exp.vendor || "—"}</td>
-                                      <td className="border border-black p-1 text-[9px] truncate">{exp.walletName || "Cash in Hand"}</td>
-                                      <td className="border border-black p-1 text-[9px] truncate">{exp.disbursedBy || "Admin"}</td>
-                                      <td className="border border-black p-1 text-right font-mono font-bold">{Number(exp.amount || 0).toLocaleString()}</td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </td>
-                          </tr>
-                        </>
-                      )}
-
-                      {/* Total Expenses Row */}
-                      <tr className="bg-slate-100 font-bold">
-                        <td colSpan={3} className="border border-black p-1.5 text-right uppercase">
-                          Total Expenses:
-                        </td>
-                        <td className="border border-black p-1.5 text-right font-mono text-black font-extrabold">
-                          Rs. {totalExpenses.toLocaleString()}
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              );
-            })()}
-
-            {/* Wallets on Date */}
-            <div className="space-y-1.5">
-              <div className="font-bold text-xs uppercase tracking-wider text-black">
-                Treasury Accounts &amp; Wallets Holding on {closingMode === "DAILY" ? formatReportDate(closingDate || todayDateStr) : monthlyRange.monthName}
-              </div>
-              <table className="w-full table-fixed border-collapse border border-black text-xs">
-                <thead>
-                  <tr className="bg-slate-100 text-black text-[11px]">
-                    <th className="border border-black p-1.5 text-center w-[5%]">S.No</th>
-                    <th className="border border-black p-1.5 text-left w-[35%]">Account</th>
-                    <th className="border border-black p-1.5 text-left w-[15%]">Type</th>
-                    <th className="border border-black p-1.5 text-right w-[15%]">Inflow (+)</th>
-                    <th className="border border-black p-1.5 text-right w-[15%]">Outflow (-)</th>
-                    <th className="border border-black p-1.5 text-right w-[15%]">Net Holding</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {walletsDateBreakdown
-                    .filter(w => Number(w.dateInflow || 0) > 0 || Number(w.dateOutflow || 0) > 0 || Math.abs(Number(w.dateNetBalance || 0)) > 0 || Number(w.currentBalance || 0) > 0)
-                    .map((w, idx) => (
-                    <tr key={idx}>
-                      <td className="border border-black p-1.5 text-center font-mono">{idx + 1}</td>
-                      <td className="border border-black p-1.5 font-semibold truncate">{w.walletName}</td>
-                      <td className="border border-black p-1.5 truncate">{w.walletType}</td>
-                      <td className="border border-black p-1.5 text-right font-mono">
-                        +{Number(w.dateInflow || 0).toLocaleString()}
-                      </td>
-                      <td className="border border-black p-1.5 text-right font-mono">
-                        -{Number(w.dateOutflow || 0).toLocaleString()}
-                      </td>
-                      <td className="border border-black p-1.5 text-right font-mono font-bold">
-                        {w.dateNetBalance >= 0 ? "+" : ""}Rs. {Number(w.dateNetBalance || 0).toLocaleString()}
-                      </td>
-                    </tr>
-                  ))}
-                  <tr className="bg-slate-100 font-bold">
-                    <td colSpan={3} className="border border-black p-1.5 text-right uppercase">Total Reconciliation:</td>
-                    <td className="border border-black p-1.5 text-right font-mono">+Rs. {walletsSumInflow.toLocaleString()}</td>
-                    <td className="border border-black p-1.5 text-right font-mono">-Rs. {walletsSumOutflow.toLocaleString()}</td>
-                    <td className="border border-black p-1.5 text-right font-mono">Rs. {walletsSumNet.toLocaleString()}</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
-            {/* Signature Block (Full-width: Left, Center, Right) */}
-            <table className="w-full mt-10 border-none border-collapse text-xs text-black">
-              <tbody>
-                <tr>
-                  <td className="w-1/3 text-left border-none p-0 align-top">
-                    <div className="border-t-2 border-black w-36 text-center pt-1 font-bold">
-                      Prepared By (Accountant)
-                    </div>
-                  </td>
-                  <td className="w-1/3 text-center border-none p-0 align-top">
-                    <div className="border-t-2 border-black w-36 mx-auto text-center pt-1 font-bold">
-                      Verified By (Finance Mgr)
-                    </div>
-                  </td>
-                  <td className="w-1/3 text-right border-none p-0 align-top">
-                    <div className="border-t-2 border-black w-36 ml-auto text-center pt-1 font-bold">
-                      Approved By (Principal)
-                    </div>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+          )}
 
           <DialogFooter className="mt-3">
             <Button variant="outline" size="sm" onClick={() => setPrintPreviewOpen(false)}>
@@ -2538,10 +2199,10 @@ export default function ClosingTab() {
           <div className="space-y-3 py-2 text-xs">
             <div className="space-y-1">
               <Label className="text-xs font-semibold">Closing Date</Label>
-              <Input
-                type="date"
+              <DatePicker
                 value={closingTargetDate}
-                onChange={(e) => setClosingTargetDate(e.target.value)}
+                max={todayDateStr}
+                onChange={(v) => setClosingTargetDate(v)}
                 className="text-xs"
               />
             </div>

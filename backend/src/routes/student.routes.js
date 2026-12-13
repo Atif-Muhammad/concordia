@@ -4,10 +4,17 @@ const studentController = require('../controllers/student.controller');
 const upload = require('../middlewares/upload');
 const { authMiddleware } = require('../middlewares/auth');
 const { checkPermission } = require('../middlewares/rbac');
+const { teacherScope } = require('../middlewares/teacherScope');
+
+// A teacher without these permissions only lists the students of their own classes / sections
+const LIST_SCOPE = teacherScope(
+  [['Students', 'records', 'read'], ['Examination', 'marks', 'read'], ['Attendance', 'mark', 'read']],
+  { othersUnlimited: true }
+);
 
 // Every read needs a signed-in user (student records hold CNIC, phone and address)
-router.get('/get/all', authMiddleware, studentController.getStudents);
-router.get('/get/all/passout', authMiddleware, studentController.getStudents);
+router.get('/get/all', authMiddleware, LIST_SCOPE, studentController.getStudents);
+router.get('/get/all/passout', authMiddleware, LIST_SCOPE, studentController.getStudents);
 router.get('/search', authMiddleware, studentController.search);
 router.get('/roll-number/latest', authMiddleware, studentController.getLatestRollNumber);
 router.get('/roll-number/latest/batch', authMiddleware, studentController.getLatestRollNumbersBatch);

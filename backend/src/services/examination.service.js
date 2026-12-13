@@ -3,6 +3,7 @@ const { Exam, ExamMarks, ExamResult, Student, Subject, Class, GradeScheme, Progr
 const { ACTIVE_STUDENT_FILTER, isStudentActive, getActiveStudentIds } = require('../utils/studentStatus');
 const { applyMultiIdFilter } = require('../utils/filterHelpers');
 const { enrolledSet, onlyEnrolled, subjectsForClass, studentLabel, badRequest } = require('./studentSubjects');
+const { canEnterMarks, canSeeMarks, forbidden } = require('../utils/teacherScope');
 
 // Marks can be written only while the exam is unlocked (Marks Entry & Verification > Lock)
 const canQuery = (model, method) => mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(model, method);
@@ -33,6 +34,24 @@ async function assertEnrolledMarks(records) {
     if (!enrolledSet(st, classOf.get(String(r.examId))).has(String(r.subjectId))) {
       const sub = await Subject.findById(r.subjectId).select('name').lean();
       throw badRequest(`${studentLabel(st)} does not take ${sub?.name || 'this subject'}. Change the student's subjects first.`);
+    }
+  }
+}
+
+/** A teacher (scope = req.teacherScope; null = no limit) only writes marks for the subjects they teach in that class / section. */
+async function assertMarksScope(records, scope) {
+  if (!scope || records.length === 0) return;
+  const [exams, students] = await Promise.all([
+    Exam.find({ _id: { $in: [...new Set(records.map(r => String(r.examId)))] } }).select('classId').lean(),
+    Student.find({ _id: { $in: [...new Set(records.map(r => String(r.studentId)))] } }).select('fName lName rollNumber sectionId').lean(),
+  ]);
+  const classOf = new Map(exams.map(e => [String(e._id), e.classId]));
+  const studentOf = new Map(students.map(st => [String(st._id), st]));
+  for (const r of records) {
+    const st = studentOf.get(String(r.studentId));
+    if (!canEnterMarks(scope, classOf.get(String(r.examId)), st?.sectionId, r.subjectId)) {
+      const sub = await Subject.findById(r.subjectId).select('name').lean();
+      throw forbidden(`You do not teach ${sub?.name || 'this subject'} to ${st ? studentLabel(st) : 'this student'}.`);
     }
   }
 }
@@ -172,7 +191,7 @@ class ExaminationService {
   }
 
   // Marks
-  async getMarks(filters = {}) {
+  async getMarks(filters = {}, scope = null) {
     const query = {};
     if (filters.examId && mongoose.Types.ObjectId.isValid(filters.examId)) query.examId = filters.examId;
     if (filters.studentId && mongoose.Types.ObjectId.isValid(filters.studentId)) query.studentId = filters.studentId;
@@ -208,6 +227,11 @@ class ExaminationService {
       const taken = m.studentId?.classSubjects && m.examId?.classId ? subjectsForClass(m.studentId, m.examId.classId) : null;
       return !taken || taken.has(String(m.subjectId?._id || m.subjectId));
     });
+
+    // A teacher sees the marks of the subjects they teach, and all marks of their class-teacher class / section
+    if (scope) {
+      list = list.filter(m => canSeeMarks(scope, m.examId?.classId, m.studentId?.sectionId, m.subjectId));
+    }
 
     if (filters.sectionId && filters.sectionId !== '*' && mongoose.Types.ObjectId.isValid(filters.sectionId)) {
       const targetSec = filters.sectionId.toString();
@@ -263,7 +287,7 @@ class ExaminationService {
     });
   }
 
-  async createMarks(data, user = null) {
+  async createMarks(data, user = null, scope = null) {
     if (data && typeof data === 'object') {
       const extractCleanId = (val) => {
         if (!val) return null;
@@ -312,6 +336,7 @@ class ExaminationService {
     }
     await assertMarksOpen([data.examId]);
     await assertEnrolledMarks([data]);
+    await assertMarksScope([data], scope);
     if (user?.id) data.enteredBy = user.id;
     data.verified = false;
     const created = await ExamMarks.create(data);
@@ -326,7 +351,7 @@ class ExaminationService {
     return created;
   }
 
-  async bulkCreateMarks(records, studentRemarks = null, user = null) {
+  async bulkCreateMarks(records, studentRemarks = null, user = null, scope = null) {
     const list = Array.isArray(records)
       ? records
       : records?.records || records?.marks || [];
@@ -395,6 +420,7 @@ class ExaminationService {
 
     await assertMarksOpen(validRecords.map(r => r.examId));
     await assertEnrolledMarks(validRecords);
+    await assertMarksScope(validRecords, scope);
     // Audit: who entered a mark first; every later change of the marks goes into editHistory and needs
     // verifying again
     const existing = canQuery(ExamMarks, 'find')
@@ -455,12 +481,13 @@ class ExaminationService {
     return writeResult;
   }
 
-  async updateMarks(id, data, user = null) {
+  async updateMarks(id, data, user = null, scope = null) {
     const found = await ExamMarks.findById(id);
     const old = found?.toObject ? found.toObject() : found;
     if (!old) return null;
     await assertMarksOpen([old.examId]);
     await assertEnrolledMarks([{ ...old, ...data }]);
+    await assertMarksScope([{ ...old, ...data }], scope);
     const update = { $set: { ...data } };
     if ((data.obtainedMarks !== undefined || data.isAbsent !== undefined) && !sameMarks(old, { ...old, ...data })) {
       Object.assign(update.$set, { verified: false, verifiedBy: null, verifiedAt: null });
@@ -478,10 +505,11 @@ class ExaminationService {
     return updated;
   }
 
-  async deleteMarks(id) {
+  async deleteMarks(id, user = null, scope = null) {
     const mark = await ExamMarks.findById(id);
     if (!mark) return null;
     await assertMarksOpen([mark.examId]);
+    await assertMarksScope([mark], scope);
     const deleted = await ExamMarks.findByIdAndDelete(id);
     if (mark.examId) {
       let cId = mark.classId;

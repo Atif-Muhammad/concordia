@@ -70,15 +70,7 @@ const generateMissingAttendancePdfHtml = ({
   beaconhouseLogoUrl = "/beaconhouse_logo.png",
 }) => {
   const rows = reportData?.rows || [];
-  const totals = reportData?.totals || {
-    totalUnits: rows.length,
-    totalClasses: rows.length,
-    totalStudents: rows.reduce((s, r) => s + (Number(r.totalStudents) || 0), 0),
-    unmarkedCount: rows.reduce((s, r) => s + (Number(r.unmarkedCount) || 0), 0),
-    presentCount: rows.reduce((s, r) => s + (Number(r.presentCount) || 0), 0),
-    leaveCount: rows.reduce((s, r) => s + (Number(r.leaveCount) || 0), 0),
-    absentCount: rows.reduce((s, r) => s + (Number(r.absentCount) || 0), 0),
-  };
+  const totals = reportData?.totals || {};
 
   const printedAt = new Date().toLocaleString("en-US", {
     month: "short",
@@ -417,6 +409,14 @@ const generateMissingAttendancePdfHtml = ({
           <div class="stat-label" style="color: #dc2626;">Absent Count</div>
           <div class="stat-val" style="color: #dc2626;">${totals.absentCount}</div>
         </div>
+        <div class="stat-card">
+          <div class="stat-label" style="color: #0284c7;">Short Leave</div>
+          <div class="stat-val" style="color: #0284c7;">${totals.shortLeaveCount ?? 0}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label" style="color: #7c3aed;">On Holiday (sections)</div>
+          <div class="stat-val" style="color: #7c3aed;">${totals.holidayUnits ?? 0}</div>
+        </div>
       </div>
 
       <table>
@@ -432,17 +432,21 @@ const generateMissingAttendancePdfHtml = ({
             <th style="width: 60px;" class="center">Present</th>
             <th style="width: 60px;" class="center">Leave</th>
             <th style="width: 60px;" class="center">Absent</th>
+            <th style="width: 60px;" class="center">Short Leave</th>
           </tr>
         </thead>
         <tbody>
           ${rows.length === 0 ? `
             <tr>
-              <td colspan="10" class="center" style="padding: 24px; color: #64748b;">
+              <td colspan="11" class="center" style="padding: 24px; color: #64748b;">
                 No class or section records found matching the active filters for ${date}.
               </td>
             </tr>
           ` : rows.map((r, idx) => {
             const hasMissing = Number(r.unmarkedCount) > 0;
+            const isHoliday = r.status === 'HOLIDAY';
+            const statusText = isHoliday ? `Holiday${r.holidayTitle ? ` (${r.holidayTitle})` : ''}` : r.status === 'NO_STUDENTS' ? 'No students' : hasMissing ? 'Missing' : 'Marked';
+            const statusColor = isHoliday ? '#7c3aed' : hasMissing ? '#be123c' : '#166534';
             return `
               <tr class="${hasMissing ? 'has-missing' : ''}">
                 <td class="center font-mono" style="color: #64748b;">${idx + 1}</td>
@@ -450,8 +454,8 @@ const generateMissingAttendancePdfHtml = ({
                 <td style="font-weight: 600;">${r.className || '—'}</td>
                 <td>${r.sectionName ? r.sectionName : '—'}</td>
                 <td class="center font-semibold">${r.totalStudents || 0}</td>
-                <td class="center" style="font-weight: 700; color: ${hasMissing ? '#be123c' : '#166534'};">
-                  ${hasMissing ? 'Missing' : 'Marked'}
+                <td class="center" style="font-weight: 700; color: ${statusColor};">
+                  ${statusText}
                 </td>
                 <td class="center">
                   ${hasMissing ? `<span class="unmarked-pill">${r.unmarkedCount}</span>` : `<span class="unmarked-zero">0</span>`}
@@ -459,6 +463,7 @@ const generateMissingAttendancePdfHtml = ({
                 <td class="center present-val">${r.presentCount || 0}</td>
                 <td class="center leave-val">${r.leaveCount || 0}</td>
                 <td class="center absent-val">${r.absentCount || 0}</td>
+                <td class="center" style="color: #0284c7;">${r.shortLeaveCount || 0}</td>
               </tr>
             `;
           }).join('')}
@@ -470,6 +475,7 @@ const generateMissingAttendancePdfHtml = ({
             <td class="center" style="color: #166534; font-weight: 700;">${totals.presentCount}</td>
             <td class="center" style="color: #1d4ed8; font-weight: 700;">${totals.leaveCount}</td>
             <td class="center" style="color: #dc2626; font-weight: 700;">${totals.absentCount}</td>
+            <td class="center" style="color: #0284c7; font-weight: 700;">${totals.shortLeaveCount ?? 0}</td>
           </tr>
         </tfoot>
       </table>
@@ -898,7 +904,7 @@ export default function MissingAttendanceReportTab({ onBack }) {
       {viewLevel === "classes" && (
         <div className="space-y-5">
           {/* Summary Metric Ribbon */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
             <Card className="shadow-2xs border-border/80 bg-card rounded-2xl">
               <CardContent className="p-5 flex items-center justify-between">
                 <div>
@@ -959,6 +965,26 @@ export default function MissingAttendanceReportTab({ onBack }) {
               </CardContent>
             </Card>
 
+            <Card className="shadow-2xs border-violet-200 dark:border-violet-950 bg-violet-50/30 dark:bg-violet-950/20 rounded-2xl">
+              <CardContent className="p-5 flex items-center justify-between">
+                <div>
+                  <p className="text-xs font-semibold text-violet-800 dark:text-violet-400">
+                    On Holiday
+                  </p>
+                  <h3 className="text-2xl font-bold mt-1 text-violet-700 dark:text-violet-300">
+                    {isLoadingClasses ? (
+                      <Skeleton className="h-8 w-14" />
+                    ) : (
+                      classesSummaryData?.summary?.holidayUnits || 0
+                    )}
+                  </h3>
+                </div>
+                <div className="p-2.5 rounded-xl bg-violet-600/10 text-violet-600 dark:text-violet-400">
+                  <CheckCircle2 className="w-5 h-5" />
+                </div>
+              </CardContent>
+            </Card>
+
             <Card className="shadow-2xs border-slate-200 dark:border-border bg-slate-50/50 dark:bg-card/50 rounded-2xl">
               <CardContent className="p-5 flex items-center justify-between">
                 <div>
@@ -1015,7 +1041,15 @@ export default function MissingAttendanceReportTab({ onBack }) {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {classesSummaryData.units.map((unit, idx) => {
                 const isNoStudents = unit.isNoStudents || unit.status === "NO_STUDENTS" || unit.totalStudents === 0;
+                const isHoliday = !isNoStudents && unit.status === "HOLIDAY";
                 const isGreen = !isNoStudents && unit.isComplete;
+                // Holiday (purple) > complete (green) > missing (red)
+                const tone = isHoliday
+                  ? { card: "bg-violet-50/30 dark:bg-violet-950/10 border-violet-300 dark:border-violet-800/60 hover:border-violet-500", text: "text-violet-700 dark:text-violet-400", badge: "bg-violet-100/60 dark:bg-violet-950 text-violet-800 dark:text-violet-300 border-violet-300" }
+                  : isGreen
+                    ? { card: "bg-emerald-50/20 dark:bg-emerald-950/10 border-emerald-300 dark:border-emerald-800/60 hover:border-emerald-500", text: "text-emerald-700 dark:text-emerald-400", badge: "bg-emerald-100/60 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border-emerald-300" }
+                    : { card: "bg-rose-50/20 dark:bg-rose-950/10 border-rose-300 dark:border-rose-800/60 hover:border-rose-500", text: "text-rose-700 dark:text-rose-400", badge: "bg-rose-100/60 dark:bg-rose-950 text-rose-800 dark:text-rose-300 border-rose-300" };
+                const statusText = isHoliday ? `Holiday${unit.holidayTitle ? ` · ${unit.holidayTitle}` : ""}` : isGreen ? "Complete" : "Missing Attendance";
 
                 if (isNoStudents) {
                   return (
@@ -1080,43 +1114,25 @@ export default function MissingAttendanceReportTab({ onBack }) {
                   <div
                     key={`${unit.classId}-${unit.sectionId || 'nosec'}-${idx}`}
                     onClick={() => handleSelectClassSection(unit)}
-                    className={`group relative overflow-hidden rounded-2xl border p-5 flex flex-col justify-between transition-all duration-200 cursor-pointer shadow-2xs hover:shadow-md ${
-                      isGreen
-                        ? "bg-emerald-50/20 dark:bg-emerald-950/10 border-emerald-300 dark:border-emerald-800/60 hover:border-emerald-500"
-                        : "bg-rose-50/20 dark:bg-rose-950/10 border-rose-300 dark:border-rose-800/60 hover:border-rose-500"
-                    }`}
+                    className={`group relative overflow-hidden rounded-2xl border p-5 flex flex-col justify-between transition-all duration-200 cursor-pointer shadow-2xs hover:shadow-md ${tone.card}`}
                   >
                     <div>
                       {/* Status Header Badge */}
                       <div className="flex items-center justify-between gap-2 mb-3.5">
                         <div className="flex items-center gap-1.5">
-                          {isGreen ? (
-                            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          {isGreen || isHoliday ? (
+                            <CheckCircle2 className={`w-4 h-4 shrink-0 ${tone.text}`} />
                           ) : (
-                            <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                            <AlertCircle className={`w-4 h-4 shrink-0 ${tone.text}`} />
                           )}
-                          <span className="text-[11px] font-bold tracking-tight">
-                            {isGreen ? (
-                              <span className="text-emerald-700 dark:text-emerald-400">
-                                Complete
-                              </span>
-                            ) : (
-                              <span className="text-rose-700 dark:text-rose-400">
-                                Missing Attendance
-                              </span>
-                            )}
-                          </span>
+                          <span className={`text-[11px] font-bold tracking-tight truncate ${tone.text}`}>{statusText}</span>
                         </div>
 
                         <Badge
                           variant="outline"
-                          className={`text-[10px] font-mono px-2 py-0.5 border ${
-                            isGreen
-                              ? "bg-emerald-100/60 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border-emerald-300"
-                              : "bg-rose-100/60 dark:bg-rose-950 text-rose-800 dark:text-rose-300 border-rose-300"
-                          }`}
+                          className={`text-[10px] font-mono px-2 py-0.5 border ${tone.badge}`}
                         >
-                          {isGreen ? "Marked" : "Missing"}
+                          {isHoliday ? "Holiday" : isGreen ? "Marked" : `${unit.missingStudents} missing`}
                         </Badge>
                       </div>
 
@@ -1147,16 +1163,18 @@ export default function MissingAttendanceReportTab({ onBack }) {
 
                         <div className="flex items-center justify-between text-muted-foreground">
                           <span>Daily Attendance:</span>
-                          <span
-                            className={`font-semibold ${
-                              isGreen
-                                ? "text-emerald-700 dark:text-emerald-400"
-                                : "text-rose-700 dark:text-rose-400"
-                            }`}
-                          >
-                            {isGreen ? "Complete" : "Pending"}
+                          <span className={`font-semibold ${tone.text}`}>
+                            {isHoliday ? "Not needed (holiday)" : `${unit.markedStudents} / ${unit.totalStudents} marked`}
                           </span>
                         </div>
+                        {!isHoliday && unit.markedStudents > 0 && (
+                          <div className="flex items-center justify-between text-muted-foreground">
+                            <span>Counts:</span>
+                            <span className="font-mono font-semibold text-foreground text-right">
+                              P = {unit.presentCount}, A = {unit.absentCount}, LV = {unit.leaveCount}, SL = {unit.shortLeaveCount}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -1218,6 +1236,14 @@ export default function MissingAttendanceReportTab({ onBack }) {
                 <Badge className="bg-blue-600 hover:bg-blue-600 text-white text-xs py-1">
                   Leave: {studentsSummaryData?.summary?.leaveCount ?? 0}
                 </Badge>
+                <Badge className="bg-sky-600 hover:bg-sky-600 text-white text-xs py-1">
+                  Short Leave: {studentsSummaryData?.summary?.shortLeaveCount ?? 0}
+                </Badge>
+                {studentsSummaryData?.holidayTitle && (
+                  <Badge className="bg-violet-600 hover:bg-violet-600 text-white text-xs py-1">
+                    Holiday: {studentsSummaryData.holidayTitle}
+                  </Badge>
+                )}
                 {(studentsSummaryData?.summary?.missingCount ?? 0) > 0 && (
                   <Badge variant="destructive" className="bg-red-600 text-white font-bold text-xs py-1 animate-pulse">
                     Missing: {studentsSummaryData?.summary?.missingCount}
@@ -1250,6 +1276,8 @@ export default function MissingAttendanceReportTab({ onBack }) {
                     <SelectItem value="PRESENT">Present</SelectItem>
                     <SelectItem value="ABSENT">Absent</SelectItem>
                     <SelectItem value="LEAVE">Leave</SelectItem>
+                    <SelectItem value="SHORT_LEAVE">Short Leave</SelectItem>
+                    <SelectItem value="HOLIDAY">Holiday</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1339,6 +1367,14 @@ export default function MissingAttendanceReportTab({ onBack }) {
                         ) : statusUpper === "LEAVE" ? (
                           <Badge className="bg-blue-600 hover:bg-blue-600 text-white font-semibold text-[10px]">
                             Leave
+                          </Badge>
+                        ) : statusUpper === "SHORT_LEAVE" ? (
+                          <Badge className="bg-sky-600 hover:bg-sky-600 text-white font-semibold text-[10px]">
+                            Short Leave
+                          </Badge>
+                        ) : statusUpper === "HOLIDAY" ? (
+                          <Badge className="bg-violet-600 hover:bg-violet-600 text-white font-semibold text-[10px]">
+                            Holiday
                           </Badge>
                         ) : (
                           <Badge variant="outline" className="text-[10px] font-semibold">

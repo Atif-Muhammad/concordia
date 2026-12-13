@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 import {
@@ -43,8 +43,22 @@ import {
   deleteHoliday,
   getProgramNames,
   getAttendanceSkips,
+  createAttendanceSkip,
   deleteAttendanceSkip,
 } from "@/services/api";
+import { entriesForMonth, holidayRangeLabel, inclusiveDays } from "./holidayCalendar";
+
+const ymd = (d) => (d ? format(d, "yyyy-MM-dd") : "");
+const emptyForm = () => ({
+  title: "",
+  date: undefined, // nothing picked: the first click picks one day, a second click makes a range
+  type: "National",
+  repeatYearly: false,
+  description: "",
+  scope: "all",
+  classId: "",
+  sectionId: "all",
+});
 
 export const HolidaysTab = () => {
   const { toast } = useToast();
@@ -56,15 +70,10 @@ export const HolidaysTab = () => {
     month: new Date().getMonth() + 1,
   });
   const [holidayOpen, setHolidayOpen] = useState(false);
-  const [undoHolidayDialog, setUndoHolidayDialog] = useState(null);
-  const [lastRemovedHoliday, setLastRemovedHoliday] = useState(null);
-  const [holidayFormData, setHolidayFormData] = useState({
-    title: "",
-    date: { from: new Date(), to: new Date() },
-    type: "National",
-    repeatYearly: false,
-    description: "",
-  });
+  const [dayDialog, setDayDialog] = useState(null); // { date, entries }
+  const [lastRemoved, setLastRemoved] = useState(null);
+  const [clearConfirm, setClearConfirm] = useState(null); // { message, kind, payload }
+  const [holidayFormData, setHolidayFormData] = useState(emptyForm);
 
   const [calendarClassId, setCalendarClassId] = useState("all");
   const [calendarSectionId, setCalendarSectionId] = useState("all");
@@ -83,130 +92,126 @@ export const HolidaysTab = () => {
     programs.flatMap((p) => (p.classes || []).map((c) => ({ ...c, programName: p.name }))),
     [programs]
   );
-
-  const calendarSections = useMemo(() => {
-    if (!calendarClassId || calendarClassId === "all") return [];
-    const cls = allCalendarClasses.find((c) => String(c.id) === calendarClassId);
-    return cls?.sections || [];
-  }, [calendarClassId, allCalendarClasses]);
+  const sectionsOf = (classId) => allCalendarClasses.find((c) => String(c.id) === String(classId))?.sections || [];
+  const calendarSections = calendarClassId && calendarClassId !== "all" ? sectionsOf(calendarClassId) : [];
 
   const handleCalendarClassChange = (val) => {
     setCalendarClassId(val);
     setCalendarSectionId("all");
   };
 
+  // A section view also shows the class-wide class holidays (the server returns both)
   const { data: classSkips = [] } = useQuery({
     queryKey: ["attendanceSkips", calendarClassId, calendarSectionId],
-    queryFn: () => {
-      const sid = calendarSectionId !== "all" ? calendarSectionId : undefined;
-      return getAttendanceSkips(calendarClassId, sid);
-    },
+    queryFn: () => getAttendanceSkips(calendarClassId, calendarSectionId !== "all" ? calendarSectionId : undefined),
     enabled: !!calendarClassId && calendarClassId !== "all",
   });
 
-  const calendarHolidays = useMemo(() => {
-    const toLocalDateStr = (d) => {
-      if (!d) return "";
-      const dt = new Date(d);
-      return new Date(dt.getTime() - dt.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-    };
-    const globalEntries = holidays
-      .filter((h) => {
-        const ds = toLocalDateStr(h.date);
-        const [y, m] = ds.split("-").map(Number);
-        return y === holidayFilter.year && m === holidayFilter.month;
-      })
-      .map((h) => ({ ...h, _type: "global" }));
+  const monthEntries = useMemo(
+    () => entriesForMonth(holidays, calendarClassId !== "all" ? classSkips : [], holidayFilter.year, holidayFilter.month),
+    [holidays, classSkips, calendarClassId, holidayFilter]
+  );
+  const firstDay = new Date(holidayFilter.year, holidayFilter.month - 1, 1).getDay();
+  const daysInMonth = new Date(holidayFilter.year, holidayFilter.month, 0).getDate();
 
-    const skipEntries = classSkips
-      .filter((s) => {
-        const ds = toLocalDateStr(s.date);
-        const [y, m] = ds.split("-").map(Number);
-        return y === holidayFilter.year && m === holidayFilter.month;
-      })
-      .map((s) => ({ ...s, title: s.reason || "Class Holiday", _type: "skip" }));
+  // The undo bar hides itself after 10 seconds
+  useEffect(() => {
+    if (!lastRemoved) return undefined;
+    const t = setTimeout(() => setLastRemoved(null), 10000);
+    return () => clearTimeout(t);
+  }, [lastRemoved]);
 
-    const merged = new Map();
-    globalEntries.forEach((e) => merged.set(toLocalDateStr(e.date), e));
-    skipEntries.forEach((e) => merged.set(toLocalDateStr(e.date), e));
-    return Array.from(merged.values());
-  }, [holidays, classSkips, holidayFilter]);
-
-  const calendarGrid = useMemo(() => {
-    const year = holidayFilter.year;
-    const month = holidayFilter.month;
-    const firstDay = new Date(year, month - 1, 1).getDay();
-    const daysInMonth = new Date(year, month, 0).getDate();
-    const toLocalDay = (dateStr) => {
-      const d = new Date(dateStr);
-      return new Date(d.getTime() - d.getTimezoneOffset() * 60000).getDate();
-    };
-    const holidayDates = new Set(calendarHolidays.map((h) => toLocalDay(h.date)));
-    const holidayMap = {};
-    calendarHolidays.forEach((h) => {
-      holidayMap[toLocalDay(h.date)] = h;
-    });
-    return { firstDay, daysInMonth, holidayDates, holidayMap };
-  }, [calendarHolidays, holidayFilter]);
-
-  const createHolidayMutation = useMutation({
-    mutationFn: createHoliday,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["holidays"] });
-      toast({ title: "Holiday created successfully" });
-      setHolidayOpen(false);
-      setHolidayFormData({
-        title: "",
-        date: { from: new Date(), to: new Date() },
-        type: "National",
-        repeatYearly: false,
-        description: "",
-      });
-    },
-    onError: (err) => toast({ title: err.message, variant: "destructive" }),
-  });
-
-  const deleteHolidayMutation = useMutation({
-    mutationFn: deleteHoliday,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["holidays"] });
-      toast({ title: "Holiday removed successfully" });
-    },
-    onError: (err) => toast({ title: err.message, variant: "destructive" }),
-  });
-
-  const deleteSkipMutation = useMutation({
-    mutationFn: deleteAttendanceSkip,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["attendanceSkips"] });
-      toast({ title: "Class holiday removed successfully" });
-    },
-    onError: (err) => toast({ title: err.message, variant: "destructive" }),
-  });
-
-  const handleRemoveHoliday = (holiday) => {
-    setLastRemovedHoliday(holiday);
-    if (holiday._type === "skip") {
-      deleteSkipMutation.mutate(holiday.id);
-    } else {
-      deleteHolidayMutation.mutate(holiday.id);
-    }
-    setUndoHolidayDialog(null);
+  const refresh = () => {
+    queryClient.invalidateQueries({ queryKey: ["holidays"] });
+    queryClient.invalidateQueries({ queryKey: ["attendanceSkips"] });
+    queryClient.invalidateQueries({ queryKey: ["studentAttendance"] });
   };
+  const showWarning = (res) => {
+    if (res?.warning) toast({ title: "Check absentee fines", description: res.warning, variant: "destructive" });
+  };
+
+  // kind: "global" → holiday for everyone; "skip" → class holiday. A 409 means attendance is already marked on
+  // those days: ask, then send again with confirmClear.
+  const saveMutation = useMutation({
+    mutationFn: ({ kind, payload }) => (kind === "skip" ? createAttendanceSkip(payload) : createHoliday(payload)),
+    onSuccess: (res, { restoring }) => {
+      refresh();
+      showWarning(res);
+      toast({
+        title: restoring ? "Holiday restored" : "Holiday added",
+        description: res?.cleared ? `${res.cleared} marked attendance record(s) on those days were removed.` : undefined,
+      });
+      setHolidayOpen(false);
+      setClearConfirm(null);
+      setHolidayFormData(emptyForm());
+    },
+    onError: (err, vars) => {
+      if (err.status === 409) {
+        setClearConfirm({ message: err.message, kind: vars.kind, payload: vars.payload, restoring: vars.restoring });
+        return;
+      }
+      toast({ title: err.message, variant: "destructive" });
+    },
+  });
+
+  const removeMutation = useMutation({
+    mutationFn: (entry) => (entry._type === "skip" ? deleteAttendanceSkip(entry.id) : deleteHoliday(entry.id)),
+    onSuccess: (res, entry) => {
+      refresh();
+      showWarning(res);
+      setLastRemoved(entry);
+      setDayDialog(null);
+    },
+    onError: (err) => toast({ title: err.message, variant: "destructive" }),
+  });
 
   const handleCreateHoliday = (e) => {
     e.preventDefault();
-    if (!holidayFormData.date?.from) {
+    const f = holidayFormData;
+    if (!f.date?.from) {
       toast({ title: "Please select a date", variant: "destructive" });
       return;
     }
-    const payload = {
-      ...holidayFormData,
-      date: holidayFormData.date.from,
-      endDate: holidayFormData.date.to || holidayFormData.date.from,
-    };
-    createHolidayMutation.mutate(payload);
+    const date = ymd(f.date.from);
+    const endDate = ymd(f.date.to || f.date.from);
+    if (f.scope === "class") {
+      if (!f.classId) {
+        toast({ title: "Select the class", variant: "destructive" });
+        return;
+      }
+      saveMutation.mutate({
+        kind: "skip",
+        payload: { classId: f.classId, sectionId: f.sectionId !== "all" ? f.sectionId : null, date, endDate, reason: f.title },
+      });
+      return;
+    }
+    saveMutation.mutate({
+      kind: "global",
+      payload: { title: f.title, date, endDate, type: f.type, repeatYearly: f.repeatYearly, description: f.description },
+    });
   };
+
+  // Undo puts back exactly what was removed, through the same kind of record
+  const handleUndo = () => {
+    const r = lastRemoved;
+    setLastRemoved(null);
+    if (r._type === "skip") {
+      saveMutation.mutate({
+        kind: "skip",
+        restoring: true,
+        payload: { classId: r.classId?._id || r.classId, sectionId: r.sectionId?._id || r.sectionId || null, date: r.date, reason: r.reason },
+      });
+    } else {
+      saveMutation.mutate({
+        kind: "global",
+        restoring: true,
+        payload: { title: r.title, date: r.date, endDate: r.endDate || r.date, type: r.type, repeatYearly: !!r.repeatYearly, description: r.description || "" },
+      });
+    }
+  };
+
+  const fmt = (d) => format(d, "d MMM yyyy");
+  const formSections = holidayFormData.classId ? sectionsOf(holidayFormData.classId) : [];
 
   return (
     <div className="space-y-4">
@@ -253,7 +258,19 @@ export const HolidaysTab = () => {
                 </Select>
               )}
               {canCreate && (
-                <Button size="sm" className="h-8 sm:h-9 text-xs sm:text-sm px-2.5 sm:px-3" onClick={() => setHolidayOpen(true)}>
+                <Button
+                  size="sm"
+                  className="h-8 sm:h-9 text-xs sm:text-sm px-2.5 sm:px-3"
+                  onClick={() => {
+                    setHolidayFormData({
+                      ...emptyForm(),
+                      scope: calendarClassId !== "all" ? "class" : "all",
+                      classId: calendarClassId !== "all" ? calendarClassId : "",
+                      sectionId: calendarSectionId,
+                    });
+                    setHolidayOpen(true);
+                  }}
+                >
                   <Plus className="mr-1 sm:mr-2 h-3.5 w-3.5 sm:h-4 sm:w-4" />
                   Add Holiday
                 </Button>
@@ -268,29 +285,32 @@ export const HolidaysTab = () => {
             ))}
           </div>
           <div className="grid grid-cols-7 gap-1">
-            {Array.from({ length: calendarGrid.firstDay }).map((_, i) => (
+            {Array.from({ length: firstDay }).map((_, i) => (
               <div key={`empty-${i}`} />
             ))}
-            {Array.from({ length: calendarGrid.daysInMonth }, (_, i) => i + 1).map((day) => {
-              const isHoliday = calendarGrid.holidayDates.has(day);
-              const holiday = calendarGrid.holidayMap[day];
-              const isSkip = isHoliday && holiday?._type === "skip";
+            {Array.from({ length: daysInMonth }, (_, i) => i + 1).map((day) => {
+              const entries = monthEntries[day] || [];
+              const isHoliday = entries.length > 0;
+              const isSkip = isHoliday && entries.every((e) => e._type === "skip");
+              const label = entries.map((e) => e.title).join(", ");
               return (
                 <div
                   key={day}
-                  onClick={() => isHoliday && canDelete && setUndoHolidayDialog(holiday)}
+                  onClick={() => isHoliday && setDayDialog({ day, entries })}
                   className={`relative rounded-md sm:rounded-lg border text-center py-1 sm:py-2 px-0.5 sm:px-1 text-xs sm:text-sm transition-colors select-none
                     ${isSkip
-                      ? `bg-orange-100 border-orange-300 text-orange-700 ${canDelete ? "cursor-pointer hover:bg-orange-200" : ""} font-semibold`
+                      ? "bg-orange-100 border-orange-300 text-orange-700 cursor-pointer hover:bg-orange-200 font-semibold"
                       : isHoliday
-                      ? `bg-red-100 border-red-300 text-red-700 ${canDelete ? "cursor-pointer hover:bg-red-200" : ""} font-semibold`
+                      ? "bg-red-100 border-red-300 text-red-700 cursor-pointer hover:bg-red-200 font-semibold"
                       : "border-muted text-foreground"
                     }`}
-                  title={isHoliday ? (canDelete ? `${holiday.title} — click to remove` : holiday.title) : undefined}
+                  title={isHoliday ? label : undefined}
                 >
                   <span>{day}</span>
                   {isHoliday && (
-                    <span className={`block text-[8px] sm:text-[9px] leading-tight truncate mt-0.5 ${isSkip ? "text-orange-600" : "text-red-600"}`}>{holiday.title}</span>
+                    <span className={`block text-[8px] sm:text-[9px] leading-tight truncate mt-0.5 ${isSkip ? "text-orange-600" : "text-red-600"}`}>
+                      {entries.length > 1 ? `${entries[0].title} +${entries.length - 1}` : entries[0].title}
+                    </span>
                   )}
                 </div>
               );
@@ -299,7 +319,7 @@ export const HolidaysTab = () => {
           <div className="flex items-center gap-4 mt-4 text-xs text-muted-foreground flex-wrap">
             <span className="flex items-center gap-1.5">
               <span className="inline-block w-3 h-3 rounded bg-red-200 border border-red-300" />
-              Global holiday
+              Holiday (everyone)
             </span>
             {calendarClassId && calendarClassId !== "all" && (
               <span className="flex items-center gap-1.5">
@@ -307,7 +327,7 @@ export const HolidaysTab = () => {
                 Class holiday
               </span>
             )}
-            <span className="text-muted-foreground/60">Click a highlighted day to remove</span>
+            <span className="text-muted-foreground/60">Any day, Sunday included, is a working day unless a holiday is added. Click a highlighted day for details.</span>
           </div>
         </CardContent>
       </Card>
@@ -315,9 +335,56 @@ export const HolidaysTab = () => {
       <Dialog open={holidayOpen} onOpenChange={setHolidayOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Add New Holiday</DialogTitle>
+            <DialogTitle>Add Holiday</DialogTitle>
           </DialogHeader>
           <form onSubmit={handleCreateHoliday} className="space-y-4">
+            <div>
+              <Label>Applies to</Label>
+              <Select
+                value={holidayFormData.scope}
+                onValueChange={(scope) => setHolidayFormData({ ...holidayFormData, scope })}
+              >
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Everyone (all classes and staff)</SelectItem>
+                  <SelectItem value="class">One class or section</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            {holidayFormData.scope === "class" && (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <Label>Class *</Label>
+                  <Select
+                    value={holidayFormData.classId}
+                    onValueChange={(classId) => setHolidayFormData({ ...holidayFormData, classId, sectionId: "all" })}
+                  >
+                    <SelectTrigger><SelectValue placeholder="Select class" /></SelectTrigger>
+                    <SelectContent>
+                      {allCalendarClasses.map((c) => (
+                        <SelectItem key={c.id} value={String(c.id)}>{c.programName} - {c.name}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div>
+                  <Label>Section</Label>
+                  <Select
+                    value={holidayFormData.sectionId}
+                    onValueChange={(sectionId) => setHolidayFormData({ ...holidayFormData, sectionId })}
+                    disabled={formSections.length === 0}
+                  >
+                    <SelectTrigger><SelectValue placeholder="All Sections" /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All Sections</SelectItem>
+                      {formSections.map((s) => (
+                        <SelectItem key={s.id} value={String(s.id)}>{s.name}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            )}
             <div>
               <Label>Title *</Label>
               <Input
@@ -356,74 +423,131 @@ export const HolidaysTab = () => {
                   />
                 </PopoverContent>
               </Popover>
+              {holidayFormData.date?.from && (
+                <p className="text-xs text-muted-foreground mt-1">
+                  {(() => {
+                    const n = inclusiveDays(ymd(holidayFormData.date.from), ymd(holidayFormData.date.to || holidayFormData.date.from));
+                    return `${n} ${n === 1 ? "day" : "days"}, first and last day included.`;
+                  })()}
+                </p>
+              )}
             </div>
-            <div>
-              <Label>Type</Label>
-              <Select
-                value={holidayFormData.type}
-                onValueChange={(value) => setHolidayFormData({ ...holidayFormData, type: value })}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="National">National</SelectItem>
-                  <SelectItem value="Religious">Religious</SelectItem>
-                  <SelectItem value="Public">Public</SelectItem>
-                  <SelectItem value="Other">Other</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="flex items-center space-x-2">
-              <input
-                type="checkbox"
-                id="repeatYearly"
-                className="h-4 w-4 rounded border-gray-300"
-                checked={holidayFormData.repeatYearly}
-                onChange={(e) => setHolidayFormData({ ...holidayFormData, repeatYearly: e.target.checked })}
-              />
-              <Label htmlFor="repeatYearly">Repeat Yearly</Label>
-            </div>
-            <div>
-              <Label>Description</Label>
-              <Textarea
-                value={holidayFormData.description}
-                onChange={(e) => setHolidayFormData({ ...holidayFormData, description: e.target.value })}
-              />
-            </div>
-            <Button type="submit" className="w-full">Create Holiday</Button>
+            {holidayFormData.scope === "all" && (
+              <>
+                <div>
+                  <Label>Type</Label>
+                  <Select
+                    value={holidayFormData.type}
+                    onValueChange={(value) => setHolidayFormData({ ...holidayFormData, type: value })}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="National">National</SelectItem>
+                      <SelectItem value="Religious">Religious</SelectItem>
+                      <SelectItem value="Public">Public</SelectItem>
+                      <SelectItem value="Other">Other</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="flex items-center space-x-2">
+                  <input
+                    type="checkbox"
+                    id="repeatYearly"
+                    className="h-4 w-4 rounded border-gray-300"
+                    checked={holidayFormData.repeatYearly}
+                    onChange={(e) => setHolidayFormData({ ...holidayFormData, repeatYearly: e.target.checked })}
+                  />
+                  <Label htmlFor="repeatYearly">Repeat every year on the same date(s)</Label>
+                </div>
+                <div>
+                  <Label>Description</Label>
+                  <Textarea
+                    value={holidayFormData.description}
+                    onChange={(e) => setHolidayFormData({ ...holidayFormData, description: e.target.value })}
+                  />
+                </div>
+              </>
+            )}
+            <Button type="submit" className="w-full" disabled={saveMutation.isPending}>
+              {saveMutation.isPending ? "Saving..." : "Add Holiday"}
+            </Button>
           </form>
         </DialogContent>
       </Dialog>
 
-      {undoHolidayDialog && (
+      {dayDialog && (
+        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={() => setDayDialog(null)}>
+          <div className="bg-popover border rounded-2xl shadow-xl p-6 max-w-md w-full mx-4 space-y-4" onClick={(e) => e.stopPropagation()}>
+            <p className="text-sm font-semibold">
+              {format(new Date(holidayFilter.year, holidayFilter.month - 1, dayDialog.day), "PPP")}
+            </p>
+            <div className="space-y-3">
+              {dayDialog.entries.map((entry) => (
+                <div key={`${entry._type}-${entry.id}`} className="flex items-start justify-between gap-3 border rounded-lg p-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium truncate">{entry.title}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {entry._type === "skip" ? `Class holiday${entry.sectionId ? " (one section)" : ""}` : holidayRangeLabel(entry, fmt)}
+                    </p>
+                    {entry._type === "global" && entry.endDate && entry.endDate !== entry.date && (
+                      <p className="text-xs text-muted-foreground mt-1">Removing it removes every day of the range.</p>
+                    )}
+                  </div>
+                  {canDelete && (
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      className="shrink-0"
+                      onClick={() => removeMutation.mutate(entry)}
+                      disabled={removeMutation.isPending}
+                    >
+                      Remove
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+            <div className="flex justify-end">
+              <Button variant="outline" onClick={() => setDayDialog(null)}>Close</Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {clearConfirm && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-          <div className="bg-popover border rounded-2xl shadow-xl p-6 max-w-sm w-full mx-4 space-y-4">
-            <p className="text-sm font-medium">Remove holiday <span className="font-bold">"{undoHolidayDialog.title}"</span> on {format(new Date(undoHolidayDialog.date), "PPP")}?</p>
+          <div className="bg-popover border rounded-2xl shadow-xl p-6 max-w-md w-full mx-4 space-y-4">
+            <p className="text-sm font-semibold">Attendance is already marked</p>
+            <p className="text-sm text-muted-foreground">{clearConfirm.message}</p>
+            <p className="text-sm text-muted-foreground">Absentee fines are updated after the records are removed.</p>
             <div className="flex justify-end gap-2">
-              <Button variant="outline" onClick={() => setUndoHolidayDialog(null)}>Cancel</Button>
-              <Button variant="destructive" onClick={() => handleRemoveHoliday(undoHolidayDialog)} disabled={deleteHolidayMutation.isPending || deleteSkipMutation.isPending}>
-                Remove
+              <Button variant="outline" onClick={() => setClearConfirm(null)}>Cancel</Button>
+              <Button
+                variant="destructive"
+                disabled={saveMutation.isPending}
+                onClick={() => saveMutation.mutate({
+                  kind: clearConfirm.kind,
+                  restoring: clearConfirm.restoring,
+                  payload: { ...clearConfirm.payload, confirmClear: true },
+                })}
+              >
+                Remove records and add holiday
               </Button>
             </div>
           </div>
         </div>
       )}
 
-      {lastRemovedHoliday && (
+      {lastRemoved && (
         <div className="fixed bottom-6 left-0 right-0 flex justify-center pointer-events-none z-50 px-4">
           <div className="pointer-events-auto flex items-center gap-3 bg-popover border shadow-lg rounded-2xl px-4 py-3 text-sm max-w-full">
-            <span className="text-foreground font-medium truncate">Holiday "{lastRemovedHoliday.title}" removed</span>
-            <Button size="sm" variant="secondary" className="h-7 px-3 text-xs shrink-0" onClick={async () => {
-              try {
-                await createHoliday({ title: lastRemovedHoliday.title, date: lastRemovedHoliday.date, type: lastRemovedHoliday.type || "National", repeatYearly: lastRemovedHoliday.repeatYearly || false });
-                queryClient.invalidateQueries({ queryKey: ["holidays"] });
-                setLastRemovedHoliday(null);
-              } catch (e) {
-                toast({ title: "Failed to restore holiday", variant: "destructive" });
-              }
-            }}>Undo</Button>
-            <button onClick={() => setLastRemovedHoliday(null)} className="text-muted-foreground hover:text-foreground shrink-0">
+            <span className="text-foreground font-medium truncate">"{lastRemoved.title}" removed</span>
+            <Button size="sm" variant="secondary" className="h-7 px-3 text-xs shrink-0" onClick={handleUndo} disabled={saveMutation.isPending}>
+              Undo
+            </Button>
+            <button onClick={() => setLastRemoved(null)} className="text-muted-foreground hover:text-foreground shrink-0">
               <XCircle className="h-4 w-4" />
             </button>
           </div>

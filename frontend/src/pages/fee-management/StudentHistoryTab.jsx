@@ -424,6 +424,12 @@ export const StudentHistoryTab = () => {
                           <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Base Payable</span>
                           <span className="font-semibold text-sm font-mono">PKR {formatAmount(inst.basePayable)}</span>
                         </div>
+                        <div className="p-2 rounded bg-slate-50 border">
+                          <span className="text-muted-foreground block text-[10px] uppercase font-semibold">Heads</span>
+                          <span className="font-semibold text-sm font-mono">
+                            {inst.headsAmount == null ? "—" : `PKR ${formatAmount(inst.headsAmount)}`}
+                          </span>
+                        </div>
                       </div>
 
                       <div className="hidden sm:block overflow-x-auto">
@@ -431,6 +437,7 @@ export const StudentHistoryTab = () => {
                           <thead>
                             <tr className="bg-muted/50 border-b text-slate-700">
                               <th className="text-left px-4 py-2 font-semibold">Base Payable</th>
+                              <th className="text-left px-4 py-2 font-semibold">Heads</th>
                               <th className="text-left px-4 py-2 font-semibold">Arrears</th>
                               <th className="text-left px-4 py-2 font-semibold">Late Fee Fine</th>
                               <th className="text-left px-4 py-2 font-semibold">Discount</th>
@@ -442,6 +449,15 @@ export const StudentHistoryTab = () => {
                           <tbody>
                             <tr className="border-b last:border-0">
                               <td className="px-4 py-2.5 font-medium">{formatAmount(inst.basePayable)}</td>
+                              <td className="px-4 py-2.5" title={inst.headsAmount == null ? "No challan yet: heads are added when the challan is generated" : undefined}>
+                                {inst.headsAmount == null ? (
+                                  <span className="text-muted-foreground">—</span>
+                                ) : Number(inst.headsAmount) > 0 ? (
+                                  <span className="font-medium">{formatAmount(inst.headsAmount)}</span>
+                                ) : (
+                                  <span className="text-muted-foreground">0</span>
+                                )}
+                              </td>
                               <td className="px-4 py-2.5">
                                 {Number(inst.arrears) > 0 ? (
                                   <span className="text-orange-600 font-semibold">{formatAmount(inst.arrears)}</span>
@@ -541,6 +557,7 @@ export const StudentHistoryTab = () => {
                                         <th className="text-left px-3 py-2 font-semibold text-muted-foreground">Generated Date</th>
                                         <th className="text-left px-3 py-2 font-semibold text-muted-foreground">Due Date</th>
                                         <th className="text-left px-3 py-2 font-semibold text-muted-foreground">Base</th>
+                                        <th className="text-left px-3 py-2 font-semibold text-muted-foreground">Heads</th>
                                         <th className="text-left px-3 py-2 font-semibold text-muted-foreground">Arrears</th>
                                         <th className="text-left px-3 py-2 font-semibold text-muted-foreground">Late Fee</th>
                                         <th className="text-left px-3 py-2 font-semibold text-foreground bg-slate-200/50">Total Due</th>
@@ -562,6 +579,18 @@ export const StudentHistoryTab = () => {
                                         </td>
                                         <td className="px-3 py-2.5">
                                           {formatAmount(challan.snapshotBaseAmount ?? challan.basePayable ?? 0)}
+                                        </td>
+                                        <td
+                                          className="px-3 py-2.5"
+                                          title={(challan.heads || []).map((h) => `${h.name}: ${formatAmount(h.amount)}`).join("\n") || undefined}
+                                        >
+                                          {Number(challan.headsAmount) > 0 ? (
+                                            <span className="font-medium underline decoration-dotted decoration-muted-foreground/50 cursor-help">
+                                              {formatAmount(challan.headsAmount)}
+                                            </span>
+                                          ) : (
+                                            <span className="text-muted-foreground">0</span>
+                                          )}
                                         </td>
                                         <td className="px-3 py-2.5">
                                           {Number(challan.snapshotArrearsAmount ?? challan.arrearsAmount) > 0 ? (

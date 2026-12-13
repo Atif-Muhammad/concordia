@@ -293,11 +293,7 @@ export default function StaffAttendanceTab() {
         }
 
         try {
-            const res = await markDateAsHoliday({
-                date: attendanceDateStr,
-                title: "Staff Holiday",
-                type: "Staff",
-            });
+            const res = await markDateAsHoliday(attendanceDateStr, "Staff Holiday");
             await queryClient.invalidateQueries({ queryKey: ["holidays"] });
             await queryClient.invalidateQueries({ queryKey: ["staffAttendance", attendanceDateStr, attendanceRoleFilter] });
             await refetchAttendance();
@@ -494,6 +490,7 @@ export default function StaffAttendanceTab() {
                                                             <SelectItem value="LEAVE">Leave</SelectItem>
                                                             <SelectItem value="LATE">Late</SelectItem>
                                                             <SelectItem value="HALF_DAY">Half Day</SelectItem>
+                                                            <SelectItem value="HOLIDAY">Holiday</SelectItem>
                                                         </SelectContent>
                                                     </Select>
                                                     {record.status === "LEAVE" && (

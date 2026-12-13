@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Input } from "@/components/ui/input";
 import { Printer, Search, X } from "lucide-react";
+import { STATUS, STATUS_CODE, formatRate } from "@/lib/attendanceStatus";
 import {
   Select,
   SelectContent,
@@ -57,7 +58,7 @@ export const StudentAttendanceTab = ({
     // Calculate stats for the selected student
     const studentStats = useMemo(() => {
         if (!reportData || reportData.length === 0 || !startDate || !endDate) {
-            return { totalDays: 0, presentCount: 0, absentCount: 0, leaveCount: 0, shortLeaveCount: 0, totalClasses: 0, percentage: 0 };
+            return { totalDays: 0, presentCount: 0, absentCount: 0, leaveCount: 0, shortLeaveCount: 0, totalClasses: 0, percentage: null };
         }
 
         const start = new Date(startDate);
@@ -65,25 +66,14 @@ export const StudentAttendanceTab = ({
         const diffTime = Math.abs(end - start);
         const totalDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
 
-        const student = reportData[0];
-        let presentCount = 0, absentCount = 0, leaveCount = 0, shortLeaveCount = 0;
-
-        const attList = student?.attendance || student?.subjects?.[0]?.attendance || [];
-        attList.forEach(a => {
-            const status = String(a.status || "").toLowerCase();
-            if (status === 'present' || status === 'late' || status === 'half_day' || status === 'hd') {
-                presentCount++;
-            } else if (status === 'absent') {
-                absentCount++;
-            } else if (status === 'leave') {
-                leaveCount++;
-            } else if (status === 'short_leave') {
-                shortLeaveCount++;
-            }
-        });
-
-        const totalClasses = presentCount + absentCount + leaveCount + shortLeaveCount;
-        const percentage = totalClasses > 0 ? Number((((presentCount + shortLeaveCount) / totalClasses) * 100).toFixed(2)) : 0;
+        // Counts from the server (utils/attendanceStatus.js): % = Present ÷ (Present + Absent + Leave); short leave apart
+        const st = reportData[0]?.stats || {};
+        const presentCount = st.present || 0;
+        const absentCount = st.absent || 0;
+        const leaveCount = st.leave || 0;
+        const shortLeaveCount = st.shortLeave || 0;
+        const totalClasses = presentCount + absentCount + leaveCount;
+        const percentage = st.attendanceRate ?? null;
 
         return { totalDays, presentCount, absentCount, leaveCount, shortLeaveCount, totalClasses, percentage };
     }, [reportData, startDate, endDate]);
@@ -311,7 +301,7 @@ export const StudentAttendanceTab = ({
               <div class="stat-item"><span class="stat-label">Present:</span> <span class="stat-val" style="color: #166534;">${studentStats.presentCount}</span></div>
               <div class="stat-item"><span class="stat-label">Absent:</span> <span class="stat-val" style="color: #991b1b;">${studentStats.absentCount}</span></div>
               <div class="stat-item"><span class="stat-label">Leave:</span> <span class="stat-val" style="color: #92400e;">${studentStats.leaveCount}</span></div>
-              <div class="stat-item"><span class="stat-label">Attendance Rate:</span> <span class="stat-val" style="color: #2563eb;">${studentStats.percentage}%</span></div>
+              <div class="stat-item"><span class="stat-label">Attendance Rate:</span> <span class="stat-val" style="color: #2563eb;">${formatRate(studentStats.percentage)}</span></div>
             </div>
 
             ${printContent.innerHTML}
@@ -480,7 +470,7 @@ export const StudentAttendanceTab = ({
                             <Card>
                                 <CardContent className="pt-6">
                                     <p className="text-sm text-muted-foreground">Attendance Rate</p>
-                                    <p className="text-2xl font-bold text-primary">{studentStats.percentage}%</p>
+                                    <p className="text-2xl font-bold text-primary">{formatRate(studentStats.percentage)}</p>
                                 </CardContent>
                             </Card>
                         </div>
@@ -535,12 +525,12 @@ export const StudentAttendanceTab = ({
                                             const dateKey = typeof att.date === "string" && att.date.length >= 10
                                                 ? att.date.slice(0, 10)
                                                 : new Date(att.date).toISOString().slice(0, 10);
-                                            attendanceMap[dateKey] = att.status;
+                                            attendanceMap[dateKey] = att.isHoliday ? STATUS.HOLIDAY : att.status;
                                         });
 
-                                        const present = records.filter(a => ['present', 'late', 'half_day', 'hd'].includes(String(a.status || "").toLowerCase())).length;
-                                        const absent = records.filter(a => String(a.status || "").toLowerCase() === 'absent').length;
-                                        const leave = records.filter(a => ['leave', 'short_leave'].includes(String(a.status || "").toLowerCase())).length;
+                                        const present = student.stats?.present || 0;
+                                        const absent = student.stats?.absent || 0;
+                                        const leave = student.stats?.leave || 0;
 
                                         return (
                                             <TableRow key={student.id || student._id} className="hover:bg-muted/30">
@@ -552,15 +542,14 @@ export const StudentAttendanceTab = ({
                                                 </TableCell>
                                                 {reportDates.map(date => {
                                                     const status = attendanceMap[date];
-                                                    const st = String(status || "").toLowerCase();
+                                                    const tone = {
+                                                        PRESENT: 'bg-green-50 text-green-700', LATE: 'bg-green-50 text-green-700', HALF_DAY: 'bg-green-50 text-green-700',
+                                                        ABSENT: 'bg-red-50 text-red-700', LEAVE: 'bg-amber-50 text-amber-700',
+                                                        SHORT_LEAVE: 'bg-blue-50 text-blue-700', HOLIDAY: 'bg-slate-100 text-slate-700',
+                                                    }[status];
                                                     return (
                                                         <TableCell key={date} className="text-center border-r p-2">
-                                                            {st === 'present' && <span className="inline-block w-7 h-7 leading-7 rounded-md bg-green-50 text-green-700 font-semibold text-xs">P</span>}
-                                                            {st === 'absent' && <span className="inline-block w-7 h-7 leading-7 rounded-md bg-red-50 text-red-700 font-semibold text-xs">A</span>}
-                                                            {st === 'leave' && <span className="inline-block w-7 h-7 leading-7 rounded-md bg-amber-50 text-amber-700 font-semibold text-xs">L</span>}
-                                                            {st === 'short_leave' && <span className="inline-block w-7 h-7 leading-7 rounded-md bg-blue-50 text-blue-700 font-semibold text-[10px]">SL</span>}
-                                                            {(st === 'late' || st === 'half_day' || st === 'hd') && <span className="inline-block w-7 h-7 leading-7 rounded-md bg-blue-50 text-blue-700 font-semibold text-[10px]">L</span>}
-                                                            {st === 'holiday' && <span className="inline-block w-7 h-7 leading-7 rounded-md bg-slate-100 text-slate-700 font-semibold text-xs">H</span>}
+                                                            {tone && <span className={`inline-block w-7 h-7 leading-7 rounded-md font-semibold text-[10px] ${tone}`}>{STATUS_CODE[status]}</span>}
                                                             {!status && <span className="text-gray-300">-</span>}
                                                         </TableCell>
                                                     );

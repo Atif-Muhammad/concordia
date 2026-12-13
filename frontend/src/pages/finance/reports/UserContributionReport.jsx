@@ -1,4 +1,6 @@
 import React, { useState, useMemo, useEffect } from "react";
+import ReportError from "./ReportError";
+import { DatePicker } from "@/components/ui/date-picker";
 import { useQuery } from "@tanstack/react-query";
 import * as XLSX from "xlsx";
 import { format } from "date-fns";
@@ -99,6 +101,8 @@ export default function UserContributionReport({ onBack }) {
     data: reportData,
     isLoading,
     isFetching,
+    isError,
+    error,
     refetch,
   } = useQuery({
     queryKey: [
@@ -415,6 +419,8 @@ export default function UserContributionReport({ onBack }) {
     });
   };
 
+  if (isError) return <ReportError title="Staff Expense & Income Attribution" error={error} onRetry={refetch} onBack={onBack} />;
+
   return (
     <div className="space-y-6">
       {/* Back to Reports Button */}
@@ -473,19 +479,17 @@ export default function UserContributionReport({ onBack }) {
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 items-end">
             <div>
               <Label className="text-xs text-muted-foreground">From Date</Label>
-              <Input
-                type="date"
+              <DatePicker
                 value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
+                onChange={(v) => setDateFrom(v)}
                 className="h-8 text-xs"
               />
             </div>
             <div>
               <Label className="text-xs text-muted-foreground">To Date</Label>
-              <Input
-                type="date"
+              <DatePicker
                 value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
+                onChange={(v) => setDateTo(v)}
                 className="h-8 text-xs"
               />
             </div>

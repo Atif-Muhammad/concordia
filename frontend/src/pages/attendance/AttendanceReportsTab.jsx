@@ -66,6 +66,7 @@ import { hasPermission } from "@/lib/navigation.jsx";
 import { openManagedPrintWindow } from "@/lib/managedPrint";
 import IndividualReportsTab from "./IndividualReportsTab.jsx";
 import { CheckboxMultiSelect } from "@/components/ui/CheckboxMultiSelect";
+import { classify, attendanceRate, formatRate, STATUS_CODE } from "@/lib/attendanceStatus";
 
 const extractId = (val) => {
   if (!val) return "";
@@ -464,16 +465,7 @@ export default function AttendanceReportsTab({ onBack }) {
     filteredStudents.forEach((student) => {
       const attList = student.attendance || student.subjects?.[0]?.attendance || [];
       attList.forEach((att) => {
-        const st = String(att.status || "").toLowerCase();
-        if (
-          st === "present" ||
-          st === "absent" ||
-          st === "leave" ||
-          st === "short_leave" ||
-          st === "half_day" ||
-          st === "hd" ||
-          st === "late"
-        ) {
+        if (classify(att.status) && classify(att.status) !== "off") {
           const k = typeof att.date === "string" ? att.date.slice(0, 10) : toLocalDateKey(new Date(att.date));
           if (k >= reportStartDate && k <= reportEndDate) {
             markedDates.add(k);
@@ -513,125 +505,70 @@ export default function AttendanceReportsTab({ onBack }) {
     return () => observer.disconnect();
   }, [visibleCount, filteredStudents.length]);
 
-  // Metric Calculation for Each Student (matches Image 2 exact logic)
+  // Each student's counts come from the server (utils/attendanceStatus.js rules)
   const studentMetricsMap = useMemo(() => {
     const map = new Map();
-
     filteredStudents.forEach((student) => {
-      let present = 0;
-      let absent = 0;
-      let leave = 0;
-      let holiday = 0;
-
-      const attList = student.attendance || student.subjects?.[0]?.attendance || [];
-      attList.forEach((att) => {
-        const st = String(att.status || "").toLowerCase();
-        if (st === "present" || st === "short_leave" || st === "half_day" || st === "hd" || st === "late") {
-          present++;
-        } else if (st === "absent") {
-          absent++;
-        } else if (st === "leave") {
-          leave++;
-        } else if (st === "holiday") {
-          holiday++;
-        }
-      });
-
-      const effectiveTotal = present + absent + leave;
-      const totalClasses = effectiveTotal;
-      const pct =
-        effectiveTotal > 0
-          ? Math.round((present / effectiveTotal) * 1000) / 10
-          : 0;
-
-      const sId = student.id || student._id;
-      map.set(sId, {
-        totalClasses,
-        present,
-        absent,
-        leave,
-        holiday,
-        pct,
+      const st = student.stats || {};
+      map.set(student.id || student._id, {
+        present: st.present || 0,
+        absent: st.absent || 0,
+        leave: st.leave || 0,
+        shortLeave: st.shortLeave || 0,
+        holiday: st.holiday || 0,
+        notMarked: st.notMarked || 0,
+        pct: st.attendanceRate ?? null,
       });
     });
-
     return map;
   }, [filteredStudents]);
 
-  // Top Summary Cards (6 Cards matching Image 2)
+  // Summary cards: real day counts over the students shown. % = Present ÷ (Present + Absent + Leave)
   const summaryStats = useMemo(() => {
-    const totalStudents = filteredStudents.length;
-    if (totalStudents === 0) {
-      return {
-        totalStudents: 0,
-        presentCount: 0,
-        presentPct: "0.0%",
-        absentCount: 0,
-        absentPct: "0.0%",
-        leaveCount: 0,
-        leavePct: "0.0%",
-        holidayCount: 0,
-        holidayPct: "0.0%",
-        overallPct: 0,
-      };
-    }
-
-    let sumPresent = 0;
-    let sumAbsent = 0;
-    let sumLeave = 0;
-    let sumHoliday = 0;
-
+    const sum = { present: 0, absent: 0, leave: 0, shortLeave: 0, notMarked: 0 };
     filteredStudents.forEach((s) => {
-      const sId = s.id || s._id;
-      const m = studentMetricsMap.get(sId);
-      if (m) {
-        sumPresent += m.present;
-        sumAbsent += m.absent;
-        sumLeave += m.leave;
-        sumHoliday += m.holiday;
-      }
+      const m = studentMetricsMap.get(s.id || s._id);
+      if (m) Object.keys(sum).forEach((k) => { sum[k] += m[k]; });
     });
-
-    const totalAllMarks = sumPresent + sumAbsent + sumLeave + sumHoliday;
-    const presentRatio = totalAllMarks > 0 ? sumPresent / totalAllMarks : 0;
-    const absentRatio = totalAllMarks > 0 ? sumAbsent / totalAllMarks : 0;
-    const leaveRatio = totalAllMarks > 0 ? sumLeave / totalAllMarks : 0;
-    const holidayRatio = totalAllMarks > 0 ? sumHoliday / totalAllMarks : 0;
-
-    const presentPct = (presentRatio * 100).toFixed(1) + "%";
-    const absentPct = (absentRatio * 100).toFixed(1) + "%";
-    const leavePct = (leaveRatio * 100).toFixed(1) + "%";
-    const holidayPct = (holidayRatio * 100).toFixed(1) + "%";
-
-    // Normalized counts relative to totalStudents (e.g. 28 + 3 + 1 = 32)
-    const presentCount = Math.round(presentRatio * totalStudents);
-    const absentCount = Math.round(absentRatio * totalStudents);
-    const leaveCount = Math.round(leaveRatio * totalStudents);
-    const holidayCount = Math.max(
-      0,
-      totalStudents - (presentCount + absentCount + leaveCount)
-    );
-
-    const effectiveTotalMarks =
-      totalAllMarks - sumHoliday > 0 ? totalAllMarks - sumHoliday : totalAllMarks;
-    const overallPct =
-      effectiveTotalMarks > 0
-        ? Math.round((sumPresent / effectiveTotalMarks) * 1000) / 10
-        : 0;
-
+    const counted = sum.present + sum.absent + sum.leave;
+    const share = (n) => (counted > 0 ? `${((n / counted) * 100).toFixed(1)}% of counted days` : "—");
     return {
-      totalStudents,
-      presentCount,
-      presentPct,
-      absentCount,
-      absentPct,
-      leaveCount,
-      leavePct,
-      holidayCount,
-      holidayPct,
-      overallPct,
+      totalStudents: filteredStudents.length,
+      presentCount: sum.present,
+      presentPct: share(sum.present),
+      absentCount: sum.absent,
+      absentPct: share(sum.absent),
+      leaveCount: sum.leave,
+      leavePct: share(sum.leave),
+      shortLeaveCount: sum.shortLeave,
+      notMarkedCount: sum.notMarked,
+      overallPct: attendanceRate(sum),
     };
   }, [filteredStudents, studentMetricsMap]);
+
+  const CELL_STYLE = {
+    PRESENT: { pill: "pill-p", cls: "bg-emerald-600" },
+    LATE: { pill: "pill-p", cls: "bg-emerald-600" },
+    HALF_DAY: { pill: "pill-p", cls: "bg-emerald-600" },
+    ABSENT: { pill: "pill-a", cls: "bg-rose-600" },
+    LEAVE: { pill: "pill-l", cls: "bg-amber-500" },
+    SHORT_LEAVE: { pill: "pill-sl", cls: "bg-sky-600" },
+    HOLIDAY: { pill: "pill-h", cls: "bg-slate-500" },
+  };
+  // One day's cell: the stored status, or H for a day the calendar has off
+  const dayCell = (entry) => {
+    if (!entry) return null;
+    const key = entry.isHoliday ? "HOLIDAY" : entry.status;
+    return CELL_STYLE[key] ? { code: STATUS_CODE[key], ...CELL_STYLE[key] } : null;
+  };
+  const entriesByDate = (student) => {
+    const map = {};
+    (student.attendance || student.subjects?.[0]?.attendance || []).forEach((a) => {
+      const k = typeof a.date === "string" ? a.date.slice(0, 10) : toLocalDateKey(new Date(a.date));
+      map[k] = a;
+    });
+    return map;
+  };
 
   // Paged Students (Slice for fetch on scroll)
   const pagedStudents = useMemo(() => {
@@ -768,36 +705,14 @@ export default function AttendanceReportsTab({ onBack }) {
     const studentRowsHtml = filteredStudents
       .map((student, idx) => {
         const sId = student.id || student._id;
-        const m = studentMetricsMap.get(sId) || {
-          totalClasses: 0,
-          present: 0,
-          absent: 0,
-          leave: 0,
-          holiday: 0,
-          pct: 0,
-        };
-
-        const attMap = {};
-        const attList = student.attendance || student.subjects?.[0]?.attendance || [];
-        attList.forEach((a) => {
-          const k = typeof a.date === "string" ? a.date.slice(0, 10) : toLocalDateKey(new Date(a.date));
-          attMap[k] = String(a.status || "").toLowerCase();
-        });
+        const m = studentMetricsMap.get(sId) || { present: 0, absent: 0, leave: 0, shortLeave: 0, pct: null };
+        const attMap = entriesByDate(student);
 
         const cellsHtml = dateList
           .map((d) => {
-            const st = attMap[d];
-            if (st === "present" || st === "short_leave" || st === "half_day" || st === "hd" || st === "late") {
-              return `<td style="padding: 1px 0; text-align: center; border: 1px solid #cbd5e1;"><span class="pill pill-p">P</span></td>`;
-            }
-            if (st === "absent") {
-              return `<td style="padding: 1px 0; text-align: center; border: 1px solid #cbd5e1;"><span class="pill pill-a">A</span></td>`;
-            }
-            if (st === "leave") {
-              return `<td style="padding: 1px 0; text-align: center; border: 1px solid #cbd5e1;"><span class="pill pill-l">L</span></td>`;
-            }
-            if (st === "holiday") {
-              return `<td style="padding: 1px 0; text-align: center; border: 1px solid #cbd5e1;"><span class="pill pill-h">H</span></td>`;
+            const cell = dayCell(attMap[d]);
+            if (cell) {
+              return `<td style="padding: 1px 0; text-align: center; border: 1px solid #cbd5e1;"><span class="pill ${cell.pill}">${cell.code}</span></td>`;
             }
             return `<td style="padding: 1px 0; text-align: center; border: 1px solid #cbd5e1; color: #cbd5e1; font-size: 8px;">-</td>`;
           })
@@ -827,8 +742,11 @@ export default function AttendanceReportsTab({ onBack }) {
             <td style="padding: 2px 2px; border: 1px solid #cbd5e1; text-align: center; font-weight: 700; font-family: monospace; font-size: 9px; color: #b45309;">
               ${m.leave}
             </td>
+            <td style="padding: 2px 2px; border: 1px solid #cbd5e1; text-align: center; font-weight: 700; font-family: monospace; font-size: 9px; color: #0284c7;">
+              ${m.shortLeave}
+            </td>
             <td style="padding: 2px 2px; border: 1px solid #cbd5e1; text-align: center; font-weight: 700; font-family: monospace; font-size: 9px; color: #0f172a;">
-              ${m.pct.toFixed(0)}%
+              ${formatRate(m.pct)}
             </td>
           </tr>
         `;
@@ -865,6 +783,7 @@ export default function AttendanceReportsTab({ onBack }) {
           .pill-a { background: #dc2626 !important; color: #ffffff !important; }
           .pill-l { background: #f59e0b !important; color: #ffffff !important; }
           .pill-h { background: #64748b !important; color: #ffffff !important; }
+          .pill-sl { background: #0284c7 !important; color: #ffffff !important; }
         </style>
       </head>
       <body>
@@ -911,11 +830,15 @@ export default function AttendanceReportsTab({ onBack }) {
             <div class="stat-lbl">Leave</div>
           </div>
           <div class="stat-box">
-            <div class="stat-val" style="color: #64748b;">${summaryStats.holidayCount} (${summaryStats.holidayPct})</div>
-            <div class="stat-lbl">Holiday</div>
+            <div class="stat-val" style="color: #0284c7;">${summaryStats.shortLeaveCount}</div>
+            <div class="stat-lbl">Short leave (not in %)</div>
           </div>
           <div class="stat-box">
-            <div class="stat-val" style="color: #15803d;">${summaryStats.overallPct}%</div>
+            <div class="stat-val" style="color: #64748b;">${summaryStats.notMarkedCount}</div>
+            <div class="stat-lbl">Not marked (not in %)</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-val" style="color: #15803d;">${formatRate(summaryStats.overallPct)}</div>
             <div class="stat-lbl">Overall Attendance</div>
           </div>
         </div>
@@ -927,7 +850,8 @@ export default function AttendanceReportsTab({ onBack }) {
               ${dayHeadersHtml}
               <th style="width: 26px; text-align: center; padding: 3px 2px; border: 1px solid #cbd5e1; background: #f8fafc; font-size: 9px; font-weight: 700; color: #166534;">P</th>
               <th style="width: 26px; text-align: center; padding: 3px 2px; border: 1px solid #cbd5e1; background: #f8fafc; font-size: 9px; font-weight: 700; color: #dc2626;">A</th>
-              <th style="width: 26px; text-align: center; padding: 3px 2px; border: 1px solid #cbd5e1; background: #f8fafc; font-size: 9px; font-weight: 700; color: #b45309;">L</th>
+              <th style="width: 26px; text-align: center; padding: 3px 2px; border: 1px solid #cbd5e1; background: #f8fafc; font-size: 9px; font-weight: 700; color: #b45309;">LV</th>
+              <th style="width: 26px; text-align: center; padding: 3px 2px; border: 1px solid #cbd5e1; background: #f8fafc; font-size: 9px; font-weight: 700; color: #0284c7;">SL</th>
               <th style="width: 32px; text-align: center; padding: 3px 2px; border: 1px solid #cbd5e1; background: #f8fafc; font-size: 9px; font-weight: 700; color: #0f172a;">%</th>
             </tr>
           </thead>
@@ -1227,7 +1151,7 @@ export default function AttendanceReportsTab({ onBack }) {
       ) : (
         <div className="space-y-5">
           {/* Top 6 Summary Cards (Exact Layout & Visual Style from Image 2) */}
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
+          <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3.5">
             {/* Card 1: Total Students */}
             <Card className="p-4 rounded-xl border border-border/80 shadow-xs bg-card flex items-center gap-3.5">
               <div className="w-10 h-10 rounded-full bg-sky-50 dark:bg-sky-950/40 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
@@ -1300,27 +1224,45 @@ export default function AttendanceReportsTab({ onBack }) {
               </div>
             </Card>
 
-            {/* Card 5: Holiday */}
+            {/* Card 5: Short leave (its own state, not in the %) */}
+            <Card className="p-4 rounded-xl border border-border/80 shadow-xs bg-card flex items-center gap-3.5">
+              <div className="w-10 h-10 rounded-full bg-sky-50 dark:bg-sky-950/40 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+                <MinusCircle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-xs text-muted-foreground font-medium truncate">
+                  Short leave
+                </p>
+                <p className="text-2xl font-bold text-foreground leading-tight mt-0.5">
+                  {summaryStats.shortLeaveCount}
+                </p>
+                <p className="text-[11px] text-muted-foreground truncate mt-0.5">
+                  Not in the %
+                </p>
+              </div>
+            </Card>
+
+            {/* Card 6: Days with no marking (not in the %) */}
             <Card className="p-4 rounded-xl border border-border/80 shadow-xs bg-card flex items-center gap-3.5">
               <div className="w-10 h-10 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 flex items-center justify-center shrink-0">
                 <MinusCircle className="w-5 h-5" />
               </div>
               <div className="min-w-0 flex-1">
                 <p className="text-xs text-muted-foreground font-medium truncate">
-                  Holiday
+                  Not marked
                 </p>
                 <p className="text-2xl font-bold text-foreground leading-tight mt-0.5">
-                  {summaryStats.holidayCount}
+                  {summaryStats.notMarkedCount}
                 </p>
                 <p className="text-[11px] text-muted-foreground truncate mt-0.5">
-                  {summaryStats.holidayPct}
+                  Days, not in the %
                 </p>
               </div>
             </Card>
 
-            {/* Card 6: Overall Attendance Ring */}
+            {/* Card 7: Overall Attendance Ring */}
             <Card className="p-3 rounded-xl border border-border/80 shadow-xs bg-card flex flex-col items-center justify-center text-center">
-              <CircularProgressRing percentage={summaryStats.overallPct} size={64} strokeWidth={6} />
+              <CircularProgressRing percentage={summaryStats.overallPct ?? 0} size={64} strokeWidth={6} />
               <span className="text-[11px] text-muted-foreground font-medium mt-1.5">
                 Overall Attendance
               </span>
@@ -1371,7 +1313,10 @@ export default function AttendanceReportsTab({ onBack }) {
                       A
                     </th>
                     <th className="py-2 px-2 text-center font-bold text-amber-600 dark:text-amber-400 border-r border-border w-12 text-[11px]">
-                      L
+                      LV
+                    </th>
+                    <th className="py-2 px-2 text-center font-bold text-sky-600 dark:text-sky-400 border-r border-border w-12 text-[11px]" title="Short leave (not in the %)">
+                      SL
                     </th>
                     <th className="py-2 px-2 text-center font-bold text-foreground border-r border-border w-14 text-[11px]">
                       %
@@ -1385,14 +1330,14 @@ export default function AttendanceReportsTab({ onBack }) {
                   {isFetchingReport ? (
                     Array.from({ length: 8 }).map((_, i) => (
                       <tr key={`skel-${i}`} className="border-b border-border/70">
-                        <td colSpan={dateList.length + 6} className="p-3">
+                        <td colSpan={dateList.length + 7} className="p-3">
                           <Skeleton className="h-5 w-full" />
                         </td>
                       </tr>
                     ))
                   ) : pagedStudents.length === 0 ? (
                     <tr>
-                      <td colSpan={dateList.length + 6} className="py-12 text-center text-xs text-muted-foreground">
+                      <td colSpan={dateList.length + 7} className="py-12 text-center text-xs text-muted-foreground">
                         {reportData.length === 0
                           ? "No attendance records found for this class and date range."
                           : "No students matching your search query."}
@@ -1401,21 +1346,8 @@ export default function AttendanceReportsTab({ onBack }) {
                   ) : (
                     pagedStudents.map((student) => {
                       const sId = student.id || student._id;
-                      const m = studentMetricsMap.get(sId) || {
-                        totalClasses: 0,
-                        present: 0,
-                        absent: 0,
-                        leave: 0,
-                        holiday: 0,
-                        pct: 0,
-                      };
-
-                      const attMap = {};
-                      const attList = student.attendance || student.subjects?.[0]?.attendance || [];
-                      attList.forEach((a) => {
-                        const k = typeof a.date === "string" ? a.date.slice(0, 10) : toLocalDateKey(new Date(a.date));
-                        attMap[k] = String(a.status || "").toLowerCase();
-                      });
+                      const m = studentMetricsMap.get(sId) || { present: 0, absent: 0, leave: 0, shortLeave: 0, pct: null };
+                      const attMap = entriesByDate(student);
 
                       const studentName = student.name || `${student.fName || ""} ${student.lName || ""}`.trim() || "—";
                       const fatherName = student.fatherName || student.guardianName || "—";
@@ -1442,24 +1374,12 @@ export default function AttendanceReportsTab({ onBack }) {
                           </td>
 
                           {dateList.map((d) => {
-                            const st = attMap[d];
+                            const cell = dayCell(attMap[d]);
                             return (
                               <td key={d} className="py-1 px-1 text-center border-r border-border">
-                                {st === "present" || st === "short_leave" || st === "half_day" || st === "hd" || st === "late" ? (
-                                  <span className="inline-flex items-center justify-center w-[20px] h-[20px] rounded bg-emerald-600 text-white font-bold text-[9px] shadow-2xs">
-                                    P
-                                  </span>
-                                ) : st === "absent" ? (
-                                  <span className="inline-flex items-center justify-center w-[20px] h-[20px] rounded bg-rose-600 text-white font-bold text-[9px] shadow-2xs">
-                                    A
-                                  </span>
-                                ) : st === "leave" ? (
-                                  <span className="inline-flex items-center justify-center w-[20px] h-[20px] rounded bg-amber-500 text-white font-bold text-[9px] shadow-2xs">
-                                    L
-                                  </span>
-                                ) : st === "holiday" ? (
-                                  <span className="inline-flex items-center justify-center w-[20px] h-[20px] rounded bg-slate-500 text-white font-bold text-[8.5px] shadow-2xs">
-                                    H
+                                {cell ? (
+                                  <span className={`inline-flex items-center justify-center w-[20px] h-[20px] rounded ${cell.cls} text-white font-bold text-[8.5px] shadow-2xs`}>
+                                    {cell.code}
                                   </span>
                                 ) : (
                                   <span className="text-muted-foreground/30 font-bold text-[10px]">-</span>
@@ -1477,8 +1397,11 @@ export default function AttendanceReportsTab({ onBack }) {
                           <td className="py-1.5 px-2 text-center font-bold text-amber-600 dark:text-amber-400 font-mono text-[11px] border-r border-border">
                             {m.leave}
                           </td>
+                          <td className="py-1.5 px-2 text-center font-bold text-sky-600 dark:text-sky-400 font-mono text-[11px] border-r border-border">
+                            {m.shortLeave}
+                          </td>
                           <td className="py-1.5 px-2 text-center font-bold text-foreground font-mono text-[11px] border-r border-border">
-                            {m.pct.toFixed(0)}%
+                            {formatRate(m.pct)}
                           </td>
                           <td className="py-1 px-2 text-center">
                             <Button

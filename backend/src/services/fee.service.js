@@ -5062,6 +5062,8 @@ class FeeService {
         const primaryChallan = matchingChallans[0];
 
         const basePayable = Number(inst.basePayable ?? (primaryChallan ? primaryChallan.basePayable : inst.amount) ?? 0);
+        // Heads are only known once a challan is billed (the installment plan stores tuition only)
+        const headsAmount = primaryChallan ? Number(primaryChallan.headsAmount || 0) : null;
         const arrears = Number(primaryChallan ? primaryChallan.arrearsAmount : (inst.arrears || 0));
         const lateFeeFine = Number(primaryChallan ? primaryChallan.lateFeeAmount : (inst.lateFeeRatePerDay || 0));
         const discount = Number(primaryChallan ? primaryChallan.discount : 0);
@@ -5104,6 +5106,7 @@ class FeeService {
           sessionId: inst.sessionId || student.sessionId?._id || student.sessionId,
           sessionName: student.sessionId?.name || '',
           basePayable,
+          headsAmount,
           arrears,
           lateFeeFine,
           discount,
@@ -5135,6 +5138,7 @@ class FeeService {
             sessionId: c.sessionId || student.sessionId?._id || student.sessionId,
             sessionName: student.sessionId?.name || '',
             basePayable: c.basePayable,
+            headsAmount: c.headsAmount,
             arrears: c.arrearsAmount,
             lateFeeFine: c.lateFeeAmount,
             discount: c.discount,
@@ -5157,6 +5161,7 @@ class FeeService {
           sessionId: student.sessionId?._id || student.sessionId,
           sessionName: student.sessionId?.name || '',
           basePayable: unmatchedChallans.reduce((s, c) => s + c.basePayable, 0),
+          headsAmount: unmatchedChallans.reduce((s, c) => s + c.headsAmount, 0),
           arrears: unmatchedChallans.reduce((s, c) => s + c.arrearsAmount, 0),
           lateFeeFine: unmatchedChallans.reduce((s, c) => s + c.lateFeeAmount, 0),
           discount: unmatchedChallans.reduce((s, c) => s + c.discount, 0),

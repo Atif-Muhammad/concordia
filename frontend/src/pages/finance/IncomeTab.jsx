@@ -1,4 +1,6 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useMemo } from "react";
+import { DatePicker } from "@/components/ui/date-picker";
+import { formatLocalDate } from "@/lib/utils";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -65,16 +67,6 @@ const getCurrentMonthRange = () => {
   return getMonthDateRange(month);
 };
 
-const DEFAULT_INCOME_CATEGORIES = [
-  "Tuition Fee",
-  "Extra Challan",
-  "Hostel Challan",
-  "Donation",
-  "Funding",
-  "Revenue",
-  "Investments",
-  "Other Income",
-];
 
 export default function IncomeTab() {
   const { toast } = useToast();
@@ -86,23 +78,12 @@ export default function IncomeTab() {
     queryFn: () => getFinanceCategories("INCOME"),
   });
 
-  const incomeCategoryMap = useMemo(() => {
-    const map = {};
-    DEFAULT_INCOME_CATEGORIES.forEach((cat) => {
-      map[cat] = [];
-    });
-    if (dynamicCategories && dynamicCategories.length > 0) {
-      dynamicCategories.forEach((cat) => {
-        map[cat.name] = cat.subCategories || [];
-      });
-    }
-    return map;
-  }, [dynamicCategories]);
-
-  const incomeCategories = useMemo(
-    () => Object.keys(incomeCategoryMap),
-    [incomeCategoryMap]
+  // Categories come only from Finance Settings
+  const incomeCategoryMap = useMemo(
+    () => Object.fromEntries(dynamicCategories.map((cat) => [cat.name, cat.subCategories || []])),
+    [dynamicCategories]
   );
+  const incomeCategories = useMemo(() => Object.keys(incomeCategoryMap), [incomeCategoryMap]);
 
   const [incomeOpen, setIncomeOpen] = useState(false);
   const [incomeFilterCategory, setIncomeFilterCategory] = useState("all");
@@ -111,8 +92,8 @@ export default function IncomeTab() {
   const [appliedIncomeFilter, setAppliedIncomeFilter] = useState(() => getCurrentMonthRange());
 
   const [incomeFormData, setIncomeFormData] = useState({
-    date: new Date().toISOString().split("T")[0],
-    category: "Donation",
+    date: formatLocalDate(new Date()),
+    category: "",
     subCategory: "",
     description: "",
     amount: 0,
@@ -133,17 +114,6 @@ export default function IncomeTab() {
     (Array.isArray(walletsResponse) ? walletsResponse : [])
   ).filter((w) => w.status === "ACTIVE");
 
-  // Pre-select United Bank Limited (Main Account) as default wallet
-  useEffect(() => {
-    if (activeWallets.length > 0 && !incomeFormData.walletId) {
-      const ubl = activeWallets.find((w) => /United Bank Limited/i.test(w.name)) ||
-                  activeWallets.find((w) => w.type === "BANK") ||
-                  activeWallets[0];
-      if (ubl) {
-        setIncomeFormData((prev) => ({ ...prev, walletId: (ubl.id || ubl._id).toString() }));
-      }
-    }
-  }, [activeWallets, incomeFormData.walletId]);
 
   const { data: incomeData = [], isLoading: incomeLoading } = useQuery({
     queryKey: [
@@ -165,7 +135,6 @@ export default function IncomeTab() {
     mutationFn: createFinanceIncome,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["financeIncome"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboardIncome"] });
       queryClient.invalidateQueries({ queryKey: ["reportsIncome"] });
       queryClient.invalidateQueries({ queryKey: ["financeReportsAnalytics"] });
       queryClient.invalidateQueries({ queryKey: ["wallets"] });
@@ -176,8 +145,8 @@ export default function IncomeTab() {
       toast({ title: "Income added successfully" });
       setIncomeOpen(false);
       setIncomeFormData({
-        date: new Date().toISOString().split("T")[0],
-        category: "Donation",
+        date: formatLocalDate(new Date()),
+        category: "",
         subCategory: "",
         description: "",
         amount: 0,
@@ -193,7 +162,6 @@ export default function IncomeTab() {
     mutationFn: deleteFinanceIncome,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["financeIncome"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboardIncome"] });
       queryClient.invalidateQueries({ queryKey: ["reportsIncome"] });
       queryClient.invalidateQueries({ queryKey: ["financeReportsAnalytics"] });
       queryClient.invalidateQueries({ queryKey: ["wallets"] });
@@ -210,7 +178,7 @@ export default function IncomeTab() {
   });
 
   const handleAddIncome = () => {
-    if (!incomeFormData.description || !incomeFormData.amount) {
+    if (!incomeFormData.category || !incomeFormData.description || !(incomeFormData.amount > 0)) {
       toast({ title: "Please fill required fields", variant: "destructive" });
       return;
     }
@@ -237,20 +205,18 @@ export default function IncomeTab() {
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 sm:gap-4 mt-3">
             <div>
               <Label className="text-xs">From</Label>
-              <Input
-                type="date"
+              <DatePicker
                 className="h-8 text-xs"
                 value={incomeDateFrom}
-                onChange={(e) => setIncomeDateFrom(e.target.value)}
+                onChange={(v) => setIncomeDateFrom(v)}
               />
             </div>
             <div>
               <Label className="text-xs">To</Label>
-              <Input
-                type="date"
+              <DatePicker
                 className="h-8 text-xs"
                 value={incomeDateTo}
-                onChange={(e) => setIncomeDateTo(e.target.value)}
+                onChange={(v) => setIncomeDateTo(v)}
               />
             </div>
             <div className="col-span-2 sm:col-span-1">
@@ -264,7 +230,7 @@ export default function IncomeTab() {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">All Categories</SelectItem>
-                  {incomeCategories.map((cat) => (
+                  {[...new Set([...incomeCategories, ...incomeData.map((i) => i.category).filter(Boolean)])].map((cat) => (
                     <SelectItem key={cat} value={cat}>
                       {cat}
                     </SelectItem>
@@ -414,11 +380,11 @@ export default function IncomeTab() {
           <div className="space-y-4">
             <div>
               <Label>Date</Label>
-              <Input
-                type="date"
+              <DatePicker
                 value={incomeFormData.date}
-                onChange={(e) =>
-                  setIncomeFormData({ ...incomeFormData, date: e.target.value })
+                max={formatLocalDate(new Date())}
+                onChange={(v) =>
+                  setIncomeFormData({ ...incomeFormData, date: v })
                 }
               />
             </div>
@@ -467,7 +433,7 @@ export default function IncomeTab() {
                 }
               >
                 <SelectTrigger>
-                  <SelectValue />
+                  <SelectValue placeholder="Select category" />
                 </SelectTrigger>
                 <SelectContent>
                   {incomeCategories.map((cat) => (

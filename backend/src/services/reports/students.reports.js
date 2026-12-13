@@ -30,6 +30,8 @@ const {
   isStudentActive,
 } = require('../../utils/studentStatus');
 const { buildStudentSearchCondition, escapeRegex } = require('../../utils/studentSearch');
+const { tally } = require('../../utils/attendanceStatus');
+const { loadCalendar } = require('../workingDays');
 const {
   parseMulti,
   toObjectIds,
@@ -650,7 +652,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
   });
 
   const [attendanceRecs, feeChallans, extraChallans, examResults, linkedInquiry] = await Promise.all([
-    Attendance.find({ studentId: student._id, role: { $regex: /^student$/i } })
+    Attendance.find({ studentId: student._id, role: 'STUDENT' })
       .sort({ date: 1 })
       .lean(),
     FeeChallan.find({ studentId: student._id, status: { $ne: 'VOID' } })
@@ -683,53 +685,40 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
 
   const showPrivate = canViewPrivateData(permCtx, 'Students', 'records');
 
-  // Attendance calculation (exclude holidays / unmarked)
-  let presentDays = 0;
-  let absentDays = 0;
-  let leaveDays = 0;
-  const monthMap = new Map();
-
-  for (const a of attendanceRecs) {
-    const st = String(a.status || '').toUpperCase();
-    if (st === 'PRESENT' || st === 'LATE') presentDays += 1;
-    else if (st === 'ABSENT') absentDays += 1;
-    else if (st === 'LEAVE' || st === 'HALF_DAY') leaveDays += 1;
-
-    if (a.date) {
-      const d = new Date(a.date);
-      if (!Number.isNaN(d.getTime())) {
-        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-        const label = d.toLocaleString('en-US', { month: 'short', year: 'numeric' });
-        let m = monthMap.get(key);
-        if (!m) {
-          m = { key, label, workingDays: 0, presents: 0, absents: 0, leaves: 0 };
-          monthMap.set(key, m);
-        }
-        if (st === 'PRESENT' || st === 'LATE') {
-          m.presents += 1;
-          m.workingDays += 1;
-        } else if (st === 'ABSENT') {
-          m.absents += 1;
-          m.workingDays += 1;
-        } else if (st === 'LEAVE' || st === 'HALF_DAY') {
-          m.leaves += 1;
-          m.workingDays += 1;
-        }
-      }
-    }
-  }
+  // Attendance: shared rules (utils/attendanceStatus.js); days the calendar has off are not counted
+  const attDates = attendanceRecs.map(a => String(a.date || '').slice(0, 10)).filter(Boolean).sort();
+  const attCal = attDates.length ? await loadCalendar(attDates[0], attDates[attDates.length - 1]) : null;
+  const countedRecs = attendanceRecs.filter(a => a.date && !attCal.offDay(String(a.date).slice(0, 10), a.classId, a.sectionId));
+  const attTotal = tally(countedRecs);
+  const presentDays = attTotal.present;
+  const absentDays = attTotal.absent;
+  const leaveDays = attTotal.leave;
+  const shortLeaveDays = attTotal.shortLeave;
   const markedDays = presentDays + absentDays + leaveDays;
-  const attPctStr = formatPct(presentDays, markedDays);
-  const latestAttDate = attendanceRecs[attendanceRecs.length - 1]?.date || '';
+  const attPctStr = attTotal.rate === null ? '—' : `${attTotal.rate.toFixed(1)}%`;
+  const latestAttDate = attDates[attDates.length - 1] || '';
 
-  const monthlyAttendance = Array.from(monthMap.entries())
+  const byMonth = new Map();
+  for (const a of countedRecs) {
+    const key = String(a.date).slice(0, 7);
+    if (!byMonth.has(key)) byMonth.set(key, []);
+    byMonth.get(key).push(a);
+  }
+  const monthlyAttendance = [...byMonth.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([, m]) => {
-      const pct = m.workingDays > 0 ? Number(((m.presents / m.workingDays) * 100).toFixed(1)) : 0;
+    .map(([key, recs]) => {
+      const t = tally(recs);
+      const [y, mo] = key.split('-').map(Number);
       return {
-        ...m,
-        attendancePct: pct,
-        pctStr: `${pct.toFixed(1)}%`,
+        key,
+        label: new Date(y, mo - 1, 1).toLocaleString('en-US', { month: 'short', year: 'numeric' }),
+        workingDays: t.present + t.absent + t.leave,
+        presents: t.present,
+        absents: t.absent,
+        leaves: t.leave,
+        shortLeaves: t.shortLeave,
+        attendancePct: t.rate,
+        pctStr: t.rate === null ? '—' : `${t.rate.toFixed(1)}%`,
       };
     });
 
@@ -967,7 +956,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
     {
       id: 'attendance',
       area: 'Attendance',
-      details: `Present: ${presentDays} / ${markedDays} working days • Absent: ${absentDays} • Leave: ${leaveDays}`,
+      details: `Present: ${presentDays} / ${markedDays} working days • Absent: ${absentDays} • Leave: ${leaveDays} • Short leave: ${shortLeaveDays}`,
       statusUpdate: markedDays > 0 ? `${attPctStr} overall${latestAttDate ? ` (Last: ${formatDate(latestAttDate)})` : ''}` : 'No attendance records',
     },
     {
@@ -1048,6 +1037,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
         { key: 'presents', label: 'Presents', align: 'right' },
         { key: 'absents', label: 'Absents', align: 'right' },
         { key: 'leaves', label: 'Leaves', align: 'right' },
+        { key: 'shortLeaves', label: 'Short leaves', align: 'right' },
         { key: 'pctStr', label: 'Attendance %', align: 'right' },
       ],
       rows: monthlyAttendance,
@@ -1057,6 +1047,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
         presents: presentDays,
         absents: absentDays,
         leaves: leaveDays,
+        shortLeaves: shortLeaveDays,
         pctStr: attPctStr,
       },
     });
@@ -1084,7 +1075,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
   }
 
   const alerts = [];
-  if (markedDays > 0 && presentDays / markedDays < 0.75) alerts.push(`low attendance (${attPctStr})`);
+  if (attTotal.rate !== null && attTotal.rate < 75) alerts.push(`low attendance (${attPctStr})`);
   if (feeBalance > 0) alerts.push(`outstanding balance of ${formatRs(feeBalance)}`);
   if (missingDocs.length > 0) alerts.push(`${missingDocs.length} pending document(s)`);
 
@@ -1110,7 +1101,7 @@ async function runStudentProfile360(query = {}, ctxOrUser = null) {
   return {
     selectedFilters,
     kpis: [
-      { label: 'Attendance %', value: markedDays > 0 ? attPctStr : '0.0%' },
+      { label: 'Attendance %', value: attPctStr },
       { label: 'Fee paid (Rs)', value: formatRs(feePaid) },
       { label: 'Fee balance (Rs)', value: formatRs(feeBalance) },
       { label: 'Latest exam %', value: latestExamPct },

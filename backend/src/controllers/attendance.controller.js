@@ -5,7 +5,7 @@ class AttendanceController {
   async fetchStudentAttendance(req, res, next) {
     try {
       const { classId, sectionId, subjectId, date, sessionId } = req.query;
-      const records = await attendanceService.fetchStudentAttendance({ classId, sectionId, subjectId, date, sessionId });
+      const records = await attendanceService.fetchStudentAttendance({ classId, sectionId, subjectId, date, sessionId }, req.teacherScope);
       res.json(records);
     } catch (err) {
       next(err);
@@ -24,7 +24,7 @@ class AttendanceController {
 
   async updateStudentAttendance(req, res, next) {
     try {
-      const result = await attendanceService.updateStudentAttendance(req.body, req.user);
+      const result = await attendanceService.updateStudentAttendance(req.body, req.user, req.teacherScope);
       res.json(result);
     } catch (err) {
       next(err);
@@ -33,9 +33,9 @@ class AttendanceController {
 
   async deleteStudentRecord(req, res, next) {
     try {
-      const { studentId, classId, sectionId, subjectId, date, attendanceId } = req.query;
-      await attendanceService.deleteStudentRecord({ studentId, classId, sectionId, subjectId, date, attendanceId });
-      res.json({ message: 'Attendance record deleted' });
+      const { studentId, classId, date, attendanceId } = req.query;
+      const result = await attendanceService.deleteStudentRecord({ studentId, classId, date, attendanceId }, req.teacherScope);
+      res.json({ message: 'Attendance undone', ...result });
     } catch (err) {
       next(err);
     }
@@ -55,7 +55,7 @@ class AttendanceController {
 
   async createLeave(req, res, next) {
     try {
-      const leave = await attendanceService.createLeave(req.body);
+      const leave = await attendanceService.createLeave(req.body, req.user);
       res.status(201).json(leave);
     } catch (err) {
       next(err);
@@ -65,7 +65,7 @@ class AttendanceController {
   async updateLeave(req, res, next) {
     try {
       const id = req.query.id || req.params.id;
-      const leave = await attendanceService.updateLeave(id, req.body);
+      const leave = await attendanceService.updateLeave(id, req.body, req.user);
       res.json(leave);
     } catch (err) {
       next(err);
@@ -95,8 +95,8 @@ class AttendanceController {
   async deleteSkip(req, res, next) {
     try {
       const id = req.query.id || req.params.id;
-      await attendanceService.deleteSkip(id);
-      res.json({ message: 'Skip deleted' });
+      const result = await attendanceService.deleteSkip(id, req.user);
+      res.json({ message: 'Class holiday removed', warning: result.warning });
     } catch (err) {
       next(err);
     }
@@ -186,8 +186,8 @@ class AttendanceController {
   async deleteHoliday(req, res, next) {
     try {
       const id = req.query.id || req.params.id;
-      await attendanceService.deleteHoliday(id);
-      res.json({ message: 'Holiday deleted' });
+      const result = await attendanceService.deleteHoliday(id, req.user);
+      res.json({ message: 'Holiday removed', warning: result.warning });
     } catch (err) {
       next(err);
     }

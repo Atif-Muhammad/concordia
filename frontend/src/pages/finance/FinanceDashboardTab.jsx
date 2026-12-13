@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from "react";
+import { DatePicker } from "@/components/ui/date-picker";
 import { useQuery } from "@tanstack/react-query";
 import {
   Card,
@@ -58,8 +59,6 @@ import {
   Layers,
 } from "lucide-react";
 import {
-  getFinanceIncomes,
-  getFinanceExpenses,
   getFinanceLedger,
   getWallets,
 } from "../../../config/apis";
@@ -81,6 +80,8 @@ const incomeColors = {
   Revenue: "#f59e0b",
   Investments: "#8b5cf6",
 };
+
+const FALLBACK_COLORS = ["#0ea5e9", "#f97316", "#a855f7", "#14b8a6", "#eab308", "#ec4899", "#64748b", "#84cc16"];
 
 const expenseColors = {
   Bills: "#ef4444",
@@ -157,35 +158,23 @@ export default function FinanceDashboardTab() {
     (Array.isArray(walletsResponse) ? walletsResponse : [])
   ).filter((w) => w.status === "ACTIVE");
 
-  // Fetch income data
-  const { data: dashboardIncomeData = [] } = useQuery({
-    queryKey: [
-      "dashboardIncome",
-      dashboardDateRange.dateFrom,
-      dashboardDateRange.dateTo,
-      dashboardPeriod,
-    ],
+  // All money moved in the period (fees, income, payroll, approved/hostel/inventory expenses), unfiltered for the charts
+  const { data: dashboardFlows } = useQuery({
+    queryKey: ["financeLedger", "dashboard", dashboardDateRange.dateFrom, dashboardDateRange.dateTo],
     queryFn: () =>
-      getFinanceIncomes({
+      getFinanceLedger({
         dateFrom: dashboardDateRange.dateFrom,
         dateTo: dashboardDateRange.dateTo,
       }),
   });
-
-  // Fetch expense data
-  const { data: dashboardExpenseData = [] } = useQuery({
-    queryKey: [
-      "dashboardExpense",
-      dashboardDateRange.dateFrom,
-      dashboardDateRange.dateTo,
-      dashboardPeriod,
-    ],
-    queryFn: () =>
-      getFinanceExpenses({
-        dateFrom: dashboardDateRange.dateFrom,
-        dateTo: dashboardDateRange.dateTo,
-      }),
-  });
+  const dashboardIncomeData = useMemo(
+    () => (dashboardFlows?.ledger || []).filter((e) => e.type === "INCOME"),
+    [dashboardFlows]
+  );
+  const dashboardExpenseData = useMemo(
+    () => (dashboardFlows?.ledger || []).filter((e) => e.type === "EXPENSE"),
+    [dashboardFlows]
+  );
 
   // Fetch combined in-between financial changes ledger
   const { data: ledgerResponse, isLoading: isLedgerLoading } = useQuery({
@@ -210,7 +199,7 @@ export default function FinanceDashboardTab() {
     totalIncome: 0,
     totalExpense: 0,
     netBalance: 0,
-    totalRecords: 0,
+    totalTransactions: 0,
   };
 
   const filteredLedger = useMemo(() => {
@@ -344,6 +333,11 @@ export default function FinanceDashboardTab() {
     dashboardDateRange.dateTo,
   ]);
 
+  // Chart series = the categories actually present (fee/salary groups plus whatever Finance Settings defines)
+  const incomeKeys = useMemo(() => [...new Set(dashboardIncomeData.map((e) => e.category))], [dashboardIncomeData]);
+  const expenseKeys = useMemo(() => [...new Set(dashboardExpenseData.map((e) => e.category))], [dashboardExpenseData]);
+  const colorOf = (key, i, known) => known[key] || FALLBACK_COLORS[i % FALLBACK_COLORS.length];
+
   const stackedChartData = useMemo(() => {
     const getDateKey = (date, period) => {
       const d = new Date(date);
@@ -397,32 +391,11 @@ export default function FinanceDashboardTab() {
       }
     }
 
-    const data = periods.map((p) => ({
-      name: getLabel(p, dashboardPeriod),
-      "Tuition Fee": 0,
-      "Extra Challan": 0,
-      "Hostel Challan": 0,
-      Donation: 0,
-      Funding: 0,
-      Revenue: 0,
-      Investments: 0,
-      Bills: 0,
-      Payroll: 0,
-      Operations: 0,
-      Maintenance: 0,
-      Academic: 0,
-      StudentWelfare: 0,
-      Hostel: 0,
-      Compliance: 0,
-      Miscellaneous: 0,
-      Inventory: 0,
-      Salaries: 0,
-      "Utility Bills": 0,
-      Supplies: 0,
-      Other: 0,
-    }));
+    // Income and expense can share a category name (e.g. "Other"), so series keys carry their side
+    const zeros = Object.fromEntries([...incomeKeys.map((k) => `in:${k}`), ...expenseKeys.map((k) => `out:${k}`)].map((k) => [k, 0]));
+    const data = periods.map((p) => ({ name: getLabel(p, dashboardPeriod), ...zeros }));
 
-    const fillData = (sourceData) => {
+    const fillData = (sourceData, side) => {
       sourceData.forEach((item) => {
         let itemKey;
         try {
@@ -439,18 +412,19 @@ export default function FinanceDashboardTab() {
 
         const periodIndex = periods.indexOf(itemKey);
         if (periodIndex !== -1) {
-          if (data[periodIndex][item.category] !== undefined) {
-            data[periodIndex][item.category] += Number(item.amount);
-          }
+          const key = `${side}:${item.category}`;
+          if (data[periodIndex][key] !== undefined) data[periodIndex][key] += Number(item.amount);
         }
       });
     };
 
-    fillData(dashboardIncomeData);
-    fillData(dashboardExpenseData);
+    fillData(dashboardIncomeData, "in");
+    fillData(dashboardExpenseData, "out");
 
     return data;
   }, [
+    incomeKeys,
+    expenseKeys,
     dashboardIncomeData,
     dashboardExpenseData,
     dashboardPeriod,
@@ -525,20 +499,18 @@ export default function FinanceDashboardTab() {
             <div className="flex flex-wrap items-end gap-2 sm:gap-3 w-full lg:w-auto">
               <div className="flex-1 sm:flex-initial sm:w-36">
                 <Label className="text-[11px] sm:text-xs text-muted-foreground">From Date</Label>
-                <Input
-                  type="date"
+                <DatePicker
                   className="h-7 sm:h-9 text-xs"
-                  value={dashboardDateFrom}
-                  onChange={(e) => setDashboardDateFrom(e.target.value)}
+                  value={dashboardDateFrom || dashboardDateRange.dateFrom}
+                  onChange={(v) => setDashboardDateFrom(v)}
                 />
               </div>
               <div className="flex-1 sm:flex-initial sm:w-36">
                 <Label className="text-[11px] sm:text-xs text-muted-foreground">To Date</Label>
-                <Input
-                  type="date"
+                <DatePicker
                   className="h-7 sm:h-9 text-xs"
-                  value={dashboardDateTo}
-                  onChange={(e) => setDashboardDateTo(e.target.value)}
+                  value={dashboardDateTo || dashboardDateRange.dateTo}
+                  onChange={(v) => setDashboardDateTo(v)}
                 />
               </div>
               <Button
@@ -546,8 +518,8 @@ export default function FinanceDashboardTab() {
                 className="h-7 sm:h-9 text-xs px-2.5 sm:px-4"
                 onClick={() =>
                   setAppliedDashboardFilter({
-                    dateFrom: dashboardDateFrom,
-                    dateTo: dashboardDateTo,
+                    dateFrom: dashboardDateFrom || dashboardDateRange.dateFrom,
+                    dateTo: dashboardDateTo || dashboardDateRange.dateTo,
                   })
                 }
               >
@@ -912,8 +884,8 @@ export default function FinanceDashboardTab() {
                 <YAxis tickFormatter={(value) => value.toLocaleString()} />
                 <RechartsTooltip />
                 <Legend />
-                {Object.keys(incomeColors).map((key) => (
-                  <Bar key={key} dataKey={key} stackId="a" fill={incomeColors[key]} />
+                {incomeKeys.map((key, i) => (
+                  <Bar key={key} dataKey={`in:${key}`} name={key} stackId="a" fill={colorOf(key, i, incomeColors)} />
                 ))}
               </BarChart>
             </ResponsiveContainer>
@@ -932,8 +904,8 @@ export default function FinanceDashboardTab() {
                 <YAxis tickFormatter={(value) => value.toLocaleString()} />
                 <RechartsTooltip />
                 <Legend />
-                {Object.keys(expenseColors).map((key) => (
-                  <Bar key={key} dataKey={key} stackId="a" fill={expenseColors[key]} />
+                {expenseKeys.map((key, i) => (
+                  <Bar key={key} dataKey={`out:${key}`} name={key} stackId="a" fill={colorOf(key, i, expenseColors)} />
                 ))}
               </BarChart>
             </ResponsiveContainer>

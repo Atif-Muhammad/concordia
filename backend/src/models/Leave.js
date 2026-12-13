@@ -11,7 +11,7 @@ const LeaveSchema = new mongoose.Schema({
   days: { type: Number, default: 1 },
   month: { type: String }, // YYYY-MM
   locked: { type: Boolean, default: false },
-  status: { type: String, default: 'PENDING' },
+  status: { type: String, default: 'PENDING' }, // PENDING | APPROVED | REJECTED | CANCELLED (an approval taken back)
   actionAudit: [{
     action: { type: String },
     byName: { type: String },

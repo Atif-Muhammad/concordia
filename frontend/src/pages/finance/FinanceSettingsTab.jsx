@@ -46,6 +46,7 @@ import {
   X,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
+import usePermissions from "@/hooks/usePermissions";
 import {
   getFinanceCategories,
   createFinanceCategory,
@@ -59,6 +60,7 @@ import {
 export const FinanceSettingsTab = () => {
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  const { canCreate, canUpdate, canDelete } = usePermissions("Finance", "settings");
 
   const [activeType, setActiveType] = useState("EXPENSE"); // "EXPENSE" | "INCOME"
   const [searchTerm, setSearchTerm] = useState("");
@@ -95,7 +97,7 @@ export const FinanceSettingsTab = () => {
   const createCategoryMutation = useMutation({
     mutationFn: (data) => createFinanceCategory({ ...data, type: activeType }),
     onSuccess: () => {
-      queryClient.invalidateQueries(["financeCategories"]);
+      queryClient.invalidateQueries({ queryKey: ["financeCategories"] });
       toast({ title: "Success", description: "Category created successfully" });
       setIsCategoryDialogOpen(false);
       setCategoryFormData({ name: "", description: "" });
@@ -113,7 +115,7 @@ export const FinanceSettingsTab = () => {
   const updateCategoryMutation = useMutation({
     mutationFn: ({ id, data }) => updateFinanceCategory(id, data),
     onSuccess: () => {
-      queryClient.invalidateQueries(["financeCategories"]);
+      queryClient.invalidateQueries({ queryKey: ["financeCategories"] });
       toast({ title: "Success", description: "Category updated successfully" });
       setIsCategoryDialogOpen(false);
       setEditingCategory(null);
@@ -132,7 +134,7 @@ export const FinanceSettingsTab = () => {
   const deleteCategoryMutation = useMutation({
     mutationFn: (id) => deleteFinanceCategory(id),
     onSuccess: () => {
-      queryClient.invalidateQueries(["financeCategories"]);
+      queryClient.invalidateQueries({ queryKey: ["financeCategories"] });
       toast({ title: "Success", description: "Category deleted successfully" });
       setCategoryToDelete(null);
     },
@@ -149,7 +151,7 @@ export const FinanceSettingsTab = () => {
   const addSubCategoryMutation = useMutation({
     mutationFn: ({ categoryId, name }) => addFinanceSubCategory(categoryId, name),
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries(["financeCategories"]);
+      queryClient.invalidateQueries({ queryKey: ["financeCategories"] });
       toast({ title: "Success", description: "Sub-category added successfully" });
       setSubCategoryInputs((prev) => ({ ...prev, [variables.categoryId]: "" }));
       setActiveAddSubCatId(null);
@@ -168,7 +170,7 @@ export const FinanceSettingsTab = () => {
     mutationFn: ({ categoryId, oldName, newName }) =>
       updateFinanceSubCategory(categoryId, oldName, newName),
     onSuccess: () => {
-      queryClient.invalidateQueries(["financeCategories"]);
+      queryClient.invalidateQueries({ queryKey: ["financeCategories"] });
       toast({ title: "Success", description: "Sub-category renamed successfully" });
       setEditingSubCategory(null);
     },
@@ -185,7 +187,7 @@ export const FinanceSettingsTab = () => {
   const deleteSubCategoryMutation = useMutation({
     mutationFn: ({ categoryId, subName }) => deleteFinanceSubCategory(categoryId, subName),
     onSuccess: () => {
-      queryClient.invalidateQueries(["financeCategories"]);
+      queryClient.invalidateQueries({ queryKey: ["financeCategories"] });
       toast({ title: "Success", description: "Sub-category deleted successfully" });
       setSubCategoryToDelete(null);
     },
@@ -309,14 +311,16 @@ export const FinanceSettingsTab = () => {
           />
         </div>
 
-        <Button
-          onClick={handleOpenAddCategory}
-          size="sm"
-          className="gap-2 h-9 text-xs sm:text-sm"
-        >
-          <Plus className="w-4 h-4" />
-          Add {activeType === "EXPENSE" ? "Expense" : "Income"} Category
-        </Button>
+        {canCreate && (
+          <Button
+            onClick={handleOpenAddCategory}
+            size="sm"
+            className="gap-2 h-9 text-xs sm:text-sm"
+          >
+            <Plus className="w-4 h-4" />
+            Add {activeType === "EXPENSE" ? "Expense" : "Income"} Category
+          </Button>
+        )}
       </div>
 
       {/* Categories Grid */}
@@ -338,7 +342,7 @@ export const FinanceSettingsTab = () => {
               ? `No categories match "${searchTerm}".`
               : `Create your first ${activeType.toLowerCase()} category to get started.`}
           </p>
-          {!searchTerm && (
+          {!searchTerm && canCreate && (
             <Button onClick={handleOpenAddCategory} size="sm" className="mt-4 gap-2">
               <Plus className="w-4 h-4" /> Add Category
             </Button>
@@ -393,6 +397,7 @@ export const FinanceSettingsTab = () => {
 
                     {/* Category Action Buttons */}
                     <div className="flex items-center gap-1 shrink-0">
+                      {canUpdate && (
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <Button
@@ -406,8 +411,9 @@ export const FinanceSettingsTab = () => {
                         </TooltipTrigger>
                         <TooltipContent>Edit Category</TooltipContent>
                       </Tooltip>
+                      )}
 
-                      {!isDefault && (
+                      {!isDefault && canDelete && (
                         <Tooltip>
                           <TooltipTrigger asChild>
                             <Button
@@ -431,7 +437,7 @@ export const FinanceSettingsTab = () => {
                   <div>
                     <div className="flex items-center justify-between text-xs text-muted-foreground font-medium mb-2">
                       <span>Sub-Categories ({subCount})</span>
-                      {!isAddingSub && (
+                      {!isAddingSub && canCreate && (
                         <Button
                           variant="ghost"
                           size="sm"
@@ -507,7 +513,7 @@ export const FinanceSettingsTab = () => {
                           >
                             <span className="font-normal">{sub}</span>
                             <div className="opacity-0 group-hover:opacity-100 flex items-center transition-opacity ml-1 -mr-1">
-                              <button
+                              {canUpdate && <button
                                 type="button"
                                 className="p-0.5 text-muted-foreground hover:text-foreground hover:bg-background/80 rounded transition-colors"
                                 onClick={() =>
@@ -521,8 +527,8 @@ export const FinanceSettingsTab = () => {
                                 title="Edit sub-category"
                               >
                                 <Pencil className="w-2.5 h-2.5" />
-                              </button>
-                              <button
+                              </button>}
+                              {canDelete && <button
                                 type="button"
                                 className="p-0.5 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded ml-0.5 transition-colors"
                                 onClick={() =>
@@ -535,7 +541,7 @@ export const FinanceSettingsTab = () => {
                                 title="Delete sub-category"
                               >
                                 <Trash2 className="w-2.5 h-2.5" />
-                              </button>
+                              </button>}
                             </div>
                           </div>
                         ))}

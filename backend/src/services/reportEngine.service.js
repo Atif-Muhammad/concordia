@@ -24,6 +24,21 @@ const MODULES = [
   operationsExecutiveReports,
 ];
 
+// Selected-filter chips: reports pass the raw ids of these filters; show the names instead (comma-separated ids too)
+const NAMED_FILTERS = { sessionId: 'AcademicSession', programId: 'Program', classId: 'Class', sectionId: 'Section' };
+const OBJECT_ID = /^[a-f\d]{24}$/i;
+async function nameSelectedFilters(selectedFilters = []) {
+  const models = require('../models');
+  return Promise.all(selectedFilters.map(async (f) => {
+    const modelName = NAMED_FILTERS[f.key];
+    const ids = String(f.value ?? '').split(',').map(s => s.trim()).filter(Boolean);
+    if (!modelName || !ids.length || !ids.every(id => OBJECT_ID.test(id))) return f;
+    const docs = await models[modelName].find({ _id: { $in: ids } }).select('name').lean();
+    const nameById = new Map(docs.map(d => [String(d._id), d.name]));
+    return { ...f, value: ids.map(id => nameById.get(id) || 'Deleted record').join(', ') };
+  }));
+}
+
 const REPORT_CATALOG = MODULES.flatMap(m => m.CATALOG || []);
 const REPORT_DEF_MAP = new Map(REPORT_CATALOG.map(d => [d.key, d]));
 const REPORT_HANDLERS = Object.assign({}, ...MODULES.map(m => m.HANDLERS || {}));
@@ -115,7 +130,7 @@ class ReportEngineService {
       def,
       meta,
       tableTitle: result.tableTitle || null,
-      selectedFilters: result.selectedFilters || [],
+      selectedFilters: await nameSelectedFilters(result.selectedFilters || []),
       kpis: result.kpis || [],
       columns: result.columns || [],
       rows: result.rows || [],
@@ -129,6 +144,7 @@ class ReportEngineService {
       resultCards: result.resultCards,
       cellNotesLabel: result.cellNotesLabel,
       blankSheetKeys: result.blankSheetKeys,
+      groupRowsBy: result.groupRowsBy,
     });
   }
 

@@ -8,8 +8,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   FileBarChart2, History, Loader2, Search, ArrowLeft, ArrowRight,
-  DollarSign, CalendarCheck, BookOpen,
-  BriefcaseBusiness, Wallet, TrendingUp, PhoneCall, AlertCircle, Bed,
+  DollarSign, CalendarCheck,
+  BriefcaseBusiness, Wallet, PhoneCall, AlertCircle, Bed,
   Boxes, Crown, Layers, ChevronRight, X, Sparkles, FolderOpen
 } from "lucide-react";
 import ReportEngineView from "@/components/reports/ReportEngineView";
@@ -80,10 +80,6 @@ const CATEGORY_CONFIGS = {
     icon: CalendarCheck,
     description: "Daily class sheets, monthly registers, absenteeism trends, and student leave summaries.",
   },
-  "Academics": {
-    icon: BookOpen,
-    description: "Department & program directories, subject allocations, and master timetable schedules.",
-  },
   "Staff": {
     icon: BriefcaseBusiness,
     description: "Employee master directory, department allocations, and staff leave tracking.",
@@ -91,10 +87,6 @@ const CATEGORY_CONFIGS = {
   "HR & Payroll": {
     icon: Wallet,
     description: "Monthly salary registers, payment status, staff compensation breakdown, and payroll slips.",
-  },
-  "Finance": {
-    icon: TrendingUp,
-    description: "Income vs expense statements, cash & bank ledgers, fee income reconciliation, and profit & loss.",
   },
   "Front Office": {
     icon: PhoneCall,
@@ -128,10 +120,8 @@ const CATEGORY_CONFIGS = {
 
 const CATEGORY_ORDER = [
   "Attendance",
-  "Academics",
   "Staff",
   "HR & Payroll",
-  "Finance",
   "Front Office",
   "Complaints",
   "Boarding",
@@ -159,15 +149,18 @@ const ReportCentre = () => {
     staleTime: 60_000,
   });
 
-  // Sanitize catalog reports matching business requirements (Admissions, Students, Fee Management and
-  // Examination have their own report pages)
+  // Sanitize catalog reports matching business requirements (Admissions, Students, Fee Management,
+  // Examination, Attendance, Academics and Finance have their own report pages)
   const reports = useMemo(() => {
     return (catalogData?.reports || [])
       .filter(
         (r) =>
+          r.module !== "Finance" &&
+          r.module !== "Academics" &&
           r.module !== "Examination" &&
           r.module !== "Admissions" &&
           r.module !== "Students" &&
+          r.module !== "Attendance" &&
           r.module !== "Fee Management" &&
           r.category !== "Fee Management"
       )

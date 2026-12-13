@@ -2,7 +2,8 @@ const mongoose = require('mongoose');
 
 const HolidaySchema = new mongoose.Schema({
   date: { type: String, required: true }, // YYYY-MM-DD
-  endDate: { type: String }, // YYYY-MM-DD (optional range)
+  endDate: { type: String }, // YYYY-MM-DD, last day of the range (same as date for one day)
+  repeatYearly: { type: Boolean, default: false }, // same month-days every year from the first year on
   title: { type: String, default: 'Holiday' },
   type: { type: String, default: 'National' },
   description: { type: String, default: '' }

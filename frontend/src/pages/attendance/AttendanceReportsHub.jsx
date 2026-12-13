@@ -10,7 +10,8 @@ import {
   Award,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { ReportsModeWrapper } from "@/components/reports/ModuleReportsHub";
+import ReportEngineView from "@/components/reports/ReportEngineView";
+import { ReportBackButton } from "@/components/reports/ReportCardsMenu";
 import { MODULE_REPORT_LISTS } from "@/components/reports/moduleReportConfigs";
 import { Button } from "@/components/ui/button";
 import { hasPermission } from "@/lib/navigation.jsx";
@@ -64,7 +65,21 @@ export default function AttendanceReportsHub({ initialReport = null }) {
     hasPermission(currentUser, "Attendance", "reports", "read")
   );
 
+  // The Attendance report templates (moved here from Report Centre): daily sheet, monthly register, shortage list
+  const canViewTemplateReports = Boolean(
+    currentUser?.role === "SUPER_ADMIN" ||
+    currentUser?.role === "Super Admin" ||
+    currentUser?.permissions?.all === true ||
+    hasPermission(currentUser, "Attendance", "reports", "read")
+  );
+  const templateReports = canViewTemplateReports ? MODULE_REPORT_LISTS.Attendance : [];
+  const cardCount =
+    [canViewClassReports, canViewIndividualReports, canViewMissingAttendance, canViewMostAbsent, canViewRegularStudents].filter(Boolean).length +
+    templateReports.length;
+  const [drillFilters, setDrillFilters] = useState({});
+
   // selectedReport: null (cards hub) | "class" | "individual" | "missing" | "most-absent" | "regular-students"
+  //   | a template report key (attendance-daily-student, attendance-monthly-register, attendance-low-shortage)
   const [selectedReport, setSelectedReport] = useState(
     initialReport === "class" && canViewClassReports ? "class" :
     initialReport === "individual" && canViewIndividualReports ? "individual" :
@@ -94,9 +109,28 @@ export default function AttendanceReportsHub({ initialReport = null }) {
     return <RegularStudentsReportTab onBack={() => setSelectedReport(null)} />;
   }
 
-  // Default View: 3 Report Navigation Cards
+  const activeTemplate = templateReports.find((r) => r.key === selectedReport);
+  if (activeTemplate) {
+    return (
+      <div className="space-y-3">
+        <ReportBackButton label="Back to Attendance Reports" onClick={() => { setSelectedReport(null); setDrillFilters({}); }} />
+        <ReportEngineView
+          key={activeTemplate.key}
+          reportKey={activeTemplate.key}
+          initialFilters={drillFilters}
+          onDrillDown={(targetKey, nextFilters) => {
+            if (templateReports.some((r) => r.key === targetKey)) {
+              setDrillFilters(nextFilters || {});
+              setSelectedReport(targetKey);
+            }
+          }}
+        />
+      </div>
+    );
+  }
+
+  // Default View: report navigation cards
   return (
-    <ReportsModeWrapper reports={MODULE_REPORT_LISTS.Attendance}>
     <div className="space-y-6 max-w-full">
       {/* Top Banner */}
       <div className="relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 sm:p-6 shadow-xs">
@@ -116,7 +150,7 @@ export default function AttendanceReportsHub({ initialReport = null }) {
 
           <div className="flex items-center gap-2 shrink-0">
             <Badge variant="outline" className="font-mono text-xs bg-white dark:bg-card px-3 py-1 border-[#eae8df]">
-              5 Report Modules Available
+              {cardCount} Report{cardCount === 1 ? "" : "s"} Available
             </Badge>
           </div>
         </div>
@@ -312,13 +346,53 @@ export default function AttendanceReportsHub({ initialReport = null }) {
             </div>
           </div>
         )}
+        {/* CARDS 6–8: report templates (daily sheet, monthly register, shortage list) */}
+        {templateReports.map((rep) => {
+          const Icon = rep.icon || FileSpreadsheet;
+          return (
+            <div
+              key={rep.key}
+              onClick={() => setSelectedReport(rep.key)}
+              className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 flex flex-col justify-between shadow-xs hover:border-amber-500/80 transition-all duration-200 cursor-pointer"
+            >
+              <div>
+                <div className="w-11 h-11 rounded-xl bg-[#b45309] flex items-center justify-center text-white shadow-sm shrink-0 mb-4">
+                  <Icon className="w-5 h-5 text-white" strokeWidth={2.2} />
+                </div>
+                <h3 className="font-bold text-base text-[#22211f] dark:text-foreground tracking-tight group-hover:text-amber-700 transition-colors">
+                  {rep.title}
+                </h3>
+                <p className="mt-2 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed">
+                  {rep.description}
+                </p>
+              </div>
+              <div className="mt-6 pt-3 border-t border-[#f0eee6] dark:border-border/60">
+                <Button
+                  variant="outline"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedReport(rep.key);
+                  }}
+                  className="w-full justify-between text-xs font-semibold shadow-xs bg-white hover:bg-amber-50 text-slate-800 border-slate-200"
+                >
+                  <span className="flex items-center gap-2">
+                    <Icon className="w-4 h-4 text-amber-600" />
+                    Open Report
+                  </span>
+                  <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
+                </Button>
+              </div>
+            </div>
+          );
+        })}
       </div>
 
       {!canViewClassReports &&
         !canViewIndividualReports &&
         !canViewMissingAttendance &&
         !canViewMostAbsent &&
-        !canViewRegularStudents && (
+        !canViewRegularStudents &&
+        templateReports.length === 0 && (
           <div className="rounded-2xl border border-dashed border-border p-12 text-center bg-card">
             <AlertCircle className="w-10 h-10 text-muted-foreground/60 mx-auto mb-3" />
             <h3 className="text-base font-bold text-foreground">Access Restricted</h3>
@@ -328,6 +402,5 @@ export default function AttendanceReportsHub({ initialReport = null }) {
           </div>
         )}
     </div>
-    </ReportsModeWrapper>
   );
 }

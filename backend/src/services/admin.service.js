@@ -1,5 +1,5 @@
 const bcrypt = require('bcryptjs');
-const { User, Attendance, Staff } = require('../models');
+const { User } = require('../models');
 
 class AdminService {
   async getAdmins() {
@@ -30,23 +30,6 @@ class AdminService {
 
   async deleteAdmin(adminId) {
     return User.findByIdAndDelete(adminId);
-  }
-
-  async markTeacherAttendance(teacherId, status, date) {
-    const query = {
-      staffId: teacherId,
-      date,
-      role: 'TEACHER'
-    };
-    return Attendance.findOneAndUpdate(
-      query,
-      { ...query, status, markedAt: new Date() },
-      { upsert: true, new: true }
-    );
-  }
-
-  async getTeacherAttendance(date) {
-    return Attendance.find({ role: 'TEACHER', date }).populate('staffId');
   }
 }
 

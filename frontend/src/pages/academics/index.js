@@ -7,3 +7,4 @@ export { default as SubjectClassMappingTab } from "./SubjectClassMappingTab";
 export { default as TeacherClassMappingTab } from "./TeacherClassMappingTab";
 export { default as TimetableTab } from "./TimetableTab";
 export { default as AssignmentsTab } from "./AssignmentsTab";
+export { default as AcademicsReportsTab } from "./AcademicsReportsTab";

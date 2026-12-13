@@ -1,4 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { DatePicker } from "@/components/ui/date-picker";
+import { MonthPicker } from "@/components/ui/month-picker";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -42,6 +44,7 @@ import {
   getAllStaff,
   getFeeHeads,
   getWallets,
+  getFinanceCategories,
   getGradeSchemes,
   searchStudents,
   getStudentExamIds,
@@ -205,6 +208,7 @@ export const OPTIONS_SOURCE_MAP = {
   feeHead: "feeHead",
   wallets: "wallet",
   wallet: "wallet",
+  financeCategories: "financeCategory",
   students: "student",
   student: "student",
   gradeSchemes: "gradeScheme",
@@ -594,6 +598,40 @@ export const ReportEngineView = ({
     return rawPayload;
   }, [reportKey, rawPayload, appliedFilters]);
 
+  // The report's default filter values, shown in the filters (the server applies the same ones when a filter is
+  // empty). "today" / "this-month" / "this-year" are this computer's local date, so the report opens on the real current day.
+  const schemaDefaults = useMemo(() => {
+    const now = new Date();
+    const ymd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const out = {};
+    (payload?.report?.filterSchema || []).forEach((f) => {
+      if (f.defaultValue === undefined || f.defaultValue === null || f.defaultValue === "") return;
+      const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+      const tokens = {
+        today: ymd,
+        "this-month": ymd.slice(0, 7),
+        "this-year": ymd.slice(0, 4),
+        "month-start": `${ymd.slice(0, 7)}-01`,
+        "month-end": `${ymd.slice(0, 7)}-${String(monthEnd).padStart(2, "0")}`,
+      };
+      out[f.key] = tokens[f.defaultValue] ?? f.defaultValue;
+    });
+    return out;
+  }, [payload?.report?.filterSchema]);
+  const defaultsAppliedFor = useRef(null);
+  useEffect(() => {
+    if (!payload?.report?.filterSchema || defaultsAppliedFor.current === reportKey) return;
+    defaultsAppliedFor.current = reportKey;
+    if (Object.keys(schemaDefaults).length === 0) return;
+    const fill = (prev) => {
+      const next = { ...prev };
+      Object.entries(schemaDefaults).forEach(([k, v]) => { if (next[k] === undefined || next[k] === "") next[k] = v; });
+      return next;
+    };
+    setFilters(fill);
+    setAppliedFilters(fill);
+  }, [payload?.report?.filterSchema, schemaDefaults, reportKey]);
+
   const schemaTypes = useMemo(() => {
     const set = new Set();
     (payload?.report?.filterSchema || []).forEach((f) => set.add(resolveFilterKind(f)));
@@ -739,6 +777,12 @@ export const ReportEngineView = ({
     enabled: schemaTypes.has("wallet"),
     staleTime: 5 * 60_000,
   });
+  const { data: financeCategories = [] } = useQuery({
+    queryKey: ["financeCategories", "ALL"],
+    queryFn: () => getFinanceCategories().then((r) => toArray(r)),
+    enabled: schemaTypes.has("financeCategory"),
+    staleTime: 5 * 60_000,
+  });
   const { data: gradeSchemes = [] } = useQuery({
     queryKey: ["ref-grade-schemes"],
     queryFn: () => getGradeSchemes().then((r) => toArray(r, "schemes")),
@@ -837,9 +881,9 @@ export const ReportEngineView = ({
 
   const applyFilters = () => setAppliedFilters({ ...filters });
   const resetFilters = () => {
-    // Back to how the report opened (e.g. the current month for date-range reports)
-    setFilters({ ...initialFilters });
-    setAppliedFilters({ ...initialFilters });
+    // Back to how the report opened (its default filters, e.g. today's date)
+    setFilters({ ...schemaDefaults, ...initialFilters });
+    setAppliedFilters({ ...schemaDefaults, ...initialFilters });
     setLocalSearch("");
   };
 
@@ -1049,6 +1093,12 @@ export const ReportEngineView = ({
       }
       case "wallet":
         return wallets.map((w) => ({ value: getId(w), label: `${w.name} (${w.type})` }));
+      case "financeCategory": {
+        // Module groups the report adds itself, then every category from Finance Settings (income and expense)
+        const groups = ["Tuition & Academic Fees", "Extra Challan Fees", "Hostel / Boarding Fees", "Staff Payroll", "Hostel Expenses", "Inventory Expenses"];
+        const names = [...new Set(financeCategories.map((c) => c.name))].filter((n) => !groups.includes(n)).sort();
+        return [...groups, ...names].map((n) => ({ value: n, label: n }));
+      }
       case "gradeScheme":
         return gradeSchemes.map((gs) => ({
           value: getId(gs),
@@ -1063,24 +1113,10 @@ export const ReportEngineView = ({
     const val = filters[f.key] ?? "";
     const kind = resolveFilterKind(f);
     if (kind === "date") {
-      return (
-        <Input
-          type="date"
-          value={val}
-          onChange={(e) => setFilterValue(f.key, e.target.value)}
-          className="h-9"
-        />
-      );
+      return <DatePicker value={val} onChange={(v) => setFilterValue(f.key, v)} className="h-9" />;
     }
     if (kind === "month") {
-      return (
-        <Input
-          type="month"
-          value={val}
-          onChange={(e) => setFilterValue(f.key, e.target.value)}
-          className="h-9"
-        />
-      );
+      return <MonthPicker value={val} onChange={(v) => setFilterValue(f.key, v)} className="h-9" />;
     }
     if (kind === "number") {
       return (
@@ -2058,8 +2094,13 @@ export const ReportEngineView = ({
                     </TableRow>
                   ) : (
                     filteredAndSortedRows.map((row, idx) => (
+                      <React.Fragment key={row.id || row._id || idx}>
+                      {payload?.groupRowsBy && idx > 0 && row[payload.groupRowsBy] !== filteredAndSortedRows[idx - 1][payload.groupRowsBy] && (
+                        <TableRow className="hover:bg-transparent" aria-hidden="true">
+                          <TableCell colSpan={visibleColumns.length + (reportActions.some((a) => a.scope === "row") ? 1 : 0)} className="h-5 p-0 border-0" />
+                        </TableRow>
+                      )}
                       <TableRow
-                        key={row.id || row._id || idx}
                         onClick={() => handleRowClick(row)}
                         className={`${row._tone === "danger" ? "bg-red-50 dark:bg-red-950/30" : idx % 2 === 1 ? "bg-primary/5" : ""} ${
                           row.childScreen || row.drilldownKey || row.dialog ? "cursor-pointer hover:bg-primary/10 transition-colors" : ""
@@ -2139,6 +2180,7 @@ export const ReportEngineView = ({
                           </TableCell>
                         )}
                       </TableRow>
+                      </React.Fragment>
                     ))
                   )}
                   {payload?.totalsRow && (
@@ -2147,8 +2189,8 @@ export const ReportEngineView = ({
                         <TableCell
                           key={col.key}
                           className={`text-xs py-2 font-bold ${
-                            col.align === "right" ? "text-right" : "text-left"
-                          }`}
+                            (col.totalsAlign || col.align) === "right" ? "text-right" : "text-left"
+                          } ${typeof payload.totalsRow[col.key] === "string" && payload.totalsRow[col.key].includes("\n") ? "whitespace-pre-line leading-snug" : ""}`}
                         >
                           {payload.totalsRow[col.key] ?? ""}
                         </TableCell>

@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const {
   FinanceIncome,
   FinanceExpense,
@@ -7,15 +8,40 @@ const {
   WalletTransaction,
   User,
   Staff,
-  FeeChallan,
-  ExtraChallan,
-  HostelChallan,
   HostelRegistration,
-  FeePaymentReceipt,
-  Payroll,
-  InventoryExpense,
-  HostelExpense,
 } = require('../models');
+const { loadCashFlows, sumFlows, FEE_CATEGORY } = require('./financeFlows');
+const { pktDateString } = require('./fee.payment.service');
+
+const httpError = (status, message) => Object.assign(new Error(message), { status });
+// A flow without its source document, for API responses
+const flowView = ({ doc, payment, ...f }) => f;
+const exactName = (name) => new RegExp(`^${String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+const recordsOf = (type) => (String(type).toUpperCase() === 'INCOME' ? FinanceIncome : FinanceExpense);
+const isApproved = (status) => String(status || '').toUpperCase() === 'APPROVED';
+
+// Validates a manual income / expense and picks only the fields a user may set
+async function cleanEntry(data = {}) {
+  const amount = Number(data.amount);
+  if (!Number.isFinite(amount) || amount <= 0) throw httpError(400, 'Amount must be a number greater than zero.');
+  const today = pktDateString(new Date());
+  const date = String(data.date || today).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) throw httpError(400, 'Date must be a valid date (YYYY-MM-DD).');
+  if (date > today) throw httpError(400, `Date cannot be in the future (${date}).`);
+  const category = String(data.category || '').trim();
+  if (!category) throw httpError(400, 'Category is required.');
+  if (!data.walletId || !mongoose.isValidObjectId(data.walletId)) throw httpError(400, 'Select an account / wallet.');
+  const wallet = await Wallet.findOne({ _id: data.walletId, status: 'ACTIVE' }).lean();
+  if (!wallet) throw httpError(400, 'The selected account / wallet is not active or does not exist.');
+  return {
+    date,
+    category,
+    subCategory: String(data.subCategory || '').trim(),
+    description: String(data.description || '').trim(),
+    amount,
+    wallet,
+  };
+}
 
 const DEFAULT_EXPENSE_CATEGORIES = [
   { name: 'Bills', subCategories: ['Electricity Bill', 'Gas Bill', 'Water Bill', 'Internet Bill', 'Telephone Bill', 'Generator Fuel'] },
@@ -52,9 +78,7 @@ class FinanceService {
 
   async getIncomes({ dateFrom, dateTo, category }) {
     const query = {};
-    if (dateFrom && dateTo) {
-      query.date = { $gte: dateFrom, $lte: dateTo };
-    }
+    if (dateFrom || dateTo) query.date = { ...(dateFrom && { $gte: dateFrom }), ...(dateTo && { $lte: dateTo }) };
     if (category && category !== 'all') {
       query.category = category;
     }
@@ -62,84 +86,61 @@ class FinanceService {
   }
 
   async createIncome(data, userId) {
-    const amount = Number(data.amount || 0);
-    let walletRecord = null;
-    let walletTx = null;
+    const entry = await cleanEntry(data);
+    const user = userId ? await User.findById(userId).select('name role designation').lean() : null;
 
-    let targetWalletId = data.walletId;
-    if (!targetWalletId) {
-      const defaultWallet = await Wallet.findOne({ name: /United Bank Limited/i, status: 'ACTIVE' }) ||
-                            await Wallet.findOne({ type: 'BANK', status: 'ACTIVE' }) ||
-                            await Wallet.findOne({ status: 'ACTIVE' });
-      if (defaultWallet) targetWalletId = defaultWallet._id;
-    }
+    // Credit the wallet atomically ($inc), then record the transaction and the income
+    const wallet = await Wallet.findOneAndUpdate({ _id: entry.wallet._id }, { $inc: { currentBalance: entry.amount } }, { returnDocument: 'after' });
+    const walletTx = await WalletTransaction.create({
+      transactionType: 'DEPOSIT',
+      category: 'OTHER',
+      destinationWallet: wallet._id,
+      amount: entry.amount,
+      date: entry.date,
+      sourceCategory: 'FINANCE_INCOME',
+      sourceModule: 'Finance Income',
+      description: entry.description || `Finance Income: ${entry.category}`,
+      performedBy: userId || null,
+      performedByName: user ? `${user.name} (${user.designation || (user.role === 'TEACHER' ? 'Teacher' : (user.role || 'Staff'))})` : 'System',
+      balanceAfterDestination: wallet.currentBalance,
+    });
 
-    if (targetWalletId) {
-      const wallet = await Wallet.findById(targetWalletId);
-      if (!wallet) throw new Error('Selected Account / Wallet not found');
-
-      // Credit wallet
-      wallet.currentBalance = (Number(wallet.currentBalance) || 0) + amount;
-      await wallet.save();
-      walletRecord = wallet;
-
-      const user = userId ? await User.findById(userId).select('name role') : null;
-      const txDate = data.date || new Date().toISOString().split('T')[0];
-
-      walletTx = await WalletTransaction.create({
-        transactionType: 'DEPOSIT',
-        category: 'OTHER',
-        destinationWallet: wallet._id,
-        amount,
-        date: txDate,
-        sourceCategory: 'FINANCE_INCOME',
-        sourceModule: 'Finance Income',
-        description: data.description || `Finance Income: ${data.category}`,
-        performedBy: userId || null,
-        performedByName: user ? `${user.name} (${user.designation || (user.role === 'TEACHER' ? 'Teacher' : (user.role || 'Staff'))})` : 'System',
-        balanceAfterDestination: wallet.currentBalance,
-      });
-
-      data.walletId = walletRecord._id;
-      data.walletName = walletRecord.name;
-      data.transactionId = walletTx._id;
-    }
-
-    if (userId) {
-      const creator = await User.findById(userId).select('name');
-      data.createdBy = userId;
-      data.createdByName = creator ? creator.name : (data.createdByName || 'System');
-    }
-
-    return FinanceIncome.create(data);
+    return FinanceIncome.create({
+      date: entry.date,
+      category: entry.category,
+      subCategory: entry.subCategory,
+      description: entry.description,
+      amount: entry.amount,
+      walletId: wallet._id,
+      walletName: wallet.name,
+      transactionId: walletTx._id,
+      createdBy: userId || null,
+      createdByName: user?.name || 'System',
+    });
   }
 
   async deleteIncome(id, userId) {
     const income = await FinanceIncome.findById(id);
-    if (!income) return null;
+    if (!income) throw httpError(404, 'Income record not found');
+    if (income.source) throw httpError(400, `This income was recorded automatically by ${income.source} and cannot be deleted here.`);
 
     if (income.walletId) {
-      const wallet = await Wallet.findById(income.walletId);
+      const amount = Number(income.amount || 0);
+      const wallet = await Wallet.findOneAndUpdate({ _id: income.walletId }, { $inc: { currentBalance: -amount } }, { returnDocument: 'after' });
       if (wallet) {
-        const amount = Number(income.amount || 0);
-        wallet.currentBalance = (Number(wallet.currentBalance) || 0) - amount;
-        await wallet.save();
-
-        const user = userId ? await User.findById(userId).select('name role') : null;
-        const userName = user ? `${user.name} (${user.role})` : 'System';
-
+        const user = userId ? await User.findById(userId).select('name role').lean() : null;
         await WalletTransaction.create({
           transactionType: 'DEPOSIT',
-          category: 'DEPOSIT',
+          category: 'OTHER',
           destinationWallet: wallet._id,
           amount: -Math.abs(amount),
-          date: new Date().toISOString().split('T')[0],
+          date: pktDateString(new Date()),
           sourceCategory: 'FINANCE_INCOME_REVERSAL',
           sourceModule: 'Finance Income',
           referenceNo: `REV-INC-${income._id.toString().slice(-6)}`,
           description: `Reversal: Income deleted - ${income.category || 'Income'}${income.description ? ` (${income.description})` : ''} reversed from ${wallet.name}`,
           performedBy: userId || null,
-          performedByName: userName,
+          performedByName: user ? `${user.name} (${user.role})` : 'System',
           balanceAfterDestination: wallet.currentBalance,
           isReversal: true,
         });
@@ -155,12 +156,10 @@ class FinanceService {
 
   async getExpenses({ dateFrom, dateTo, category, subCategory, status }) {
     const query = {};
-    if (dateFrom && dateTo) {
-      query.date = { $gte: dateFrom, $lte: dateTo };
-    }
+    if (dateFrom || dateTo) query.date = { ...(dateFrom && { $gte: dateFrom }), ...(dateTo && { $lte: dateTo }) };
     if (category && category !== 'all') query.category = category;
     if (subCategory && subCategory !== 'all') query.subCategory = subCategory;
-    if (status && status !== 'all') query.status = { $regex: new RegExp(`^${status}$`, 'i') };
+    if (status && status !== 'all') query.status = { $regex: new RegExp(`^${String(status).replace(/[^a-z]/gi, '')}$`, 'i') };
 
     const expenses = await FinanceExpense.find(query)
       .populate('approvedBy', 'name role email')
@@ -223,139 +222,98 @@ class FinanceService {
   }
 
   async createExpense(data, userId, userName = null) {
-    const expenseData = { ...data };
+    const entry = await cleanEntry(data);
+    let creatorName = userName;
+    if (userId && !creatorName) creatorName = (await User.findById(userId).select('name').lean())?.name;
 
-    let targetWalletId = expenseData.walletId;
-    if (!targetWalletId) {
-      const defaultWallet = await Wallet.findOne({ name: /United Bank Limited/i, status: 'ACTIVE' }) ||
-                            await Wallet.findOne({ type: 'BANK', status: 'ACTIVE' }) ||
-                            await Wallet.findOne({ status: 'ACTIVE' });
-      if (defaultWallet) targetWalletId = defaultWallet._id;
-    }
-
-    if (targetWalletId) {
-      const wallet = await Wallet.findById(targetWalletId);
-      if (wallet) {
-        expenseData.walletId = wallet._id;
-        expenseData.walletName = wallet.name;
-      }
-    }
-
-    if (userId) {
-      expenseData.createdBy = userId;
-      let creatorName = userName;
-      if (!creatorName) {
-        const u = await User.findById(userId).select('name');
-        if (u) creatorName = u.name;
-      }
-      expenseData.createdByName = creatorName || '';
-    }
-
-    // Defer wallet deduction and transaction creation until approval!
-    expenseData.transactionId = null;
-    expenseData.status = 'Pending';
-
-    return FinanceExpense.create(expenseData);
+    // The wallet is charged only on approval
+    return FinanceExpense.create({
+      date: entry.date,
+      category: entry.category,
+      subCategory: entry.subCategory,
+      description: entry.description,
+      amount: entry.amount,
+      walletId: entry.wallet._id,
+      walletName: entry.wallet.name,
+      transactionId: null,
+      status: 'Pending',
+      createdBy: userId || null,
+      createdByName: creatorName || '',
+    });
   }
 
   async deleteExpense(id, userId) {
     const expense = await FinanceExpense.findById(id);
-    if (!expense) return null;
+    if (!expense) throw httpError(404, 'Expense record not found');
+    if (expense.source) throw httpError(400, `This expense was recorded automatically by ${expense.source} and cannot be deleted here.`);
 
-    // Only revert deduction if the expense was actually approved and deducted
-    if (String(expense.status || '').toUpperCase() === 'APPROVED' && expense.walletId) {
-      const wallet = await Wallet.findById(expense.walletId);
-      if (wallet) {
-        const amount = Number(expense.amount || 0);
-        wallet.currentBalance = (Number(wallet.currentBalance) || 0) + amount;
-        await wallet.save();
-
-        const user = userId ? await User.findById(userId).select('name role') : null;
-        const userName = user ? `${user.name} (${user.role})` : 'System';
-
-        await WalletTransaction.create({
-          transactionType: 'EXPENSE',
-          category: 'EXPENSE',
-          sourceWallet: wallet._id,
-          amount: -Math.abs(amount),
-          date: new Date().toISOString().split('T')[0],
-          sourceCategory: 'FINANCE_EXPENSE_REVERSAL',
-          sourceModule: 'Finance Expense',
-          referenceNo: `REV-EXP-${expense._id.toString().slice(-6)}`,
-          description: `Reversal: Expense deleted - ${expense.category || 'Expense'}${expense.subCategory ? ` (${expense.subCategory})` : ''} refunded to ${wallet.name}`,
-          performedBy: userId || null,
-          performedByName: userName,
-          balanceAfterSource: wallet.currentBalance,
-          isReversal: true,
-        });
-      }
+    // Only refund if the expense was approved (and so charged)
+    if (isApproved(expense.status) && expense.walletId) {
+      await this.refundExpense(expense, userId, 'deleted');
     }
 
     return FinanceExpense.findByIdAndDelete(id);
   }
 
+  // Puts an approved expense's amount back into its wallet with a reversal transaction
+  async refundExpense(expense, userId, reason) {
+    const amount = Number(expense.amount || 0);
+    const wallet = await Wallet.findOneAndUpdate({ _id: expense.walletId }, { $inc: { currentBalance: amount } }, { returnDocument: 'after' });
+    if (!wallet) return;
+    const user = userId ? await User.findById(userId).select('name role').lean() : null;
+    await WalletTransaction.create({
+      transactionType: 'EXPENSE',
+      category: 'EXPENSE',
+      sourceWallet: wallet._id,
+      amount: -Math.abs(amount),
+      date: pktDateString(new Date()),
+      sourceCategory: 'FINANCE_EXPENSE_REVERSAL',
+      sourceModule: 'Finance Expense',
+      referenceNo: `REV-EXP-${expense._id.toString().slice(-6)}`,
+      description: `Reversal: Expense ${reason} - ${expense.category || 'Expense'}${expense.subCategory ? ` (${expense.subCategory})` : ''} refunded to ${wallet.name}`,
+      performedBy: userId || null,
+      performedByName: user ? `${user.name} (${user.role})` : 'System',
+      balanceAfterSource: wallet.currentBalance,
+      isReversal: true,
+    });
+  }
+
   async approveExpense(id, userId, customWalletId = null, userName = null) {
-    const expense = await FinanceExpense.findById(id);
-    if (!expense) throw new Error('Expense not found');
+    const existing = await FinanceExpense.findById(id).lean();
+    if (!existing) throw httpError(404, 'Expense not found');
+    if (isApproved(existing.status)) return FinanceExpense.findById(id).populate('approvedBy', 'name role email');
 
-    if (String(expense.status || '').toUpperCase() === 'APPROVED') {
-      return expense; // Already approved
-    }
+    const walletId = customWalletId || existing.walletId;
+    const wallet = walletId ? await Wallet.findOne({ _id: walletId, status: 'ACTIVE' }).lean() : null;
+    if (!wallet) throw httpError(400, 'Select an active account / wallet to pay this expense from.');
 
-    let approverName = userName;
-    let approverRole = 'Staff';
-    if (userId) {
-      const u = await User.findById(userId).select('name role');
-      if (u) {
-        approverName = u.name;
-        approverRole = u.role;
-      }
-    }
-    if (!approverName) approverName = 'Administrator';
+    const u = userId ? await User.findById(userId).select('name role').lean() : null;
+    const approverName = u?.name || userName || 'Administrator';
 
-    let targetWalletId = customWalletId || expense.walletId;
-    if (!targetWalletId) {
-      const defaultWallet = await Wallet.findOne({ name: /United Bank Limited/i, status: 'ACTIVE' }) ||
-                            await Wallet.findOne({ type: 'BANK', status: 'ACTIVE' }) ||
-                            await Wallet.findOne({ status: 'ACTIVE' });
-      if (defaultWallet) targetWalletId = defaultWallet._id;
-    }
+    // Claim the approval first, so two clicks cannot charge the wallet twice
+    const expense = await FinanceExpense.findOneAndUpdate(
+      { _id: id, status: { $not: /^approved$/i } },
+      { $set: { status: 'Approved', approvedBy: userId || null, approvedByName: approverName, approvedAt: new Date(), walletId: wallet._id, walletName: wallet.name } },
+      { returnDocument: 'after' }
+    );
+    if (!expense) return FinanceExpense.findById(id).populate('approvedBy', 'name role email');
 
-    if (targetWalletId) {
-      const wallet = await Wallet.findById(targetWalletId);
-      if (!wallet) throw new Error('Selected Account / Wallet not found');
-
-      const amount = Number(expense.amount || 0);
-
-      // Deduct from wallet upon approval (allowed to go negative if amount > currentBalance)
-      wallet.currentBalance = (Number(wallet.currentBalance) || 0) - amount;
-      await wallet.save();
-
-      const txDate = expense.date || new Date().toISOString().split('T')[0];
-
-      const walletTx = await WalletTransaction.create({
-        transactionType: 'EXPENSE',
-        category: 'EXPENSE',
-        sourceWallet: wallet._id,
-        amount,
-        date: txDate,
-        sourceCategory: 'FINANCE_EXPENSE',
-        sourceModule: 'Finance Expense',
-        description: expense.description || `Finance Expense: ${expense.category}${expense.subCategory ? ' - ' + expense.subCategory : ''}`,
-        performedBy: userId || null,
-        performedByName: `${approverName} (${approverRole})`,
-        balanceAfterSource: wallet.currentBalance,
-      });
-
-      expense.walletId = wallet._id;
-      expense.walletName = wallet.name;
-      expense.transactionId = walletTx._id;
-    }
-
-    expense.status = 'Approved';
-    expense.approvedBy = userId || null;
-    expense.approvedByName = approverName;
-    expense.approvedAt = new Date();
+    const amount = Number(expense.amount || 0);
+    const charged = await Wallet.findOneAndUpdate({ _id: wallet._id }, { $inc: { currentBalance: -amount } }, { returnDocument: 'after' });
+    const walletTx = await WalletTransaction.create({
+      transactionType: 'EXPENSE',
+      category: 'EXPENSE',
+      sourceWallet: charged._id,
+      amount,
+      date: expense.date || pktDateString(new Date()),
+      sourceCategory: 'FINANCE_EXPENSE',
+      sourceModule: 'Finance Expense',
+      description: expense.description || `Finance Expense: ${expense.category}${expense.subCategory ? ' - ' + expense.subCategory : ''}`,
+      performedBy: userId || null,
+      performedByName: `${approverName} (${u?.role || 'Staff'})`,
+      balanceAfterSource: charged.currentBalance,
+    });
+    expense.transactionId = walletTx._id;
     await expense.save();
 
     await expense.populate('approvedBy', 'name role email');
@@ -363,52 +321,25 @@ class FinanceService {
   }
 
   async rejectExpense(id, userId, rejectionReason, userName = null) {
-    const expense = await FinanceExpense.findById(id);
-    if (!expense) throw new Error('Expense not found');
+    const existing = await FinanceExpense.findById(id).lean();
+    if (!existing) throw httpError(404, 'Expense not found');
 
     let rejecterName = userName;
-    if (userId && !rejecterName) {
-      const u = await User.findById(userId).select('name role');
-      if (u) rejecterName = u.name;
-    }
-    if (!rejecterName) rejecterName = 'Administrator';
+    if (userId && !rejecterName) rejecterName = (await User.findById(userId).select('name').lean())?.name;
+    rejecterName = rejecterName || 'Administrator';
 
-    // If previously approved and deducted, revert deduction
-    if (String(expense.status || '').toUpperCase() === 'APPROVED' && expense.walletId) {
-      const wallet = await Wallet.findById(expense.walletId);
-      if (wallet) {
-        const amount = Number(expense.amount || 0);
-        wallet.currentBalance = (Number(wallet.currentBalance) || 0) + amount;
-        await wallet.save();
-
-        await WalletTransaction.create({
-          transactionType: 'EXPENSE',
-          category: 'EXPENSE',
-          sourceWallet: wallet._id,
-          amount: -Math.abs(amount),
-          date: new Date().toISOString().split('T')[0],
-          sourceCategory: 'FINANCE_EXPENSE_REVERSAL',
-          sourceModule: 'Finance Expense',
-          referenceNo: `REV-EXP-${expense._id.toString().slice(-6)}`,
-          description: `Reversal: Expense rejected after approval - ${expense.category || 'Expense'}${expense.subCategory ? ` (${expense.subCategory})` : ''} refunded to ${wallet.name}`,
-          performedBy: userId || null,
-          performedByName: rejecterName,
-          balanceAfterSource: wallet.currentBalance,
-          isReversal: true,
-        });
-      }
-      expense.transactionId = null;
+    // Claim the rejection first; refund only if this call moved it from Approved
+    const expense = await FinanceExpense.findOneAndUpdate(
+      { _id: id, status: { $not: /^rejected$/i } },
+      { $set: { status: 'Rejected', rejectedBy: userId || null, rejectedByName: rejecterName, rejectedAt: new Date(), ...(rejectionReason ? { notes: rejectionReason } : {}) } },
+      { returnDocument: 'before' }
+    );
+    if (expense && isApproved(expense.status) && expense.walletId) {
+      await this.refundExpense(expense, userId, 'rejected after approval');
+      await FinanceExpense.updateOne({ _id: id }, { $set: { transactionId: null } });
     }
 
-    expense.status = 'Rejected';
-    expense.rejectedBy = userId || null;
-    expense.rejectedByName = rejecterName;
-    expense.rejectedAt = new Date();
-    if (rejectionReason) expense.notes = rejectionReason;
-    await expense.save();
-
-    await expense.populate('rejectedBy', 'name role email');
-    return expense;
+    return FinanceExpense.findById(id).populate('rejectedBy', 'name role email');
   }
 
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -474,7 +405,7 @@ class FinanceService {
 
     return {
       id: tx._id?.toString() || tx.id,
-      date: tx.date || (tx.createdAt ? new Date(tx.createdAt).toISOString().split('T')[0] : ''),
+      date: tx.date || (tx.createdAt ? pktDateString(tx.createdAt) : ''),
       createdAt: tx.createdAt,
       transactionType: tx.transactionType || 'OTHER',
       category: tx.category || 'OTHER',
@@ -527,8 +458,8 @@ class FinanceService {
       or.push({ date: strCond });
 
       const dateCond = {};
-      if (effectiveDateFrom) dateCond.$gte = new Date(`${effectiveDateFrom}T00:00:00.000Z`);
-      if (effectiveDateTo) dateCond.$lte = new Date(`${effectiveDateTo}T23:59:59.999Z`);
+      if (effectiveDateFrom) dateCond.$gte = new Date(`${effectiveDateFrom}T00:00:00.000+05:00`);
+      if (effectiveDateTo) dateCond.$lte = new Date(`${effectiveDateTo}T23:59:59.999+05:00`);
       or.push({ date: { $in: [null, ''] }, createdAt: dateCond });
 
       periodTxFilter = { $or: or };
@@ -542,7 +473,7 @@ class FinanceService {
       afterDateToFilter = {
         $or: [
           { date: { $gt: String(effectiveDateTo) } },
-          { date: { $in: [null, ''] }, createdAt: { $gt: new Date(`${effectiveDateTo}T23:59:59.999Z`) } },
+          { date: { $in: [null, ''] }, createdAt: { $gt: new Date(`${effectiveDateTo}T23:59:59.999+05:00`) } },
         ],
       };
     }
@@ -554,9 +485,6 @@ class FinanceService {
     let totalCurrentHolding = 0;
     let totalLastClosingHolding = 0;
     const walletsCalculated = [];
-
-    // Check if exact closing has a valid walletsSnapshot
-    const hasValidSnapshot = exactClosing && Array.isArray(exactClosing.walletsSnapshot) && exactClosing.walletsSnapshot.length > 0;
 
     for (const wallet of wallets) {
       const liveBalance = Number(wallet.currentBalance || 0);
@@ -595,16 +523,9 @@ class FinanceService {
       totalInflows += walletInflow;
       totalOutflows += walletOutflow;
 
+      // A day is always shown from the current records (a closed day included), so every table agrees
       let balanceAtPeriodEnd = liveBalance;
-      let snapObj = null;
-      if (hasValidSnapshot) {
-        snapObj = exactClosing.walletsSnapshot.find(
-          s => s.walletId && s.walletId.toString() === wallet._id.toString()
-        );
-        if (snapObj) {
-          balanceAtPeriodEnd = Number(snapObj.balanceAtClosing || 0);
-        }
-      } else if (afterDateToFilter) {
+      if (afterDateToFilter) {
         const afterInTx = await WalletTransaction.find({
           ...afterDateToFilter,
           destinationWallet: wallet._id,
@@ -622,13 +543,7 @@ class FinanceService {
       totalCurrentHolding += balanceAtPeriodEnd;
 
       let balanceBefore = 0;
-      if (hasValidSnapshot) {
-        if (snapObj) {
-          balanceBefore = Number(snapObj.balanceBefore || 0);
-        } else {
-          balanceBefore = balanceAtPeriodEnd - walletInflow + walletOutflow;
-        }
-      } else if (!isFiltered && lastClosing && Array.isArray(lastClosing.walletsSnapshot)) {
+      if (!isFiltered && lastClosing && Array.isArray(lastClosing.walletsSnapshot)) {
         const snap = lastClosing.walletsSnapshot.find(s => s.walletId && s.walletId.toString() === wallet._id.toString());
         if (snap) {
           balanceBefore = Number(snap.balanceAtClosing || 0);
@@ -638,17 +553,12 @@ class FinanceService {
       } else {
         balanceBefore = balanceAtPeriodEnd - walletInflow + walletOutflow;
       }
-      totalLastClosingHolding += balanceBefore;
 
       const netChange = walletInflow - walletOutflow;
+      totalLastClosingHolding += balanceBefore;
 
-      const formattedInflows = (snapObj && Array.isArray(snapObj.inflows) && snapObj.inflows.length > 0)
-        ? snapObj.inflows
-        : inTx.map(tx => this.formatWalletTxDetail(tx, wallet._id, false));
-
-      const formattedOutflows = (snapObj && Array.isArray(snapObj.outflows) && snapObj.outflows.length > 0)
-        ? snapObj.outflows
-        : outTx.map(tx => this.formatWalletTxDetail(tx, wallet._id, true));
+      const formattedInflows = inTx.map(tx => this.formatWalletTxDetail(tx, wallet._id, false));
+      const formattedOutflows = outTx.map(tx => this.formatWalletTxDetail(tx, wallet._id, true));
 
       walletsCalculated.push({
         walletId: wallet._id,
@@ -668,30 +578,20 @@ class FinanceService {
       });
     }
 
-    // Override summary totals if exact closing explicitly defines them
-    const finalInflows = exactClosing && (exactClosing.totalInflows || exactClosing.totalIncome) ? Number(exactClosing.totalInflows || exactClosing.totalIncome) : totalInflows;
-    const finalOutflows = exactClosing && (exactClosing.totalOutflows || exactClosing.totalExpense) ? Number(exactClosing.totalOutflows || exactClosing.totalExpense) : totalOutflows;
-    const finalNetChange = exactClosing && exactClosing.netChange !== undefined ? Number(exactClosing.netChange) : (finalInflows - finalOutflows);
-    const finalHoldings = exactClosing && exactClosing.totalHolding ? Number(exactClosing.totalHolding) : totalCurrentHolding;
-
     // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     // DETAILED CLOSING SECTOR BREAKDOWNS (Fee, Incomes, Payroll, Expenses)
     // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = pktDateString(new Date());
     const queryDateFrom = effectiveDateFrom || todayStr;
     const queryDateTo = effectiveDateTo || todayStr;
-    const startOfDay = new Date(`${queryDateFrom}T00:00:00.000Z`);
-    const endOfDay = new Date(`${queryDateTo}T23:59:59.999Z`);
+    const startOfDay = new Date(`${queryDateFrom}T00:00:00.000+05:00`);
+    const endOfDay = new Date(`${queryDateTo}T23:59:59.999+05:00`);
 
     const defaultWallet = wallets.find(w => w.type === 'CASH') || wallets[0] || null;
     const defaultWalletId = defaultWallet ? String(defaultWallet._id) : null;
     const defaultWalletName = defaultWallet ? defaultWallet.name : 'Cash in Hand';
 
-    // Find any reversal challan numbers so we can ensure deleted/reversed challans never appear
-    const reversalTxs = await WalletTransaction.find({
-      isReversal: true,
-    }).lean().catch(() => []);
-    const reversedChallanNos = new Set(reversalTxs.map(t => t.challanNumber).filter(Boolean));
+    const flows = await loadCashFlows({ from: queryDateFrom, to: queryDateTo, detail: true });
 
     // Load Staff records to correctly resolve staff designations for loggedBy and disbursedBy
     const allStaff = await Staff.find({}, 'name email designation empDepartment specialization isTeaching').lean().catch(() => []);
@@ -760,116 +660,9 @@ class FinanceService {
       return desig ? `${rawName} (${desig})` : rawName;
     };
 
-    // 1. Fee Collections Breakdown (Active, non-reversed payments and settlements)
-    const feeReceipts = await FeePaymentReceipt.find({
-      status: { $ne: 'VOID' }, // reversed payments keep their receipts as VOID
-      $or: [
-        { paidDate: { $gte: startOfDay, $lte: endOfDay } },
-        { paidDate: { $in: [null, ''] }, createdAt: { $gte: startOfDay, $lte: endOfDay } },
-      ],
-    })
-      .populate('challanId')
-      .populate('studentId', 'fName lName firstName lastName fatherOrguardian fatherName guardianName rollNumber rollNo')
-      .populate('walletId', 'name type')
-      .populate('recordedBy', 'name role designation email refId')
-      .lean()
-      .catch((err) => {
-        console.error('Error fetching FeePaymentReceipt for closing:', err);
-        return [];
-      });
-
-    const receiptChallanIds = new Set(
-      feeReceipts
-        .map(r => r.challanId?._id ? String(r.challanId._id) : (r.challanId ? String(r.challanId) : null))
-        .filter(Boolean)
-    );
-
-    const feeChallans = await FeeChallan.find({
-      status: { $in: ['PAID', 'PARTIAL'] },
-      $or: [
-        { paidDate: { $gte: startOfDay, $lte: endOfDay } },
-        { paidDate: { $in: [null, ''] }, updatedAt: { $gte: startOfDay, $lte: endOfDay } },
-      ],
-    })
-      .populate('studentId', 'fName lName firstName lastName fatherOrguardian fatherName guardianName rollNumber rollNo')
-      .populate('receivedBy', 'name role designation email refId')
-      .populate('walletId', 'name type')
-      .lean()
-      .catch(() => []);
-
-    const extraChallans = await ExtraChallan.find({
-      status: { $in: ['PAID', 'PARTIAL'] },
-      $or: [
-        { paidDate: { $gte: startOfDay, $lte: endOfDay } },
-        { paidDate: { $in: [null, ''] }, updatedAt: { $gte: startOfDay, $lte: endOfDay } },
-      ],
-    })
-      .populate('studentId', 'fName lName firstName lastName fatherOrguardian fatherName rollNumber rollNo')
-      .populate('receivedBy', 'name role designation email refId')
-      .populate('walletId', 'name type')
-      .lean()
-      .catch(() => []);
-
-    const hostelChallans = await HostelChallan.find({
-      status: { $in: ['PAID', 'PARTIAL'] },
-      $or: [
-        { paidDate: { $gte: startOfDay, $lte: endOfDay } },
-        { paidAt: { $gte: startOfDay, $lte: endOfDay } },
-        { 'payments.paymentDate': { $gte: startOfDay, $lte: endOfDay } },
-        { paidDate: { $in: [null, ''] }, updatedAt: { $gte: startOfDay, $lte: endOfDay } },
-      ],
-    })
-      .populate({
-        path: 'registrationId',
-        populate: {
-          path: 'studentId',
-          select: 'fName lName firstName lastName fatherOrguardian fatherName guardianName rollNumber rollNo'
-        }
-      })
-      .populate({
-        path: 'hostelRegistrationId',
-        populate: {
-          path: 'studentId',
-          select: 'fName lName firstName lastName fatherOrguardian fatherName guardianName rollNumber rollNo'
-        }
-      })
-      .populate('walletId', 'name type')
-      .lean()
-      .catch(() => []);
-
-    feeChallans.forEach(c => { c._sourceType = 'FeeChallan'; });
-    extraChallans.forEach(c => { c._sourceType = 'ExtraChallan'; });
-    hostelChallans.forEach(c => { c._sourceType = 'HostelChallan'; });
-
+    // 1. Fee Collections Breakdown: non-void cash receipts (reversed payments are voided, settlements carry no cash)
+    const feeReceipts = flows.filter(f => f.group === 'FEE').map(f => f.doc);
     const feeCollectionDetails = [];
-    const seenReceiptIds = new Set();
-    const seenChallans = new Set();
-
-    // Build lookup map for challans across all types
-    const challanMap = new Map();
-    feeChallans.forEach(c => challanMap.set(String(c._id), c));
-    extraChallans.forEach(c => challanMap.set(String(c._id), c));
-    hostelChallans.forEach(c => challanMap.set(String(c._id), c));
-
-    // Gather any unmapped challan IDs from receipts whose challanId was not populated
-    const unmappedChallanIds = [];
-    for (const r of feeReceipts) {
-      const rawChId = r.challanId?._id ? String(r.challanId._id) : (r.challanId ? String(r.challanId) : null);
-      if (rawChId && !challanMap.has(rawChId) && (!r.challanId?.challanNo && !r.challanId?.challanNumber)) {
-        unmappedChallanIds.push(rawChId);
-      }
-    }
-
-    if (unmappedChallanIds.length > 0) {
-      const [fetchedFeeChallans, fetchedExtraChallans, fetchedHostelChallans] = await Promise.all([
-        FeeChallan.find({ _id: { $in: unmappedChallanIds } }).populate('studentId', 'fName lName firstName lastName fatherOrguardian fatherName guardianName rollNumber rollNo').populate('receivedBy', 'name role designation email').lean().catch(() => []),
-        ExtraChallan.find({ _id: { $in: unmappedChallanIds } }).populate('studentId', 'fName lName firstName lastName fatherOrguardian fatherName rollNumber rollNo').populate('receivedBy', 'name role designation email').lean().catch(() => []),
-        HostelChallan.find({ _id: { $in: unmappedChallanIds } }).populate({ path: 'registrationId', populate: { path: 'studentId', select: 'fName lName firstName lastName fatherOrguardian fatherName guardianName rollNumber rollNo' } }).populate({ path: 'hostelRegistrationId', populate: { path: 'studentId', select: 'fName lName firstName lastName fatherOrguardian fatherName guardianName rollNumber rollNo' } }).lean().catch(() => []),
-      ]);
-      fetchedFeeChallans.forEach(c => { c._sourceType = 'FeeChallan'; challanMap.set(String(c._id), c); });
-      fetchedExtraChallans.forEach(c => { c._sourceType = 'ExtraChallan'; challanMap.set(String(c._id), c); });
-      fetchedHostelChallans.forEach(c => { c._sourceType = 'HostelChallan'; challanMap.set(String(c._id), c); });
-    }
 
     // Find any missing hostel registrations for external boarders in receipts
     const missingHostelRegIds = [];
@@ -891,24 +684,10 @@ class FinanceService {
 
     // 1A. Process explicit immutable FeePaymentReceipts
     for (const r of feeReceipts) {
-      const rawChId = r.challanId?._id ? String(r.challanId._id) : (r.challanId ? String(r.challanId) : null);
-      const ch = (r.challanId && (r.challanId.challanNo || r.challanId.challanNumber))
-        ? r.challanId
-        : (rawChId ? challanMap.get(rawChId) : null);
+      const ch = r.challanId && typeof r.challanId === 'object' ? r.challanId : null;
       const cNo = ch?.challanNo || ch?.challanNumber || r.challanNo || r.sourceChallanNo || '';
-      if (cNo && reversedChallanNos.has(cNo)) continue;
-
       const rId = String(r._id);
-      if (seenReceiptIds.has(rId)) continue;
-      seenReceiptIds.add(rId);
-
-      const isAdvance = r.receiptType === 'ADVANCE_SETTLEMENT' || r.paymentMode === 'Advance Credit';
-      const isArrears = r.receiptType === 'ARREARS_SETTLEMENT' || r.paymentMode === 'Arrears Transfer';
-      const actualCashPaid = (isAdvance || isArrears) ? 0 : Math.max(0, Number(r.amountPaid || 0));
-
-      // Non-cash settlements (advance credit application / arrears settlement) carry zero financial inflow on this date.
-      // Closing is strictly for transactions that impact cash ledger flow of money on this date.
-      if (isAdvance || isArrears || actualCashPaid <= 0) continue;
+      const actualCashPaid = Number(r.amountPaid || 0);
 
       const reg = (ch?.registrationId && hostelRegMap.get(String(ch.registrationId))) ||
                   (ch?.hostelRegistrationId && hostelRegMap.get(String(ch.hostelRegistrationId))) ||
@@ -975,126 +754,27 @@ class FinanceService {
       });
     }
 
-    // 1B. Fallback for ExtraChallans, HostelChallans, or legacy FeeChallans without receipts
-    for (const c of [...feeChallans, ...extraChallans, ...hostelChallans]) {
-      const idStr = String(c._id);
-      if (receiptChallanIds.has(idStr)) continue; // Already accounted for by receipt!
-      if (seenChallans.has(idStr)) continue;
-      seenChallans.add(idStr);
-
-      const cNo = c.challanNo || c.challanNumber;
-      if (cNo && reversedChallanNos.has(cNo)) continue;
-
-      const isAdvance = c.paidBy === 'Advance Credit' || c.paymentMode === 'Advance Credit';
-      const rawPaid = Number(c.directPaidAmount ?? c.paidAmount ?? 0);
-      const actualCashPaid = isAdvance ? 0 : Math.max(0, rawPaid - Number(c.advanceApplied || 0));
-
-      if (actualCashPaid <= 0 || isAdvance) continue;
-
-      const isExtra = c._sourceType === 'ExtraChallan';
-      const isHostel = c._sourceType === 'HostelChallan';
-
-      const reg = c.registrationId || c.hostelRegistrationId;
-      const st = c.studentId || reg?.studentId || {};
-      const fName = st.fName || st.firstName || '';
-      const lName = st.lName || st.lastName || '';
-      const stName = `${fName} ${lName}`.trim() || c.studentName || reg?.externalName || 'Student';
-      const father = st.fatherOrguardian || st.fatherName || c.fatherName || reg?.externalGuardianName || '—';
-      const roll = st.rollNumber || st.rollNo || c.rollNumber || c.hostelRegNumber || '—';
-
-      let baseAmount = Number(c.basePayable || c.amount || 0);
-      let headsStr = 'Tuition Fee';
-      let totalHeadsAmount = 0;
-      let lateFee = Number(c.lateFeeAmount || c.lateFeeFine || c.fineAmount || 0);
-      let entryType = 'Tuition Challan';
-
-      if (isExtra) {
-        entryType = 'Extra Challan';
-        headsStr = c.title || c.description || (Array.isArray(c.heads) && c.heads[0]?.name) || 'Extra Fee';
-        baseAmount = Number(c.amount || 0);
-        totalHeadsAmount = baseAmount;
-        lateFee = Number(c.lateFeeFine || 0);
-      } else if (isHostel) {
-        entryType = 'Hostel Challan';
-        headsStr = c.month ? `Hostel Fee (${c.month})` : 'Hostel Fee';
-        baseAmount = Number(c.hostelFee || c.amount || 0);
-        totalHeadsAmount = Array.isArray(c.heads) ? c.heads.reduce((sum, h) => sum + Number(h.amount || 0), 0) : 0;
-        lateFee = Number(c.lateFeeFine || c.fineAmount || 0);
-      } else if (Array.isArray(c.challanHeads) && c.challanHeads.length > 0) {
-        totalHeadsAmount = c.challanHeads.reduce((s, h) => s + Number(h.amount || 0), 0);
-        headsStr = c.challanHeads.map(h => `${h.name || h.headName}: PKR ${Number(h.amount || 0).toLocaleString()}`).join(', ');
-      } else if (c.headsAmount) {
-        totalHeadsAmount = Number(c.headsAmount || 0);
-        headsStr = `PKR ${totalHeadsAmount.toLocaleString()}`;
-      } else if (c.totalAmount && baseAmount) {
-        const diff = Number(c.totalAmount) - baseAmount - lateFee;
-        if (diff > 0) totalHeadsAmount = diff;
-      }
-
-      const totalAmount = Number(c.totalAmount || c.grossAmount || (baseAmount + lateFee + totalHeadsAmount));
-
-      const assignedWalletId = c.walletId ? String(c.walletId) : defaultWalletId;
-      const assignedWalletName = c.walletName || (c.walletId ? wallets.find(w => String(w._id) === String(c.walletId))?.name : defaultWalletName) || 'Cash in Hand';
-
-      feeCollectionDetails.push({
-        id: idStr,
-        challanNo: cNo || '—',
-        studentName: stName,
-        fatherName: father,
-        rollNumber: roll,
-        compositeStudent: `${stName} • Father: ${father} • Roll: ${roll}`,
-        baseAmount,
-        heads: isAdvance ? 'Advance Credit Settlement' : headsStr,
-        headsAmount: totalHeadsAmount,
-        lateFeeFine: lateFee,
-        totalAmount,
-        paidAmount: actualCashPaid,
-        advanceCreditUsed: Number(c.advanceApplied || 0),
-        type: entryType,
-        paymentMode: isAdvance ? 'Advance Credit' : (c.paymentMode || c.paidBy || 'Cash'),
-        walletId: assignedWalletId,
-        walletName: isAdvance ? 'Non-Cash Settlement' : assignedWalletName,
-        loggedBy: formatStaffWithDesignation(c.receivedBy, c.receivedByName || c.paidBy || 'Super Admin'),
-      });
-    }
-
     const totalFeeCollection = feeCollectionDetails.reduce((s, c) => s + c.paidAmount, 0);
 
     // 2. Other Incomes Breakdown
-    const financeIncomes = await FinanceIncome.find({
-      $or: [
-        { date: { $gte: queryDateFrom, $lte: queryDateTo } },
-        { date: { $in: [null, ''] }, createdAt: { $gte: startOfDay, $lte: endOfDay } },
-      ],
-    })
-      .populate('transactionId', 'performedByName')
-      .lean()
-      .catch(() => []);
-
     const otherIncomeDetails = [];
     const seenIncomeIds = new Set();
 
-    for (const inc of financeIncomes) {
-      const amt = Number(inc.amount || 0);
-      if (amt <= 0) continue;
-      const idStr = String(inc._id);
-      seenIncomeIds.add(idStr);
-
-      const assignedWalletId = inc.walletId ? String(inc.walletId) : defaultWalletId;
-      const assignedWalletName = inc.walletName || (inc.walletId ? wallets.find(w => String(w._id) === String(inc.walletId))?.name : defaultWalletName) || 'Cash in Hand';
-
+    for (const f of flows.filter(x => x.group === 'INCOME')) {
+      const inc = f.doc;
+      seenIncomeIds.add(f.id);
       otherIncomeDetails.push({
-        id: idStr,
+        id: f.id,
         title: inc.description || inc.category || 'Other Revenue',
         category: inc.category || 'Revenue',
         subCategory: inc.subCategory || '',
         source: inc.source || 'Direct Receipt',
-        amount: amt,
-        walletId: assignedWalletId,
-        walletName: assignedWalletName,
-        date: inc.date || queryDateFrom,
+        amount: f.amount,
+        walletId: f.walletId || defaultWalletId,
+        walletName: f.walletName || wallets.find(w => String(w._id) === f.walletId)?.name || defaultWalletName,
+        date: f.date,
         remarks: inc.description || inc.remarks || '—',
-        loggedBy: formatStaffWithDesignation(inc.transactionId?.performedByName, inc.source || 'Super Admin'),
+        loggedBy: formatStaffWithDesignation(null, inc.createdByName || inc.source || 'Super Admin'),
       });
     }
 
@@ -1158,155 +838,51 @@ class FinanceService {
     }
     const otherIncomeCategories = Object.values(otherIncomeCategoriesMap);
 
-    // 3. Payroll / Salaries Breakdown
-    const payrollRecords = await Payroll.find({
-      status: { $in: ['PAID', 'partially_paid', 'PARTIALLY_PAID'] },
-      $or: [
-        { paymentDate: { $gte: startOfDay, $lte: endOfDay } },
-        { paymentDate: { $in: [null, ''] }, updatedAt: { $gte: startOfDay, $lte: endOfDay } },
-      ],
-    })
-      .populate('staffId', 'name fatherName staffId designation department')
-      .lean()
-      .catch(() => []);
-
+    // 3. Payroll / Salaries Breakdown: one row per salary payment made in the period
     const payrollDetails = [];
-    const seenPayrolls = new Set();
-
-    for (const p of payrollRecords) {
-      const idKey = String(p._id);
-      seenPayrolls.add(idKey);
-      const paidAmt = Number(p.netSalary || p.paidAmount || p.amount || 0);
-      if (paidAmt <= 0) continue;
-
+    for (const f of flows.filter(x => x.group === 'PAYROLL')) {
+      const p = f.doc;
       const st = p.staffId || {};
       const staffName = st.name || p.staffName || 'Staff Member';
       const fatherName = st.fatherName || '—';
-      const empId = st.staffId || p.staffId || '—';
-      const desig = st.designation || p.designation || 'Staff';
-
-      const assignedWalletId = p.walletId ? String(p.walletId) : defaultWalletId;
-      const assignedWalletName = p.walletName || p.paidBy || (p.walletId ? wallets.find(w => String(w._id) === String(p.walletId))?.name : defaultWalletName) || 'Cash in Hand';
-
+      const empId = st.staffId || '—';
       payrollDetails.push({
-        id: idKey,
+        id: f.id,
         staffName,
         fatherName,
         employeeId: empId,
         compositeStaff: `${staffName} • Father: ${fatherName} • ID: ${empId}`,
-        designation: desig,
-        payable: Number(p.basicSalary || p.baseSalary || p.currentSalary || 0),
+        designation: st.designation || p.designation || 'Staff',
+        payable: Number(p.currentSalary || p.basicSalary || 0), // the month's salary the net pay was worked out from
         deductions: Number(p.totalDeductions || 0),
         allowance: Number(p.totalAllowances || 0),
-        totalAmount: paidAmt,
+        totalAmount: f.amount,
         month: p.month || '',
-        walletId: assignedWalletId,
-        walletName: assignedWalletName,
-        disbursedBy: formatStaffWithDesignation(p.disbursedBy || p.paidBy, p.paidByName || p.disbursedByName || 'Admin'),
+        walletId: f.walletId || defaultWalletId,
+        walletName: f.walletName || wallets.find(w => String(w._id) === f.walletId)?.name || defaultWalletName,
+        disbursedBy: formatStaffWithDesignation(null, f.actorName || 'Admin'),
       });
     }
 
     const totalPayroll = payrollDetails.reduce((s, p) => s + p.totalAmount, 0);
 
-    // 4. Other Expenses Breakdown
-    const financeExpenses = await FinanceExpense.find({
-      status: 'Approved',
-      $or: [
-        { date: { $gte: queryDateFrom, $lte: queryDateTo } },
-        { date: { $in: [null, ''] }, createdAt: { $gte: startOfDay, $lte: endOfDay } },
-      ],
-    }).lean().catch(() => []);
-
-    const inventoryExpenses = await InventoryExpense.find({
-      $or: [
-        { date: { $gte: queryDateFrom, $lte: queryDateTo } },
-        { date: { $in: [null, ''] }, createdAt: { $gte: startOfDay, $lte: endOfDay } },
-      ],
-    }).lean().catch(() => []);
-
-    const hostelExpenses = await HostelExpense.find({
-      $or: [
-        { date: { $gte: queryDateFrom, $lte: queryDateTo } },
-        { date: { $in: [null, ''] }, createdAt: { $gte: startOfDay, $lte: endOfDay } },
-      ],
-    }).lean().catch(() => []);
-
-    const otherExpenseDetails = [];
-    const seenExpenseIds = new Set();
-
-    for (const e of financeExpenses) {
-      const amt = Number(e.amount || 0);
-      if (amt <= 0) continue;
-      const idStr = String(e._id);
-      seenExpenseIds.add(idStr);
-
-      const assignedWalletId = e.walletId ? String(e.walletId) : defaultWalletId;
-      const assignedWalletName = e.walletName || (e.walletId ? wallets.find(w => String(w._id) === String(e.walletId))?.name : defaultWalletName) || 'Cash in Hand';
-
-      otherExpenseDetails.push({
-        id: idStr,
-        title: e.description || e.category,
-        category: e.category || 'Operations',
-        subCategory: e.subCategory || '',
-        voucherNo: e.voucherNo || idStr.slice(-6),
-        vendor: e.vendor || e.source || '—',
-        amount: amt,
-        walletId: assignedWalletId,
-        walletName: assignedWalletName,
+    // 4. Other Expenses Breakdown (approved finance expenses, hostel and inventory spending)
+    const otherExpenseDetails = flows.filter(f => ['EXPENSE', 'HOSTEL', 'INVENTORY'].includes(f.group)).map(f => {
+      const e = f.doc;
+      return {
+        id: f.id,
+        title: f.description || f.category,
+        category: f.category,
+        subCategory: f.subCategory,
+        voucherNo: e.voucherNo || f.id.slice(-6),
+        vendor: e.vendor || e.supplier || e.source || '—',
+        amount: f.amount,
+        walletId: f.walletId || defaultWalletId,
+        walletName: f.walletName || wallets.find(w => String(w._id) === f.walletId)?.name || defaultWalletName,
         remarks: e.description || e.remarks || '—',
-        disbursedBy: formatStaffWithDesignation(null, e.approvedByName || e.createdByName || 'Admin'),
-      });
-    }
-
-    for (const e of inventoryExpenses) {
-      const amt = Number(e.amount || 0);
-      if (amt <= 0) continue;
-      const idStr = String(e._id);
-      if (seenExpenseIds.has(idStr)) continue;
-      seenExpenseIds.add(idStr);
-
-      const assignedWalletId = e.walletId ? String(e.walletId) : defaultWalletId;
-      const assignedWalletName = e.walletName || (e.walletId ? wallets.find(w => String(w._id) === String(e.walletId))?.name : defaultWalletName) || 'Cash in Hand';
-
-      otherExpenseDetails.push({
-        id: idStr,
-        title: e.description || e.itemName || 'Inventory Purchase',
-        category: 'Inventory',
-        subCategory: e.category || '',
-        voucherNo: e.voucherNo || idStr.slice(-6),
-        vendor: e.supplier || '—',
-        amount: amt,
-        walletId: assignedWalletId,
-        walletName: assignedWalletName,
-        remarks: e.description || '—',
-        disbursedBy: formatStaffWithDesignation(null, e.performedByName || 'Admin'),
-      });
-    }
-
-    for (const e of hostelExpenses) {
-      const amt = Number(e.amount || 0);
-      if (amt <= 0) continue;
-      const idStr = String(e._id);
-      if (seenExpenseIds.has(idStr)) continue;
-      seenExpenseIds.add(idStr);
-
-      const assignedWalletId = e.walletId ? String(e.walletId) : defaultWalletId;
-      const assignedWalletName = e.walletName || (e.walletId ? wallets.find(w => String(w._id) === String(e.walletId))?.name : defaultWalletName) || 'Cash in Hand';
-
-      otherExpenseDetails.push({
-        id: idStr,
-        title: e.description || e.title || 'Hostel Expense',
-        category: 'Hostel',
-        subCategory: e.category || '',
-        voucherNo: e.voucherNo || idStr.slice(-6),
-        vendor: e.vendor || '—',
-        amount: amt,
-        walletId: assignedWalletId,
-        walletName: assignedWalletName,
-        remarks: e.description || '—',
-        disbursedBy: formatStaffWithDesignation(null, e.performedByName || 'Admin'),
-      });
-    }
+        disbursedBy: formatStaffWithDesignation(null, e.approvedByName || e.createdByName || e.performedByName || 'Admin'),
+      };
+    });
 
     const totalOtherExpenses = otherExpenseDetails.reduce((s, e) => s + e.amount, 0);
     const calculatedTotalExpense = totalPayroll + totalOtherExpenses;
@@ -1399,7 +975,7 @@ class FinanceService {
         id: exactClosing._id,
         date: exactClosing.date,
         closingDateTime: exactClosing.closingDateTime || exactClosing.createdAt,
-        totalHolding: exactClosing.totalHolding || totalCurrentHolding,
+        totalHolding: totalCurrentHolding,
         totalInflows: calculatedTotalIncome,
         totalOutflows: calculatedTotalExpense,
         netChange: calculatedNetBalance,
@@ -1462,44 +1038,8 @@ class FinanceService {
       .sort({ date: -1, createdAt: -1 })
       .populate('closedBy', 'name role email');
 
-    // Auto-heal checkpoints with 0 inflows/outflows and ensure populated transactions
+    // Closings are stored checkpoints: never recalculated or rewritten here
     for (const closing of closings) {
-      if (
-        closing.date &&
-        ((!closing.totalInflows && !closing.totalOutflows && !closing.totalIncome && !closing.totalExpense) ||
-          (Number(closing.totalInflows || 0) === 0 && Number(closing.totalOutflows || 0) === 0 && Number(closing.netChange || 0) === 0))
-      ) {
-        try {
-          const dash = await this.getClosingDashboard({ date: closing.date, dateFrom: closing.date, dateTo: closing.date });
-          const healedInflows = Number(dash.totalIncome ?? dash.summary?.totalIncome ?? 0);
-          const healedOutflows = Number(dash.totalExpense ?? dash.summary?.totalExpense ?? 0);
-          const healedNet = Number(dash.netBalance ?? dash.summary?.netBalance ?? (healedInflows - healedOutflows));
-
-          if (healedInflows > 0 || healedOutflows > 0) {
-            closing.totalInflows = healedInflows;
-            closing.totalOutflows = healedOutflows;
-            closing.netChange = healedNet;
-            closing.totalIncome = healedInflows;
-            closing.totalExpense = healedOutflows;
-
-            FinanceClosing.updateOne(
-              { _id: closing._id },
-              {
-                $set: {
-                  totalInflows: healedInflows,
-                  totalOutflows: healedOutflows,
-                  netChange: healedNet,
-                  totalIncome: healedInflows,
-                  totalExpense: healedOutflows,
-                },
-              }
-            ).exec().catch(() => {});
-          }
-        } catch {
-          // ignore heal failure
-        }
-      }
-
       // Backwards compatibility: ensure walletsSnapshot has populated inflows and outflows
       if (Array.isArray(closing.walletsSnapshot)) {
         const needsPop = closing.walletsSnapshot.some(
@@ -1542,74 +1082,82 @@ class FinanceService {
   }
 
   async createClosing(data, userId) {
-    const closingDate = data.date || new Date().toISOString().split('T')[0];
-
-    // Disallow closing for the same date twice
-    const existingClosing = await FinanceClosing.findOne({ date: closingDate });
-    if (existingClosing) {
-      const err = new Error(`A closing checkpoint already exists for ${closingDate}. Duplicate closing for the same date is not allowed.`);
-      err.status = 400;
-      throw err;
+    const today = pktDateString(new Date());
+    const closingDate = data.date || today;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(closingDate)) throw httpError(400, 'Closing date must be a valid date (YYYY-MM-DD).');
+    if (closingDate > today) throw httpError(400, `A closing cannot be made for a future date (${closingDate}).`);
+    if (await FinanceClosing.exists({ date: closingDate })) {
+      throw httpError(400, `A closing checkpoint already exists for ${closingDate}. Duplicate closing for the same date is not allowed.`);
     }
 
-    const dashboard = await this.getClosingDashboard({
-      date: closingDate,
-      dateFrom: closingDate,
-      dateTo: closingDate,
-    });
-    const user = userId ? await User.findById(userId).select('name role') : null;
+    const [dashboard, previous, user] = await Promise.all([
+      this.getClosingDashboard({ date: closingDate }),
+      FinanceClosing.findOne({ date: { $lt: closingDate } }).sort({ date: -1, createdAt: -1 }).select('_id closingDateTime createdAt').lean(),
+      userId ? User.findById(userId).select('name role').lean() : null,
+    ]);
 
-    const totalInflows = Number(dashboard.totalIncome ?? dashboard.summary?.totalIncome ?? 0);
-    const totalOutflows = Number(dashboard.totalExpense ?? dashboard.summary?.totalExpense ?? 0);
-    const netChange = Number(dashboard.netBalance ?? dashboard.summary?.netBalance ?? (totalInflows - totalOutflows));
-    const totalHolding = dashboard.wallets && dashboard.wallets.length > 0
-      ? dashboard.wallets.reduce((s, w) => s + Number(w.currentBalance || 0), 0)
-      : Number(dashboard.summary?.totalCurrentHolding || 0);
+    // Wallet figures come from the wallet ledger as of the closing date (not today's live balance);
+    // the income / expense totals come from the shared cash flows of that day
+    const walletsSnapshot = (dashboard.wallets || []).map(w => ({
+      walletId: w.walletId,
+      walletName: w.walletName,
+      walletType: w.walletType,
+      bankName: w.bankName || '',
+      accountNumber: w.accountNumber || '',
+      balanceBefore: Number(w.balanceAtLastClosing || 0),
+      inflowsSinceLastClosing: Number(w.inflowsSinceLastClosing || 0),
+      outflowsSinceLastClosing: Number(w.outflowsSinceLastClosing || 0),
+      netChange: Number(w.netChange || 0),
+      balanceAtClosing: Number(w.currentBalance || 0),
+      inflows: w.inflows || [],
+      outflows: w.outflows || [],
+    }));
 
-    const walletsSnapshot = (dashboard.walletsDateBreakdown || []).map(w => {
-      const fullWallet = (dashboard.wallets || []).find(fw => String(fw.walletId) === String(w.walletId));
-      return {
-        walletId: w.walletId,
-        walletName: w.walletName,
-        walletType: w.walletType,
-        bankName: w.bankName || '',
-        accountNumber: w.accountNumber || '',
-        balanceBefore: fullWallet ? fullWallet.balanceAtLastClosing : (Number(w.currentBalance || 0) - Number(w.dateNetBalance || 0)),
-        inflowsSinceLastClosing: Number(w.dateInflow || 0),
-        outflowsSinceLastClosing: Number(w.dateOutflow || 0),
-        netChange: Number(w.dateNetBalance || 0),
-        balanceAtClosing: Number(w.currentBalance || 0),
-        inflows: fullWallet?.inflows || [],
-        outflows: fullWallet?.outflows || [],
-      };
-    });
-
-    const closingData = {
-      date: closingDate,
-      closingDateTime: new Date(),
-      type: 'HOLDINGS_CHECKPOINT',
-      previousClosingDate: dashboard.lastClosing ? dashboard.lastClosing.closingDateTime : null,
-      previousClosingId: dashboard.lastClosing ? dashboard.lastClosing.id : null,
-      totalHolding,
-      totalInflows,
-      totalOutflows,
-      netChange,
-      walletsSnapshot,
-      closedBy: userId || null,
-      closedByName: user ? `${user.name} (${user.role})` : 'System Admin',
-      remarks: data.remarks || '',
-      totalIncome: totalInflows,
-      totalExpense: totalOutflows,
-    };
-
-    return FinanceClosing.create(closingData);
+    try {
+      return await FinanceClosing.create({
+        date: closingDate,
+        closingDateTime: new Date(),
+        type: 'HOLDINGS_CHECKPOINT',
+        previousClosingDate: previous ? (previous.closingDateTime || previous.createdAt) : null,
+        previousClosingId: previous ? previous._id : null,
+        totalHolding: walletsSnapshot.reduce((s, w) => s + w.balanceAtClosing, 0),
+        totalInflows: dashboard.totalIncome,
+        totalOutflows: dashboard.totalExpense,
+        netChange: dashboard.netBalance,
+        walletsSnapshot,
+        closedBy: userId || null,
+        closedByName: user ? `${user.name} (${user.role})` : 'System Admin',
+        remarks: data.remarks || '',
+        totalIncome: dashboard.totalIncome,
+        totalExpense: dashboard.totalExpense,
+        incomeCount: (dashboard.feeCollectionDetails?.length || 0) + (dashboard.otherIncomeDetails?.length || 0),
+        expenseCount: (dashboard.payrollDetails?.length || 0) + (dashboard.otherExpenseDetails?.length || 0),
+      });
+    } catch (err) {
+      if (err?.code === 11000) throw httpError(400, `A closing checkpoint already exists for ${closingDate}.`);
+      throw err;
+    }
   }
 
-  async updateClosing(id, data) {
-    return FinanceClosing.findByIdAndUpdate(id, data, { new: true });
+  // A closing is an audit record: only its remarks can change
+  async updateClosing(id, data = {}) {
+    const extra = Object.keys(data).filter(k => k !== 'remarks');
+    if (extra.length) throw httpError(400, `Only remarks can be changed on a closing (not ${extra.join(', ')}).`);
+    const closing = await FinanceClosing.findByIdAndUpdate(id, { $set: { remarks: String(data.remarks ?? '') } }, { returnDocument: 'after' });
+    if (!closing) throw httpError(404, 'Closing not found');
+    return closing;
   }
 
+  // Only the latest closing can be deleted (to undo a mistake); older closings are permanent
   async deleteClosing(id) {
+    const [closing, latest] = await Promise.all([
+      FinanceClosing.findById(id).select('date').lean(),
+      FinanceClosing.findOne().sort({ date: -1, createdAt: -1 }).select('_id date').lean(),
+    ]);
+    if (!closing) throw httpError(404, 'Closing not found');
+    if (String(latest._id) !== String(closing._id)) {
+      throw httpError(400, `Only the latest closing (${latest.date}) can be deleted. The closing for ${closing.date} is permanent.`);
+    }
     return FinanceClosing.findByIdAndDelete(id);
   }
 
@@ -1618,100 +1166,56 @@ class FinanceService {
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   async getFinanceLedger({ dateFrom, dateTo, category, walletId, type }) {
-    const incomeQuery = {};
-    const expenseQuery = { status: { $ne: 'Rejected' } };
+    const audit = {
+      FEE: (f) => `Fee receipt ${f.ref}${f.actorName ? ` by ${f.actorName}` : ''}`,
+      INCOME: (f) => (f.doc.source ? `Automated ${f.doc.source}` : 'Direct Income'),
+      PAYROLL: (f) => `Salary payment${f.actorName ? ` by ${f.actorName}` : ''}`,
+      EXPENSE: (f) => `Approved by ${f.doc.approvedByName || 'Administrator'}`,
+      HOSTEL: () => 'Hostel module',
+      INVENTORY: () => 'Inventory module',
+    };
+    const flows = (await loadCashFlows({ from: dateFrom || null, to: dateTo || null })).filter((f) =>
+      (!type || type === 'all' || (type === 'INCOME') === (f.direction === 'IN')) &&
+      (!category || category === 'all' || f.category === category) &&
+      (!walletId || walletId === 'all' || f.walletId === String(walletId)));
 
-    if (dateFrom && dateTo) {
-      incomeQuery.date = { $gte: dateFrom, $lte: dateTo };
-      expenseQuery.date = { $gte: dateFrom, $lte: dateTo };
-    }
-    if (category && category !== 'all') {
-      incomeQuery.category = category;
-      expenseQuery.category = category;
-    }
-    if (walletId && walletId !== 'all') {
-      incomeQuery.walletId = walletId;
-      expenseQuery.walletId = walletId;
-    }
-
-    const [incomes, expenses] = await Promise.all([
-      type === 'EXPENSE' ? [] : FinanceIncome.find(incomeQuery).sort({ date: -1, createdAt: -1 }),
-      type === 'INCOME' ? [] : FinanceExpense.find(expenseQuery).sort({ date: -1, createdAt: -1 }).populate('approvedBy', 'name'),
-    ]);
-
-    const incomeEntries = incomes.map(item => ({
-      id: item._id.toString(),
-      type: 'INCOME',
-      date: item.date,
-      category: item.category,
-      subCategory: '',
-      description: item.description,
-      amount: item.amount,
-      walletId: item.walletId,
-      walletName: item.walletName,
+    const ledger = flows.map((f) => ({
+      id: f.id,
+      type: f.direction === 'IN' ? 'INCOME' : 'EXPENSE',
+      group: f.group,
+      date: f.date,
+      category: f.category,
+      subCategory: f.subCategory,
+      description: f.description,
+      amount: f.amount,
+      walletId: f.walletId,
+      walletName: f.walletName,
       status: 'Completed',
-      auditText: item.source ? `Automated ${item.source}` : 'Direct Income',
-      createdAt: item.createdAt,
-    }));
+      auditText: audit[f.group](f),
+      createdAt: f.doc.createdAt,
+    })).sort((a, b) => b.date.localeCompare(a.date) || new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
 
-    const expenseEntries = expenses.map(item => ({
-      id: item._id.toString(),
-      type: 'EXPENSE',
-      date: item.date,
-      category: item.category,
-      subCategory: item.subCategory || '',
-      description: item.description,
-      amount: item.amount,
-      walletId: item.walletId,
-      walletName: item.walletName,
-      status: item.status || 'Pending',
-      auditText: (() => {
-        const isApproved = String(item.status || '').toUpperCase() === 'APPROVED';
-        const approverName = item.approvedByName || item.approvedBy?.name || (isApproved ? 'Administrator' : '');
-        return approverName ? `Approved by ${approverName}` : (isApproved ? 'Approved' : 'Pending');
-      })(),
-      createdAt: item.createdAt,
-    }));
-
-    const combined = [...incomeEntries, ...expenseEntries].sort((a, b) => {
-      const dateCmp = (b.date || '').localeCompare(a.date || '');
-      if (dateCmp !== 0) return dateCmp;
-      return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
-    });
-
-    const totalIncome = incomes.reduce((s, i) => s + (Number(i.amount) || 0), 0);
-    const totalExpense = expenses.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const incomes = ledger.filter((e) => e.type === 'INCOME');
+    const totalIncome = sumFlows(incomes);
+    const totalExpense = sumFlows(ledger) - totalIncome;
 
     return {
-      ledger: combined,
+      ledger,
       stats: {
         totalIncome,
         totalExpense,
         netBalance: totalIncome - totalExpense,
         incomeCount: incomes.length,
-        expenseCount: expenses.length,
-        totalTransactions: combined.length,
+        expenseCount: ledger.length - incomes.length,
+        totalTransactions: ledger.length,
       },
     };
   }
 
   async getAnalytics({ dateFrom, dateTo }) {
-    const incomeQuery = dateFrom && dateTo ? { date: { $gte: dateFrom, $lte: dateTo } } : {};
-    const expenseQuery = dateFrom && dateTo ? { date: { $gte: dateFrom, $lte: dateTo }, status: { $ne: 'Rejected' } } : { status: { $ne: 'Rejected' } };
-
-    const incomes = await FinanceIncome.find(incomeQuery);
-    const expenses = await FinanceExpense.find(expenseQuery);
-
-    const totalIncome = incomes.reduce((s, i) => s + (i.amount || 0), 0);
-    const totalExpense = expenses.reduce((s, e) => s + (e.amount || 0), 0);
-
-    return {
-      totalIncome,
-      totalExpense,
-      netBalance: totalIncome - totalExpense,
-      incomeCount: incomes.length,
-      expenseCount: expenses.length,
-    };
+    const { stats } = await this.getFinanceLedger({ dateFrom, dateTo });
+    const { totalTransactions, ...rest } = stats;
+    return rest;
   }
 
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1789,9 +1293,10 @@ class FinanceService {
       }
     });
 
-    const resolveStaffKey = (userRef, nameRef) => {
-      if (userRef) {
-        const strId = userRef._id ? userRef._id.toString() : userRef.toString();
+    const resolveStaffKey = (userRef, nameRef, refId) => {
+      for (const ref of [userRef, refId]) {
+        if (!ref) continue;
+        const strId = ref._id ? ref._id.toString() : ref.toString();
         if (idToStaffKey.has(strId)) return idToStaffKey.get(strId);
       }
       if (nameRef) {
@@ -1801,278 +1306,47 @@ class FinanceService {
       return null;
     };
 
-    const hasDateRange = Boolean(dateFrom && dateTo);
-    const startD = dateFrom ? new Date(dateFrom + 'T00:00:00.000Z') : null;
-    const endD = dateTo ? new Date(dateTo + 'T23:59:59.999Z') : null;
+    // Payroll is paid by the institution, not created by a staff member, so it is not attributed here
+    const flows = (await loadCashFlows({ from: dateFrom || null, to: dateTo || null, detail: true }))
+      .filter((f) => f.group !== 'PAYROLL');
+    const bucket = { FEE: 'feeCollections', INCOME: 'customIncome', EXPENSE: 'generalExpense', HOSTEL: 'boardingExpense', INVENTORY: 'inventoryExpense' };
+    const moduleName = { FEE: 'Fee Receipt', INCOME: 'Custom Income', EXPENSE: 'Finance Expense', HOSTEL: 'Hostel Expense', INVENTORY: 'Inventory Expense' };
 
-    const itemized = [];
+    // Entries whose recorder is not a listed staff member / admin go to one "not linked" row, so totals match the records
+    const unlinked = {
+      id: 'unlinked', staffId: '', name: 'Not linked to a staff record', designation: '—', roleType: '—',
+      totalIncome: 0, feeCollections: 0, customIncome: 0, totalExpense: 0, generalExpense: 0, boardingExpense: 0,
+      inventoryExpense: 0, payrollAmount: 0, netContribution: 0, transactionCount: 0,
+    };
 
-    // 1. Inflow: FeeChallan (Paid collections)
-    const feeQuery = { paidAmount: { $gt: 0 } };
-    if (hasDateRange) {
-      feeQuery.$or = [
-        { paidDate: { $gte: startD, $lte: endD } },
-        { paidDate: null, updatedAt: { $gte: startD, $lte: endD } }
-      ];
-    }
-    const feeChallans = await FeeChallan.find(feeQuery)
-      .select('_id challanNo paidAmount directPaidAmount paidDate paidTime paidBy receivedByName receivedBy paymentMode walletName')
-      .lean();
-
-    feeChallans.forEach(c => {
-      const amount = Number(c.directPaidAmount || c.paidAmount || 0);
-      if (amount <= 0) return;
-      const sKey = resolveStaffKey(c.receivedBy, c.receivedByName || c.paidBy);
-      const staff = sKey ? staffMap.get(sKey) : null;
+    const itemized = flows.map((f) => {
+      const isIncome = f.direction === 'IN';
+      const sKey = resolveStaffKey(f.actorId, f.actorName, f.doc?.recordedBy?.refId);
+      const staff = (sKey ? staffMap.get(sKey) : null) || unlinked;
       if (staff) {
-        staff.totalIncome += amount;
-        staff.feeCollections += amount;
-        staff.netContribution += amount;
+        staff[isIncome ? 'totalIncome' : 'totalExpense'] += f.amount;
+        staff[bucket[f.group]] += f.amount;
+        staff.netContribution += isIncome ? f.amount : -f.amount;
         staff.transactionCount += 1;
       }
-      const txDate = c.paidDate ? new Date(c.paidDate).toISOString().split('T')[0] : (c.updatedAt ? new Date(c.updatedAt).toISOString().split('T')[0] : '');
-      itemized.push({
-        id: c._id.toString(),
-        date: txDate,
-        staffId: staff?.id || null,
-        staffName: staff?.name || c.receivedByName || c.paidBy || 'Administrator',
-        type: 'INCOME',
-        category: 'Fee Collection',
-        sourceModule: 'Fee Challan',
-        referenceNo: c.challanNo,
-        description: `Fee Payment Received (Challan #${c.challanNo})`,
-        amount,
-        paymentMode: c.paymentMode || 'Cash',
-        walletName: c.walletName || ''
-      });
-    });
-
-    // Inflow: ExtraChallan (Paid collections)
-    const extraQuery = { paidAmount: { $gt: 0 } };
-    if (hasDateRange) {
-      extraQuery.$or = [
-        { paidDate: { $gte: startD, $lte: endD } },
-        { paidDate: null, updatedAt: { $gte: startD, $lte: endD } }
-      ];
-    }
-    const extraChallans = await ExtraChallan.find(extraQuery)
-      .select('_id challanNo paidAmount paidDate paidBy receivedByName receivedBy paymentMode walletName')
-      .lean();
-
-    extraChallans.forEach(c => {
-      const amount = Number(c.paidAmount || 0);
-      if (amount <= 0) return;
-      const sKey = resolveStaffKey(c.receivedBy, c.receivedByName || c.paidBy);
-      const staff = sKey ? staffMap.get(sKey) : null;
-      if (staff) {
-        staff.totalIncome += amount;
-        staff.feeCollections += amount;
-        staff.netContribution += amount;
-        staff.transactionCount += 1;
-      }
-      const txDate = c.paidDate ? new Date(c.paidDate).toISOString().split('T')[0] : '';
-      itemized.push({
-        id: c._id.toString(),
-        date: txDate,
-        staffId: staff?.id || null,
-        staffName: staff?.name || c.receivedByName || c.paidBy || 'Administrator',
-        type: 'INCOME',
-        category: 'Extra Fee',
-        sourceModule: 'Extra Challan',
-        referenceNo: c.challanNo,
-        description: `Extra Challan Payment (#${c.challanNo})`,
-        amount,
-        paymentMode: c.paymentMode || 'Cash',
-        walletName: c.walletName || ''
-      });
-    });
-
-    // Inflow: HostelChallan (Paid collections)
-    const hostelQuery = { paidAmount: { $gt: 0 } };
-    if (hasDateRange) {
-      hostelQuery.$or = [
-        { paidDate: { $gte: startD, $lte: endD } },
-        { paidAt: { $gte: startD, $lte: endD } }
-      ];
-    }
-    const hostelChallans = await HostelChallan.find(hostelQuery)
-      .select('_id challanNo paidAmount paidDate paidAt paidBy paymentMode walletName')
-      .lean();
-
-    hostelChallans.forEach(c => {
-      const amount = Number(c.paidAmount || 0);
-      if (amount <= 0) return;
-      const sKey = resolveStaffKey(null, c.paidBy);
-      const staff = sKey ? staffMap.get(sKey) : null;
-      if (staff) {
-        staff.totalIncome += amount;
-        staff.feeCollections += amount;
-        staff.netContribution += amount;
-        staff.transactionCount += 1;
-      }
-      const rawDate = c.paidDate || c.paidAt;
-      const txDate = rawDate ? new Date(rawDate).toISOString().split('T')[0] : '';
-      itemized.push({
-        id: c._id.toString(),
-        date: txDate,
-        staffId: staff?.id || null,
-        staffName: staff?.name || c.paidBy || 'Administrator',
-        type: 'INCOME',
-        category: 'Hostel Fee',
-        sourceModule: 'Hostel Challan',
-        referenceNo: c.challanNo,
-        description: `Hostel Fee Payment (#${c.challanNo})`,
-        amount,
-        paymentMode: c.paymentMode || 'Cash',
-        walletName: c.walletName || ''
-      });
-    });
-
-    // Inflow: Custom Income (FinanceIncome)
-    const incQuery = {};
-    if (hasDateRange) {
-      incQuery.date = { $gte: dateFrom, $lte: dateTo };
-    }
-    const incomes = await FinanceIncome.find(incQuery)
-      .populate('createdBy', 'name email')
-      .lean();
-
-    incomes.forEach(i => {
-      const amount = Number(i.amount || 0);
-      if (amount <= 0) return;
-      const sKey = resolveStaffKey(i.createdBy, i.createdByName);
-      const staff = sKey ? staffMap.get(sKey) : null;
-      if (staff) {
-        staff.totalIncome += amount;
-        staff.customIncome += amount;
-        staff.netContribution += amount;
-        staff.transactionCount += 1;
-      }
-      itemized.push({
-        id: i._id.toString(),
-        date: i.date || '',
-        staffId: staff?.id || null,
-        staffName: staff?.name || i.createdByName || i.createdBy?.name || 'Administrator',
-        type: 'INCOME',
-        category: i.category || 'General Income',
-        sourceModule: 'Custom Income',
-        referenceNo: i.id || i._id.toString().slice(-6),
-        description: i.description || `Income: ${i.category}`,
-        amount,
-        paymentMode: 'Bank/Wallet',
-        walletName: i.walletName || ''
-      });
-    });
-
-    // 2. Outflow: FinanceExpense (General Expense)
-    const expQuery = { status: { $ne: 'Rejected' } };
-    if (hasDateRange) {
-      expQuery.date = { $gte: dateFrom, $lte: dateTo };
-    }
-    const expenses = await FinanceExpense.find(expQuery)
-      .populate('createdBy', 'name email')
-      .lean();
-
-    expenses.forEach(e => {
-      const amount = Number(e.amount || 0);
-      if (amount <= 0) return;
-      const sKey = resolveStaffKey(e.createdBy, e.createdByName);
-      const staff = sKey ? staffMap.get(sKey) : null;
-      if (staff) {
-        staff.totalExpense += amount;
-        staff.generalExpense += amount;
-        staff.netContribution -= amount;
-        staff.transactionCount += 1;
-      }
-      itemized.push({
-        id: e._id.toString(),
-        date: e.date || '',
-        staffId: staff?.id || null,
-        staffName: staff?.name || e.createdByName || e.createdBy?.name || 'Administrator',
-        type: 'EXPENSE',
-        category: e.category || 'General Expense',
-        sourceModule: 'Finance Expense',
-        referenceNo: e.id || e._id.toString().slice(-6),
-        description: e.description || `Expense: ${e.category} - ${e.subCategory || ''}`,
-        amount,
-        paymentMode: 'Bank/Wallet',
-        walletName: e.walletName || ''
-      });
-    });
-
-    // Outflow: HostelExpense (Boarding Expense)
-    const hExpQuery = {};
-    if (hasDateRange) {
-      hExpQuery.date = { $gte: dateFrom, $lte: dateTo };
-    }
-    const hostelExpenses = await HostelExpense.find(hExpQuery)
-      .populate('createdBy', 'name email')
-      .lean();
-
-    hostelExpenses.forEach(he => {
-      const amount = Number(he.amount || 0);
-      if (amount <= 0) return;
-      const sKey = resolveStaffKey(he.createdBy, he.createdByName);
-      const staff = sKey ? staffMap.get(sKey) : null;
-      if (staff) {
-        staff.totalExpense += amount;
-        staff.boardingExpense += amount;
-        staff.netContribution -= amount;
-        staff.transactionCount += 1;
-      }
-      itemized.push({
-        id: he._id.toString(),
-        date: he.date || '',
-        staffId: staff?.id || null,
-        staffName: staff?.name || he.createdByName || he.createdBy?.name || 'Administrator',
-        type: 'EXPENSE',
-        category: he.category || 'Boarding Expense',
-        sourceModule: 'Hostel Expense',
-        referenceNo: he.id || he._id.toString().slice(-6),
-        description: he.description || he.title || 'Hostel Expense',
-        amount,
-        paymentMode: 'Bank/Wallet',
-        walletName: he.walletName || ''
-      });
-    });
-
-    // Outflow: InventoryExpense
-    const invExpQuery = {};
-    if (hasDateRange) {
-      invExpQuery.date = { $gte: dateFrom, $lte: dateTo };
-    }
-    const inventoryExpenses = await InventoryExpense.find(invExpQuery)
-      .populate('createdBy', 'name email')
-      .lean();
-
-    inventoryExpenses.forEach(ie => {
-      const amount = Number(ie.amount || 0);
-      if (amount <= 0) return;
-      const sKey = resolveStaffKey(ie.createdBy, ie.createdByName);
-      const staff = sKey ? staffMap.get(sKey) : null;
-      if (staff) {
-        staff.totalExpense += amount;
-        staff.inventoryExpense += amount;
-        staff.netContribution -= amount;
-        staff.transactionCount += 1;
-      }
-      itemized.push({
-        id: ie._id.toString(),
-        date: ie.date || '',
-        staffId: staff?.id || null,
-        staffName: staff?.name || ie.createdByName || ie.createdBy?.name || 'Administrator',
-        type: 'EXPENSE',
-        category: ie.expenseType || 'Inventory Expense',
-        sourceModule: 'Inventory Expense',
-        referenceNo: ie.id || ie._id.toString().slice(-6),
-        description: ie.description || `Inventory ${ie.expenseType || 'Expense'}`,
-        amount,
-        paymentMode: 'Bank/Wallet',
-        walletName: ie.walletName || ''
-      });
+      return {
+        id: f.id,
+        date: f.date,
+        staffId: staff.id,
+        staffName: staff === unlinked ? (f.actorName || 'Not recorded') : staff.name,
+        type: isIncome ? 'INCOME' : 'EXPENSE',
+        category: f.group === 'FEE' ? 'Fee Collection' : f.category,
+        sourceModule: moduleName[f.group],
+        referenceNo: f.ref || f.id.slice(-6),
+        description: f.description || f.category,
+        amount: f.amount,
+        paymentMode: f.doc?.paymentMode || 'Bank/Wallet',
+        walletName: f.walletName,
+      };
     });
 
     let finalStaffBreakdown = Array.from(staffMap.values());
+    if (unlinked.transactionCount) finalStaffBreakdown.push(unlinked);
     if (staffId && staffId !== 'all') {
       finalStaffBreakdown = finalStaffBreakdown.filter(s => s.id === staffId || s.staffId === staffId);
     }
@@ -2096,8 +1370,8 @@ class FinanceService {
         totalIncomeBrought,
         totalExpenseCreated,
         netContribution: totalIncomeBrought - totalExpenseCreated,
-        activeStaffCount: finalStaffBreakdown.filter(s => s.transactionCount > 0).length,
-        totalEligibleStaff: finalStaffBreakdown.length,
+        activeStaffCount: finalStaffBreakdown.filter(s => s !== unlinked && s.transactionCount > 0).length,
+        totalEligibleStaff: finalStaffBreakdown.filter(s => s !== unlinked).length,
       },
       staffBreakdown: finalStaffBreakdown,
       itemizedTransactions: finalItemized,
@@ -2105,92 +1379,52 @@ class FinanceService {
   }
 
   async getProfitLossReport({ dateFrom, dateTo }) {
-    const hasDateRange = Boolean(dateFrom && dateTo);
-    const startD = dateFrom ? new Date(dateFrom + 'T00:00:00.000Z') : null;
-    const endD = dateTo ? new Date(dateTo + 'T23:59:59.999Z') : null;
+    const flows = await loadCashFlows({ from: dateFrom || null, to: dateTo || null });
+    const sum = (pred) => sumFlows(flows, pred);
+    const isIn = (f) => f.direction === 'IN';
 
-    const feeQuery = { paidAmount: { $gt: 0 } };
-    if (hasDateRange) {
-      feeQuery.$or = [
-        { paidDate: { $gte: startD, $lte: endD } },
-        { paidDate: null, updatedAt: { $gte: startD, $lte: endD } }
-      ];
-    }
-    const [feeChallans, extraChallans, hostelChallans, customIncomes] = await Promise.all([
-      FeeChallan.find(feeQuery).select('paidAmount directPaidAmount paidDate updatedAt').lean(),
-      ExtraChallan.find(feeQuery).select('paidAmount paidDate heads updatedAt').lean(),
-      HostelChallan.find({ paidAmount: { $gt: 0 }, ...(hasDateRange ? { $or: [{ paidDate: { $gte: startD, $lte: endD } }, { paidAt: { $gte: startD, $lte: endD } }] } : {}) }).select('paidAmount paidDate paidAt').lean(),
-      FinanceIncome.find(hasDateRange ? { date: { $gte: dateFrom, $lte: dateTo } } : {}).lean(),
-    ]);
+    const regularFeeTotal = sum((f) => f.group === 'FEE' && f.category === FEE_CATEGORY.FeeChallan);
+    const extraFeeTotal = sum((f) => f.group === 'FEE' && f.category === FEE_CATEGORY.ExtraChallan);
+    const hostelFeeTotal = sum((f) => f.group === 'FEE' && f.category === FEE_CATEGORY.HostelChallan);
+    const customIncomeTotal = sum((f) => f.group === 'INCOME');
+    const totalRevenue = sum(isIn);
 
-    const regularFeeTotal = feeChallans.reduce((s, c) => s + Number(c.directPaidAmount || c.paidAmount || 0), 0);
-    const extraFeeTotal = extraChallans.reduce((s, c) => s + Number(c.paidAmount || 0), 0);
-    const hostelFeeTotal = hostelChallans.reduce((s, c) => s + Number(c.paidAmount || 0), 0);
-    const customIncomeTotal = customIncomes.reduce((s, i) => s + Number(i.amount || 0), 0);
-    const totalRevenue = regularFeeTotal + extraFeeTotal + hostelFeeTotal + customIncomeTotal;
-
-    const [financeExpenses, hostelExpenses, inventoryExpenses, payrolls] = await Promise.all([
-      FinanceExpense.find({ status: { $ne: 'Rejected' }, ...(hasDateRange ? { date: { $gte: dateFrom, $lte: dateTo } } : {}) }).lean(),
-      HostelExpense.find(hasDateRange ? { date: { $gte: dateFrom, $lte: dateTo } } : {}).lean(),
-      InventoryExpense.find(hasDateRange ? { date: { $gte: dateFrom, $lte: dateTo } } : {}).lean(),
-      Payroll.find({ paidAmount: { $gt: 0 }, ...(hasDateRange ? { $or: [{ paymentDate: { $gte: startD, $lte: endD } }, { month: { $gte: dateFrom.slice(0, 7), $lte: dateTo.slice(0, 7) } }] } : {}) }).lean()
-    ]);
-
-    const generalExpenseTotal = financeExpenses.reduce((s, e) => s + Number(e.amount || 0), 0);
-    const boardingExpenseTotal = hostelExpenses.reduce((s, e) => s + Number(e.amount || 0), 0);
-    const inventoryExpenseTotal = inventoryExpenses.reduce((s, e) => s + Number(e.amount || 0), 0);
-    const payrollTotal = payrolls.reduce((s, p) => s + Number(p.paidAmount || 0), 0);
-    const totalExpenses = generalExpenseTotal + boardingExpenseTotal + inventoryExpenseTotal + payrollTotal;
+    const generalExpenseTotal = sum((f) => f.group === 'EXPENSE');
+    const boardingExpenseTotal = sum((f) => f.group === 'HOSTEL');
+    const inventoryExpenseTotal = sum((f) => f.group === 'INVENTORY');
+    const payrollTotal = sum((f) => f.group === 'PAYROLL');
+    const totalExpenses = sum((f) => !isIn(f));
 
     const netProfit = totalRevenue - totalExpenses;
     const marginPercentage = totalRevenue > 0 ? Number(((netProfit / totalRevenue) * 100).toFixed(2)) : 0;
+
+    const byCategory = (group) => Array.from(flows.filter((f) => f.group === group).reduce((m, f) => {
+      m.set(f.category, (m.get(f.category) || 0) + f.amount);
+      return m;
+    }, new Map()).entries()).map(([category, amount]) => ({ category, amount }));
 
     const inflowBreakdown = [
       { category: 'Regular Tuition & Academic Fees', amount: regularFeeTotal },
       { category: 'Hostel / Boarding Fees', amount: hostelFeeTotal },
       { category: 'Extra Challan Fees', amount: extraFeeTotal },
-      ...Array.from(customIncomes.reduce((m, i) => {
-        const cat = i.category || 'Other Income';
-        m.set(cat, (m.get(cat) || 0) + Number(i.amount || 0));
-        return m;
-      }, new Map()).entries()).map(([category, amount]) => ({ category, amount }))
-    ].filter(x => x.amount > 0);
+      ...byCategory('INCOME'),
+    ].filter(x => x.amount !== 0);
 
     const outflowBreakdown = [
       { category: 'Staff Payroll & Salaries', amount: payrollTotal },
       { category: 'Boarding & Hostel Operations', amount: boardingExpenseTotal },
       { category: 'Inventory & Supplies', amount: inventoryExpenseTotal },
-      ...Array.from(financeExpenses.reduce((m, e) => {
-        const cat = e.category || 'General Operations';
-        m.set(cat, (m.get(cat) || 0) + Number(e.amount || 0));
-        return m;
-      }, new Map()).entries()).map(([category, amount]) => ({ category, amount }))
-    ].filter(x => x.amount > 0);
+      ...byCategory('EXPENSE'),
+    ].filter(x => x.amount !== 0);
 
     const dateMap = new Map();
-    const addToTrend = (dStr, rev, exp) => {
-      if (!dStr) return;
-      const d = dStr.slice(0, 10);
-      if (!dateMap.has(d)) dateMap.set(d, { date: d, revenue: 0, expense: 0, net: 0 });
-      const row = dateMap.get(d);
-      row.revenue += rev;
-      row.expense += exp;
+    for (const f of flows) {
+      if (!dateMap.has(f.date)) dateMap.set(f.date, { date: f.date, revenue: 0, expense: 0, net: 0 });
+      const row = dateMap.get(f.date);
+      if (isIn(f)) row.revenue += f.amount;
+      else row.expense += f.amount;
       row.net = row.revenue - row.expense;
-    };
-
-    feeChallans.forEach(c => addToTrend(c.paidDate ? new Date(c.paidDate).toISOString().split('T')[0] : '', Number(c.directPaidAmount || c.paidAmount || 0), 0));
-    extraChallans.forEach(c => addToTrend(c.paidDate ? new Date(c.paidDate).toISOString().split('T')[0] : '', Number(c.paidAmount || 0), 0));
-    hostelChallans.forEach(c => addToTrend(c.paidDate ? new Date(c.paidDate).toISOString().split('T')[0] : '', Number(c.paidAmount || 0), 0));
-    customIncomes.forEach(i => addToTrend(i.date, Number(i.amount || 0), 0));
-
-    financeExpenses.forEach(e => addToTrend(e.date, 0, Number(e.amount || 0)));
-    hostelExpenses.forEach(e => addToTrend(e.date, 0, Number(e.amount || 0)));
-    inventoryExpenses.forEach(e => addToTrend(e.date, 0, Number(e.amount || 0)));
-    payrolls.forEach(p => {
-      const pDate = p.paymentDate ? new Date(p.paymentDate).toISOString().split('T')[0] : (p.month ? `${p.month}-01` : '');
-      addToTrend(pDate, 0, Number(p.paidAmount || 0));
-    });
-
+    }
     const timeseries = Array.from(dateMap.values()).sort((a, b) => a.date.localeCompare(b.date));
 
     return {
@@ -2222,26 +1456,12 @@ class FinanceService {
   }
 
   async getAnnualProfitLossReport({ startYear, endYear, selectedYear }) {
-    const curYear = new Date().getFullYear();
+    const curYear = Number(pktDateString(new Date()).slice(0, 4));
     const sYr = parseInt(startYear) || (curYear - 3);
     const eYr = parseInt(endYear) || curYear;
     const targetYear = parseInt(selectedYear) || curYear;
 
-    const startRange = `${sYr}-01-01`;
-    const endRange = `${eYr}-12-31`;
-    const startD = new Date(startRange + 'T00:00:00.000Z');
-    const endD = new Date(endRange + 'T23:59:59.999Z');
-
-    const [feeChallans, extraChallans, hostelChallans, customIncomes, financeExpenses, hostelExpenses, inventoryExpenses, payrolls] = await Promise.all([
-      FeeChallan.find({ paidAmount: { $gt: 0 }, $or: [{ paidDate: { $gte: startD, $lte: endD } }, { paidDate: null, updatedAt: { $gte: startD, $lte: endD } }] }).select('paidAmount directPaidAmount paidDate updatedAt').lean(),
-      ExtraChallan.find({ paidAmount: { $gt: 0 }, $or: [{ paidDate: { $gte: startD, $lte: endD } }, { paidDate: null, updatedAt: { $gte: startD, $lte: endD } }] }).select('paidAmount paidDate').lean(),
-      HostelChallan.find({ paidAmount: { $gt: 0 }, $or: [{ paidDate: { $gte: startD, $lte: endD } }, { paidAt: { $gte: startD, $lte: endD } }] }).select('paidAmount paidDate paidAt').lean(),
-      FinanceIncome.find({ date: { $gte: startRange, $lte: endRange } }).lean(),
-      FinanceExpense.find({ status: { $ne: 'Rejected' }, date: { $gte: startRange, $lte: endRange } }).lean(),
-      HostelExpense.find({ date: { $gte: startRange, $lte: endRange } }).lean(),
-      InventoryExpense.find({ date: { $gte: startRange, $lte: endRange } }).lean(),
-      Payroll.find({ paidAmount: { $gt: 0 }, $or: [{ paymentDate: { $gte: startD, $lte: endD } }, { month: { $gte: `${sYr}-01`, $lte: `${eYr}-12` } }] }).lean()
-    ]);
+    const flows = await loadCashFlows({ from: `${sYr}-01-01`, to: `${eYr}-12-31` });
 
     const yearlyData = {};
     for (let y = sYr; y <= eYr; y++) {
@@ -2251,7 +1471,7 @@ class FinanceService {
         expense: 0,
         netProfit: 0,
         marginPercentage: 0,
-        yoyGrowth: 0,
+        yoyGrowth: null,
         fees: 0,
         customIncome: 0,
         payroll: 0,
@@ -2260,56 +1480,6 @@ class FinanceService {
         inventoryExpense: 0,
       };
     }
-
-    const getYear = (d) => {
-      if (!d) return null;
-      if (typeof d === 'string') return parseInt(d.slice(0, 4)) || null;
-      if (d instanceof Date) return d.getFullYear();
-      return null;
-    };
-
-    const addRev = (d, amt, isFee = true) => {
-      const y = getYear(d);
-      if (y && yearlyData[y]) {
-        yearlyData[y].revenue += amt;
-        if (isFee) yearlyData[y].fees += amt;
-        else yearlyData[y].customIncome += amt;
-      }
-    };
-
-    const addExp = (d, amt, type) => {
-      const y = getYear(d);
-      if (y && yearlyData[y]) {
-        yearlyData[y].expense += amt;
-        if (type === 'payroll') yearlyData[y].payroll += amt;
-        else if (type === 'general') yearlyData[y].generalExpense += amt;
-        else if (type === 'boarding') yearlyData[y].boardingExpense += amt;
-        else if (type === 'inventory') yearlyData[y].inventoryExpense += amt;
-      }
-    };
-
-    feeChallans.forEach(c => addRev(c.paidDate || c.updatedAt, Number(c.directPaidAmount || c.paidAmount || 0), true));
-    extraChallans.forEach(c => addRev(c.paidDate, Number(c.paidAmount || 0), true));
-    hostelChallans.forEach(c => addRev(c.paidDate || c.paidAt, Number(c.paidAmount || 0), true));
-    customIncomes.forEach(i => addRev(i.date, Number(i.amount || 0), false));
-
-    financeExpenses.forEach(e => addExp(e.date, Number(e.amount || 0), 'general'));
-    hostelExpenses.forEach(e => addExp(e.date, Number(e.amount || 0), 'boarding'));
-    inventoryExpenses.forEach(e => addExp(e.date, Number(e.amount || 0), 'inventory'));
-    payrolls.forEach(p => addExp(p.paymentDate || p.month, Number(p.paidAmount || 0), 'payroll'));
-
-    const yearlyComparison = Object.values(yearlyData).sort((a, b) => a.year - b.year);
-
-    yearlyComparison.forEach((row, idx) => {
-      row.netProfit = row.revenue - row.expense;
-      row.marginPercentage = row.revenue > 0 ? Number(((row.netProfit / row.revenue) * 100).toFixed(2)) : 0;
-      if (idx > 0) {
-        const prevRev = yearlyComparison[idx - 1].revenue;
-        row.yoyGrowth = prevRev > 0 ? Number((((row.revenue - prevRev) / prevRev) * 100).toFixed(1)) : 0;
-      } else {
-        row.yoyGrowth = 0;
-      }
-    });
 
     const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     const monthlyBreakdown = monthNames.map((name, i) => ({
@@ -2322,38 +1492,29 @@ class FinanceService {
       margin: 0
     }));
 
-    const getMonthIdx = (d) => {
-      if (!d) return null;
-      const y = getYear(d);
-      if (y !== targetYear) return null;
-      let m = 0;
-      if (typeof d === 'string') {
-        const parts = d.split('-');
-        if (parts.length >= 2) m = parseInt(parts[1]);
-      } else if (d instanceof Date) {
-        m = d.getMonth() + 1;
+    const groupField = { FEE: 'fees', INCOME: 'customIncome', PAYROLL: 'payroll', EXPENSE: 'generalExpense', HOSTEL: 'boardingExpense', INVENTORY: 'inventoryExpense' };
+    for (const f of flows) {
+      const y = Number(f.date.slice(0, 4));
+      const row = yearlyData[y];
+      if (!row) continue;
+      const side = f.direction === 'IN' ? 'revenue' : 'expense';
+      row[side] += f.amount;
+      row[groupField[f.group]] += f.amount;
+      if (y === targetYear) monthlyBreakdown[Number(f.date.slice(5, 7)) - 1][side] += f.amount;
+    }
+
+    const yearlyComparison = Object.values(yearlyData).sort((a, b) => a.year - b.year);
+
+    yearlyComparison.forEach((row, idx) => {
+      row.netProfit = row.revenue - row.expense;
+      row.marginPercentage = row.revenue > 0 ? Number(((row.netProfit / row.revenue) * 100).toFixed(2)) : 0;
+      if (idx > 0) {
+        const prevRev = yearlyComparison[idx - 1].revenue;
+        row.yoyGrowth = prevRev > 0 ? Number((((row.revenue - prevRev) / prevRev) * 100).toFixed(1)) : null; // null: no base year to compare
+      } else {
+        row.yoyGrowth = null;
       }
-      return m >= 1 && m <= 12 ? m - 1 : null;
-    };
-
-    const addMonthRev = (d, amt) => {
-      const idx = getMonthIdx(d);
-      if (idx !== null) monthlyBreakdown[idx].revenue += amt;
-    };
-    const addMonthExp = (d, amt) => {
-      const idx = getMonthIdx(d);
-      if (idx !== null) monthlyBreakdown[idx].expense += amt;
-    };
-
-    feeChallans.forEach(c => addMonthRev(c.paidDate || c.updatedAt, Number(c.directPaidAmount || c.paidAmount || 0)));
-    extraChallans.forEach(c => addMonthRev(c.paidDate, Number(c.paidAmount || 0)));
-    hostelChallans.forEach(c => addMonthRev(c.paidDate || c.paidAt, Number(c.paidAmount || 0)));
-    customIncomes.forEach(i => addMonthRev(i.date, Number(i.amount || 0)));
-
-    financeExpenses.forEach(e => addMonthExp(e.date, Number(e.amount || 0)));
-    hostelExpenses.forEach(e => addMonthExp(e.date, Number(e.amount || 0)));
-    inventoryExpenses.forEach(e => addMonthExp(e.date, Number(e.amount || 0)));
-    payrolls.forEach(p => addMonthExp(p.paymentDate || p.month, Number(p.paidAmount || 0)));
+    });
 
     monthlyBreakdown.forEach(m => {
       m.netProfit = m.revenue - m.expense;
@@ -2422,7 +1583,7 @@ class FinanceService {
 
     const existing = await FinanceCategory.findOne({
       type: cleanType,
-      name: { $regex: new RegExp(`^${cleanName}$`, 'i') }
+      name: exactName(cleanName)
     });
     if (existing) {
       throw new Error(`Category "${cleanName}" already exists for ${cleanType}`);
@@ -2447,16 +1608,18 @@ class FinanceService {
     if (!category) {
       throw new Error('Category not found');
     }
+    let renamedFrom = null;
 
     if (name && name.trim() && name.trim().toLowerCase() !== category.name.toLowerCase()) {
       const duplicate = await FinanceCategory.findOne({
         _id: { $ne: id },
         type: category.type,
-        name: { $regex: new RegExp(`^${name.trim()}$`, 'i') }
+        name: exactName(name.trim())
       });
       if (duplicate) {
         throw new Error(`Category "${name.trim()}" already exists for ${category.type}`);
       }
+      renamedFrom = category.name;
       category.name = name.trim();
     }
 
@@ -2469,6 +1632,8 @@ class FinanceService {
     }
 
     await category.save();
+    // Records store the category by name: rename them too, so reports and filters keep them together
+    if (renamedFrom) await recordsOf(category.type).updateMany({ category: renamedFrom }, { $set: { category: category.name } });
     return category;
   }
 
@@ -2480,6 +1645,8 @@ class FinanceService {
     if (category.isDefault) {
       throw new Error('Cannot delete a system default category. You can modify its sub-categories instead.');
     }
+    const used = await recordsOf(category.type).countDocuments({ category: category.name });
+    if (used) throw httpError(400, `"${category.name}" is used by ${used} record(s). Rename it instead, or move those records to another category first.`);
 
     await FinanceCategory.findByIdAndDelete(id);
     return { success: true, message: 'Category deleted successfully' };
@@ -2524,9 +1691,11 @@ class FinanceService {
       throw new Error(`Sub-category "${oldName}" not found in ${category.name}`);
     }
 
+    const storedOld = category.subCategories[index];
     category.subCategories[index] = cleanNew;
     category.subCategories = [...new Set(category.subCategories)];
     await category.save();
+    await recordsOf(category.type).updateMany({ category: category.name, subCategory: storedOld }, { $set: { subCategory: cleanNew } });
     return category;
   }
 
@@ -2539,6 +1708,9 @@ class FinanceService {
       throw new Error('Category not found');
     }
 
+    const stored = (category.subCategories || []).find(s => s.toLowerCase() === subName.trim().toLowerCase());
+    const used = stored ? await recordsOf(category.type).countDocuments({ category: category.name, subCategory: stored }) : 0;
+    if (used) throw httpError(400, `"${stored}" is used by ${used} record(s). Rename it instead, or move those records first.`);
     category.subCategories = (category.subCategories || []).filter(
       s => s.toLowerCase() !== subName.trim().toLowerCase()
     );

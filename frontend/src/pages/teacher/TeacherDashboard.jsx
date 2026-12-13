@@ -915,8 +915,6 @@ export default function TeacherDashboard() {
 
                           {Array.from({ length: calendarData.daysInMonth }, (_, i) => i + 1).map((day) => {
                             const rec = calendarData.recordMap.get(day);
-                            const dObj = new Date(calendarData.year, calendarData.month - 1, day);
-                            const isSunday = dObj.getDay() === 0;
                             const dateStr = `${calendarData.year}-${String(calendarData.month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
                             const isToday = dateStr === calendarData.todayStr;
                             const isFuture = dateStr > calendarData.todayStr;
@@ -940,7 +938,7 @@ export default function TeacherDashboard() {
                                   Absent
                                 </span>
                               );
-                            } else if (status === "HALF_DAY" || status === "HALF DAY") {
+                            } else if (status === "HALF_DAY") {
                               cellBg = "bg-amber-50/80 border-amber-200 dark:bg-amber-950/25 dark:border-amber-800/60";
                               badgeEl = (
                                 <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500 text-white">
@@ -955,18 +953,11 @@ export default function TeacherDashboard() {
                                   Leave ({lt})
                                 </span>
                               );
-                            } else if (status === "HOLIDAY" || status === "HD") {
+                            } else if (status === "HOLIDAY") {
                               cellBg = "bg-purple-50/80 border-purple-200 dark:bg-purple-950/25 dark:border-purple-800/60";
                               badgeEl = (
                                 <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-purple-600 text-white">
                                   Holiday
-                                </span>
-                              );
-                            } else if (isSunday) {
-                              cellBg = "bg-muted/25 border-muted/50 text-muted-foreground";
-                              badgeEl = (
-                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-muted text-muted-foreground border">
-                                  Off
                                 </span>
                               );
                             }
@@ -979,7 +970,7 @@ export default function TeacherDashboard() {
                                 }`}
                               >
                                 <div className="flex items-center justify-between">
-                                  <span className={`text-xs font-bold ${isSunday ? "text-rose-500" : "text-foreground"}`}>
+                                  <span className="text-xs font-bold text-foreground">
                                     {day}
                                   </span>
                                   {badgeEl}
@@ -1005,7 +996,7 @@ export default function TeacherDashboard() {
                                   )}
                                   {status === "NOT_MARKED" && (
                                     <span className="text-muted-foreground/50 italic">
-                                      {isSunday ? "Weekend" : isFuture ? "Upcoming" : "Not marked"}
+                                      {isFuture ? "Upcoming" : "Not marked"}
                                     </span>
                                   )}
                                 </div>
@@ -1061,18 +1052,17 @@ export default function TeacherDashboard() {
                       </TableHeader>
                       <TableBody>
                         {attendanceHistoryData.records.map((rec) => {
-                          const isSun = rec.isSunday;
                           const st = rec.status || "NOT_MARKED";
                           return (
-                            <TableRow key={rec.date} className={isSun ? "bg-muted/20 text-muted-foreground" : ""}>
+                            <TableRow key={rec.date} >
                               <TableCell className="py-2 px-2 sm:px-3 text-xs font-medium whitespace-nowrap">
                                 <div>{rec.date}</div>
                                 <div className="sm:hidden text-[10px] text-muted-foreground">
-                                  <span className={isSun ? "font-semibold text-rose-500" : ""}>{rec.dayOfWeek}</span>
+                                  <span>{rec.dayOfWeek}</span>
                                 </div>
                               </TableCell>
                               <TableCell className="py-2 px-2 sm:px-3 text-xs whitespace-nowrap hidden sm:table-cell">
-                                <span className={isSun ? "font-semibold text-rose-500" : ""}>{rec.dayOfWeek}</span>
+                                <span>{rec.dayOfWeek}</span>
                               </TableCell>
                               <TableCell className="py-2 px-2 sm:px-3 text-xs">
                                 <Badge
@@ -1081,7 +1071,7 @@ export default function TeacherDashboard() {
                                       ? "bg-emerald-600 text-white text-[10px] sm:text-xs"
                                       : st === "ABSENT"
                                       ? "bg-rose-600 text-white text-[10px] sm:text-xs"
-                                      : st === "HALF_DAY" || st === "HALF DAY"
+                                      : st === "HALF_DAY"
                                       ? "bg-amber-500 text-white text-[10px] sm:text-xs"
                                       : st === "LEAVE"
                                       ? "bg-blue-600 text-white text-[10px] sm:text-xs"
@@ -1090,7 +1080,7 @@ export default function TeacherDashboard() {
                                       : "bg-muted text-muted-foreground border text-[10px] sm:text-xs"
                                   }
                                 >
-                                  {st === "NOT_MARKED" ? (isSun ? "Off" : "Not Marked") : st}
+                                  {st === "NOT_MARKED" ? "Not Marked" : st}
                                 </Badge>
                               </TableCell>
                               <TableCell className="py-2 px-2 sm:px-3 text-xs whitespace-nowrap font-mono">

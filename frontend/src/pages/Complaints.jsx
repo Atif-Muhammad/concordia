@@ -26,7 +26,7 @@ import {
 } from "@/components/ui/select";
 import { format } from "date-fns";
 import usePermissions from "@/hooks/usePermissions";
-import { getStatusColor, ComplaintFilters, EMPTY_COMPLAINT_FILTERS } from "./front-office/ComplaintTab";
+import { getStatusColor, ComplaintFilters, EMPTY_COMPLAINT_FILTERS, FiltersToggle, countComplaintFilters } from "./front-office/ComplaintTab";
 
 const STATUS_OPTIONS = ["Pending", "In_Progress", "Resolved", "Rejected"];
 
@@ -37,6 +37,7 @@ const Complaints = () => {
   const [selectedComplaintId, setSelectedComplaintId] = useState(null);
   const [remarkText, setRemarkText] = useState("");
   const [filters, setFilters] = useState(EMPTY_COMPLAINT_FILTERS);
+  const [showFilters, setShowFilters] = useState(false);
 
   const { data: sessions = [] } = useQuery({ queryKey: ["academicSessions"], queryFn: getAcademicSessions });
   const { data: staff = [] } = useQuery({ queryKey: ["employees", ""], queryFn: () => getEmployeesByDept("", "") });
@@ -124,6 +125,15 @@ const Complaints = () => {
               Assigned Cases
             </CardTitle>
             <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto sm:justify-end">
+              <FiltersToggle
+                open={showFilters}
+                onToggle={() => setShowFilters((v) => !v)}
+                count={countComplaintFilters(filters)}
+              />
+            </div>
+          </CardHeader>
+          {showFilters && (
+            <div className="mx-3 sm:mx-6 mb-3 p-3 rounded-md border bg-muted/30 flex flex-wrap items-center gap-2">
               <ComplaintFilters
                 value={filters}
                 onChange={setFilters}
@@ -131,7 +141,7 @@ const Complaints = () => {
                 staffOptions={staffOptions}
               />
             </div>
-          </CardHeader>
+          )}
           <CardContent className="p-2 sm:p-6 pt-0">
             <Table>
               <TableHeader>

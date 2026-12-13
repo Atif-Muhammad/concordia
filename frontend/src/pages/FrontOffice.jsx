@@ -16,7 +16,7 @@ import {
   AlertCircle,
 } from "lucide-react";
 import { useLocation, Link } from "react-router-dom";
-import { getRouteSubmoduleId } from "@/lib/navigation.jsx";
+import { getRouteSubmoduleId, NAV_MODULES } from "@/lib/navigation.jsx";
 import { cn } from "@/lib/utils";
 import {
   InquiryTab,
@@ -70,6 +70,11 @@ const REPORT_SECTIONS = {
 const FrontOffice = () => {
   const location = useLocation();
   const routeTab = getRouteSubmoduleId(location.pathname, "Front Office", "inquiry");
+  // Module title only at /front-office itself; each sub-module shows its own name
+  const frontOfficeModule = NAV_MODULES.find((m) => m.label === "Front Office");
+  const isModuleRoot = location.pathname.replace(/\/+$/, "") === frontOfficeModule?.path;
+  const activeSub = isModuleRoot ? null : frontOfficeModule?.subModules?.find((sm) => sm.id === routeTab);
+  const HeaderIcon = activeSub?.icon || MessageSquare;
 
   // Multi-level report navigation states:
   // Level 1: activeSection === null && activeReportKey === null
@@ -88,11 +93,11 @@ const FrontOffice = () => {
         <div className="flex justify-between items-center mb-4">
           <div>
             <h1 className="text-xl font-semibold flex items-center gap-2">
-              <MessageSquare className="w-8 h-8 text-primary" />
-              Front Office Management
+              <HeaderIcon className="w-8 h-8 text-primary" />
+              {activeSub ? activeSub.label : "Front Office Management"}
             </h1>
             <p className="text-muted-foreground mt-1">
-              Handle inquiries, visitors, complaints, and contacts
+              {activeSub ? activeSub.description : "Handle inquiries, visitors, complaints, and contacts"}
             </p>
           </div>
         </div>

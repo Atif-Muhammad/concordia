@@ -54,6 +54,7 @@ import {
   Eye,
   Search,
   Plus,
+  SlidersHorizontal,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import usePermissions from "@/hooks/usePermissions";
@@ -101,6 +102,28 @@ export const COMPLAINT_CATEGORIES = [
 const categoryLabel = (v) => COMPLAINT_CATEGORIES.find((c) => c.value === v)?.label || v || "General Issue";
 
 export const EMPTY_COMPLAINT_FILTERS = { sessionIds: [], assignedTo: "", priority: [], escalated: "", targetBy: "" };
+export const countComplaintFilters = (f) =>
+  [f.sessionIds.length, f.assignedTo, f.priority.length, f.escalated, f.targetBy].filter(Boolean).length;
+
+/** "Filters" button that shows / hides the filter panel, with the number of filters in use */
+export function FiltersToggle({ open, onToggle, count }) {
+  return (
+    <Button
+      type="button"
+      variant={open ? "secondary" : "outline"}
+      size="sm"
+      className="h-8 sm:h-9 text-xs gap-1.5"
+      onClick={onToggle}
+      aria-expanded={open}
+    >
+      <SlidersHorizontal className="w-3.5 h-3.5" />
+      Filters
+      {count > 0 && (
+        <span className="ml-0.5 rounded-full bg-primary text-primary-foreground px-1.5 text-[10px] leading-4">{count}</span>
+      )}
+    </Button>
+  );
+}
 
 /** Filter bar shared by Front Office → Complaints and My Assigned Complaints (values go to getComplaints / getMyComplaints). */
 export function ComplaintFilters({ value, onChange, sessionOptions, staffOptions }) {
@@ -195,6 +218,7 @@ export default function ComplaintTab() {
   const [dateFilter, setDateFilter] = useState();
   const [complaintNameSearch, setComplaintNameSearch] = useState("");
   const [listFilters, setListFilters] = useState(EMPTY_COMPLAINT_FILTERS);
+  const [showFilters, setShowFilters] = useState(false);
 
   const [deleteDialog, setDeleteDialog] = useState({ open: false, id: "", name: "" });
   const [viewDetailsDialog, setViewDetailsDialog] = useState({
@@ -408,7 +432,7 @@ export default function ComplaintTab() {
   return (
     <Card>
       <CardHeader className="p-3 sm:p-6 pb-2 sm:pb-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 sm:gap-4">
-        <CardTitle className="text-base sm:text-lg flex items-center gap-2">
+        <CardTitle className="text-base sm:text-lg flex items-center gap-2 whitespace-nowrap">
           <MessageSquare className="w-4 h-4 sm:w-5 sm:h-5 text-primary" />
           All Complaints
         </CardTitle>
@@ -423,40 +447,11 @@ export default function ComplaintTab() {
                 className="w-full sm:w-[180px] lg:w-[220px] pl-8 h-8 sm:h-9 text-xs sm:text-sm"
               />
             </div>
-            <ComplaintFilters
-              value={listFilters}
-              onChange={setListFilters}
-              sessionOptions={sessionOptions}
-              staffOptions={staffOptions}
+            <FiltersToggle
+              open={showFilters}
+              onToggle={() => setShowFilters((v) => !v)}
+              count={countComplaintFilters(listFilters) + (dateFilter ? 1 : 0)}
             />
-            <div className="flex items-center gap-1.5">
-              <Popover>
-                <PopoverTrigger asChild>
-                  <Button variant="outline" className="text-xs h-8 sm:h-9 px-2.5">
-                    {dateFilter ? dateFilter.toDateString() : "Date"}
-                  </Button>
-                </PopoverTrigger>
-                <PopoverContent className="w-auto p-0" align="end">
-                  <Calendar
-                    mode="single"
-                    selected={dateFilter}
-                    onSelect={setDateFilter}
-                    initialFocus
-                  />
-                </PopoverContent>
-              </Popover>
-              {dateFilter && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-8 sm:h-9 px-2 text-xs text-muted-foreground hover:text-foreground"
-                  onClick={() => setDateFilter(undefined)}
-                  title="Clear date filter (Show all)"
-                >
-                  All
-                </Button>
-              )}
-            </div>
 
             {canCreate && (
               <DialogTrigger asChild>
@@ -674,6 +669,44 @@ export default function ComplaintTab() {
           </DialogContent>
         </Dialog>
       </CardHeader>
+      {showFilters && (
+        <div className="mx-3 sm:mx-6 mb-3 p-3 rounded-md border bg-muted/30 flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5">
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button variant="outline" className="text-xs h-8 sm:h-9 px-2.5">
+                    {dateFilter ? dateFilter.toDateString() : "Date"}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent className="w-auto p-0" align="end">
+                  <Calendar
+                    mode="single"
+                    selected={dateFilter}
+                    onSelect={setDateFilter}
+                    initialFocus
+                  />
+                </PopoverContent>
+              </Popover>
+              {dateFilter && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-8 sm:h-9 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => setDateFilter(undefined)}
+                  title="Clear date filter (Show all)"
+                >
+                  All
+                </Button>
+              )}
+            </div>
+          <ComplaintFilters
+            value={listFilters}
+            onChange={setListFilters}
+            sessionOptions={sessionOptions}
+            staffOptions={staffOptions}
+          />
+        </div>
+      )}
       <CardContent className="p-2 sm:p-6 pt-0">
         <Table>
           <TableHeader>

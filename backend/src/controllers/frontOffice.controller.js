@@ -126,8 +126,8 @@ class FrontOfficeController {
   // Complaints
   async getComplaints(req, res, next) {
     try {
-      const { date, start, end } = req.query;
-      const complaints = await frontOfficeService.getComplaints({ date, start, end });
+      const { date, start, end, sessionIds, assignedTo, priority, escalated, targetBy } = req.query;
+      const complaints = await frontOfficeService.getComplaints({ date, start, end, sessionIds, assignedTo, priority, escalated, targetBy });
       res.json(complaints);
     } catch (err) {
       next(err);
@@ -136,7 +136,7 @@ class FrontOfficeController {
 
   async createComplaint(req, res, next) {
     try {
-      const complaint = await frontOfficeService.createComplaint(req.body);
+      const complaint = await frontOfficeService.createComplaint(req.body, { id: req.user?.id, name: req.user?.name });
       res.status(201).json(complaint);
     } catch (err) {
       next(err);
@@ -146,7 +146,7 @@ class FrontOfficeController {
   async updateComplaint(req, res, next) {
     try {
       const id = req.query.id || req.params.id;
-      const complaint = await frontOfficeService.updateComplaint(id, req.body);
+      const complaint = await frontOfficeService.updateComplaint(id, req.body, { id: req.user?.id, name: req.user?.name });
       res.json(complaint);
     } catch (err) {
       next(err);
@@ -166,9 +166,9 @@ class FrontOfficeController {
   async addComplaintRemark(req, res, next) {
     try {
       const id = req.params.complaintId || req.params.id;
-      const { remark, authorName } = req.body;
-      const author = authorName || req.user?.name || req.user?.username || 'Staff';
-      const updated = await frontOfficeService.addComplaintRemark(id, remark, author);
+      // Author always comes from the signed-in user, never the request body
+      const author = { id: req.user?.id, name: req.user?.name || req.user?.username || 'Staff' };
+      const updated = await frontOfficeService.addComplaintRemark(id, req.body.remark, author);
       res.json(updated);
     } catch (err) {
       next(err);

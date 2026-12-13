@@ -42,6 +42,7 @@ import { useToast } from '@/components/ui/use-toast';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { COMPLAINT_CATEGORIES } from '@/pages/front-office/ComplaintTab';
 import {
   Dialog,
   DialogContent,
@@ -877,13 +878,9 @@ export default function TeacherComplaints() {
                           <SelectValue placeholder="Select category" />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="General">General Issue</SelectItem>
-                          <SelectItem value="Academic">Academic / Curriculum</SelectItem>
-                          <SelectItem value="Maintenance">Maintenance & Facilities</SelectItem>
-                          <SelectItem value="Discipline">Student Discipline</SelectItem>
-                          <SelectItem value="Administrative">Administrative / HR</SelectItem>
-                          <SelectItem value="Technical">IT / Computer Lab / Equipment</SelectItem>
-                          <SelectItem value="Other">Other</SelectItem>
+                          {COMPLAINT_CATEGORIES.map((c) => (
+                            <SelectItem key={c.value} value={c.value}>{c.label}</SelectItem>
+                          ))}
                         </SelectContent>
                       </Select>
                     </div>

@@ -2823,22 +2823,30 @@ export const delComplaint = async (id) => {
     throw { message, status: error.response?.status || 500 };
   }
 };
-export const getComplaints = async (date) => {
+// filters: { sessionIds: string[], assignedTo: staffId, priority: string[], escalated: "true"|"false"|"", targetBy: "YYYY-MM-DD" }
+const complaintFilterParams = ({ sessionIds = [], assignedTo = "", priority = [], escalated = "", targetBy = "" } = {}) => ({
+  ...(sessionIds.length ? { sessionIds: sessionIds.join(",") } : {}),
+  ...(assignedTo ? { assignedTo } : {}),
+  ...(priority.length ? { priority: priority.join(",") } : {}),
+  ...(escalated ? { escalated } : {}),
+  ...(targetBy ? { targetBy } : {}),
+});
+
+export const getComplaints = async (date, filters) => {
   try {
-    let url = `${base_url}/front-office/get/complaints`;
+    const params = complaintFilterParams(filters);
     if (date) {
       const start = new Date(date);
       start.setHours(0, 0, 0, 0);
       const end = new Date(date);
       end.setHours(23, 59, 59, 999);
-      url += `?start=${start.toISOString()}&end=${end.toISOString()}`;
+      params.start = start.toISOString();
+      params.end = end.toISOString();
     }
-    const { data } = await axios.get(
-      url,
-      {
-        withCredentials: true,
-      }
-    );
+    const { data } = await axios.get(`${base_url}/front-office/get/complaints`, {
+      params,
+      withCredentials: true,
+    });
     return data;
   } catch (error) {
     const message =
@@ -2850,16 +2858,12 @@ export const getComplaints = async (date) => {
   }
 };
 
-export const getMyComplaints = async (month, year) => {
+export const getMyComplaints = async (filters) => {
   try {
-    const params = new URLSearchParams();
-    if (month) params.append("month", month);
-    if (year) params.append("year", year);
-
-    const { data } = await axios.get(
-      `${base_url}/front-office/get/my-complaints?${params.toString()}`,
-      { withCredentials: true }
-    );
+    const { data } = await axios.get(`${base_url}/front-office/get/my-complaints`, {
+      params: complaintFilterParams(filters),
+      withCredentials: true,
+    });
     return data;
   } catch (error) {
     const message =

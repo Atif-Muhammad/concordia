@@ -52,6 +52,7 @@ import {
 } from "../../../config/apis";
 import { hasPermission } from "@/lib/navigation.jsx";
 import ResultCardsView from "./ResultCardsView";
+import ComplaintListDialog from "./ComplaintListDialog";
 import {
   applyCellNotes,
   blankMarksSheet,
@@ -2275,8 +2276,12 @@ export const ReportEngineView = ({
         </>
       )}
 
+      {rowDialog?.kind === "complaints" && (
+        <ComplaintListDialog dialog={rowDialog} onClose={() => setRowDialog(null)} />
+      )}
+
       {/* Inline Operational Action Modal */}
-      <Dialog open={Boolean(rowDialog)} onOpenChange={(open) => !open && setRowDialog(null)}>
+      <Dialog open={Boolean(rowDialog) && rowDialog?.kind !== "complaints"} onOpenChange={(open) => !open && setRowDialog(null)}>
         <DialogContent className="sm:max-w-4xl max-h-[85vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{rowDialog?.title}</DialogTitle>
@@ -2294,7 +2299,7 @@ export const ReportEngineView = ({
                 {(rowDialog?.rows || []).length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={(rowDialog?.columns || []).length || 1} className="text-center text-xs text-muted-foreground py-6">
-                      No students.
+                      {rowDialog?.emptyText || "No students."}
                     </TableCell>
                   </TableRow>
                 ) : (

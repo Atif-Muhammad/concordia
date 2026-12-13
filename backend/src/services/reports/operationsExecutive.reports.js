@@ -24,7 +24,15 @@ const {
   ReportExportLog,
   ActivityLog,
   User,
+  AcademicSession,
 } = require('../../models');
+const {
+  COMPLAINT_CATEGORIES,
+  COMPLAINT_STATUSES,
+  COMPLAINT_CLOSED_STATUSES,
+  complaintStatusLabel,
+  complaintStatusSteps,
+} = require('../../models/FrontOffice');
 const { ACTIVE_STUDENT_FILTER, withActiveStudentFilter } = require('../../utils/studentStatus');
 const {
   parseMulti,
@@ -356,26 +364,156 @@ async function buildFrontOfficeVisitorInquiry(query = {}) {
 // Page 39 — Complaints & Grievance Resolution Tracker
 // ---------------------------------------------------------------------------
 
-async function buildComplaintsResolutionTracker(query = {}, ctxOrUser = null) {
-  const { permCtx } = await resolveContext(ctxOrUser);
-  const { start, end, startStr, endStr } = safeDateRange(query.dateFrom, query.dateTo, 180);
+// ---------------------------------------------------------------------------
+// Shared by the three complaint reports (#39, #54, #55)
+// ---------------------------------------------------------------------------
 
-  const hasComplaintDetailAccess =
-    permCtx.isSuper ||
+const COMPLAINT_CLOSED = ['resolved', 'dismissed', 'rejected'];
+// Mongo expression: true when the complaint's status is closed (case-insensitive)
+const COMPLAINT_CLOSED_EXPR = { $in: [{ $toLower: { $ifNull: ['$status', ''] } }, COMPLAINT_CLOSED] };
+
+function hasComplaintDetailAccess(permCtx) {
+  return permCtx.isSuper ||
     permCtx.permissions?.all === true ||
     canViewPrivateData(permCtx, 'Complaints', '_root') ||
     canViewPrivateData(permCtx, 'Front Office', 'complaint');
+}
 
-  const filter = { createdAt: { $gte: start, $lte: end } };
-  applyMultiStringFilter(filter, 'category', query.category, { caseInsensitive: true });
-  applyMultiStringFilter(filter, 'priority', query.priority, { caseInsensitive: true });
-  const compStatuses = parseMulti(query.status).filter(v => !/^all$/i.test(v));
-  if (compStatuses.length > 0) {
-    const regexes = compStatuses.map(s => new RegExp(`^${escapeRegex(s).replace(/_/g, '[ _]')}$`, 'i'));
+/** Received-date range (empty = this month, same as the filters' month-start / month-end defaults), sessions and status. */
+function complaintBaseFilter(query = {}) {
+  const range = query.dateFrom || query.dateTo
+    ? safeDateRange(query.dateFrom, query.dateTo, 30)
+    : monthBounds();
+  const filter = { createdAt: { $gte: range.start, $lte: range.end } };
+  const sessionIds = applyMultiIdFilter(filter, 'sessionId', query.sessionId);
+  const statuses = parseMulti(query.status);
+  if (statuses.length > 0) {
+    const regexes = statuses.map(s => new RegExp(`^${escapeRegex(s).replace(/[ _]/g, '[ _]')}$`, 'i'));
     filter.status = regexes.length === 1 ? regexes[0] : { $in: regexes };
   }
+  return { filter, range, sessionIds };
+}
+
+/** Filter chips show names, not ids: [key, label, ids, Model, toName] */
+async function namedFilterChips(query, range, idChips, plain = []) {
+  const chips = [['dateFrom', range.startStr, 'From'], ['dateTo', range.endStr, 'To']];
+  const named = await Promise.all(idChips.map(async ([key, label, ids, Model, toName]) => {
+    if (!ids.length) return null;
+    const docs = await Model.find({ _id: { $in: ids } }).select('name fName lName rollNumber staffId').lean();
+    return [key, docs.map(toName).join(', ') || `${ids.length} selected`, label];
+  }));
+  chips.push(...named.filter(Boolean), ...plain.map(([key, label]) => [key, query[key], label]));
+  return buildSelectedFilters(chips);
+}
+
+const sessionChip = (ids) => ['sessionId', 'Session', ids, AcademicSession, (d) => d.name];
+
+// Fields kept per complaint for the row dialogs of #54 / #55 (pushed inside the same aggregation)
+const COMPLAINT_ITEM_FIELDS = {
+  caseId: 1, createdAt: 1, subject: 1, status: 1, priority: 1, type: 1, complainantName: 1, category: 1,
+  slaDueDate: 1, escalated: 1, escalatedAt: 1, resolvedAt: 1, history: 1, remarks: 1,
+};
+const COMPLAINT_ITEM_PUSH = Object.fromEntries(Object.keys(COMPLAINT_ITEM_FIELDS).map(k => [k, '$' + k]));
+
+const pad2 = (n) => String(n).padStart(2, '0');
+const formatDateTime = (d) => {
+  const dt = d ? new Date(d) : null;
+  return dt && !Number.isNaN(dt.getTime()) ? `${formatDate(dt)} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}` : '—';
+};
+const dayCount = (from, to) => Math.max(0, Math.floor((new Date(to) - new Date(from)) / 86400000));
+
+/**
+ * Every step a complaint went through, oldest first: its recorded history (created, status / priority /
+ * escalation / target date / assignment changes) plus the remarks. Complaints saved before step history existed
+ * only show what is stored for them (created, escalated, resolved dates) and say so.
+ */
+function complaintTimeline(item, detailAccess) {
+  const history = Array.isArray(item.history) ? item.history : [];
+  const steps = history.map(h => ({
+    at: h.at,
+    step: h.action,
+    detail: h.action === 'Created' ? `Registered as ${h.to}` : `${h.from} → ${h.to}`,
+    by: h.byName || '—',
+  }));
+  // Saved before step history existed: add what the stored dates prove, marked as such
+  const derivedNote = ' (from stored dates; not recorded at the time)';
+  (complaintStatusSteps(item) || []).filter(st => st.derived).forEach(st => steps.push({
+    at: st.at,
+    step: st.created ? 'Created' : 'Status',
+    detail: (st.created ? 'Registered as Pending' : `${st.from} → ${st.to}`) + derivedNote,
+    by: '—',
+  }));
+  if (!steps.some(st => st.step === 'Created')) {
+    steps.push({ at: item.createdAt, step: 'Created', detail: `Registered${derivedNote}`, by: '—' });
+  }
+  if (item.escalatedAt && !history.some(h => h.action === 'Escalation')) {
+    steps.push({ at: item.escalatedAt, step: 'Escalation', detail: `Escalated${derivedNote}`, by: '—' });
+  }
+  (item.remarks || []).forEach(r => steps.push({
+    at: r.createdAt || r.date,
+    step: 'Remark',
+    detail: detailAccess ? (r.text || r.remark || '') : 'Restricted',
+    by: r.authorName || '—',
+  }));
+  return steps
+    .sort((a, b) => new Date(a.at) - new Date(b.at))
+    .map(st => ({ ...st, day: `Day ${dayCount(item.createdAt, st.at) + 1}`, at: formatDateTime(st.at) }));
+}
+
+/** Row dialog listing the complaints behind a staff / student row (already limited by the report's filters). */
+function complaintListDialog(who, items, detailAccess, involvementLabel = '') {
+  const now = new Date();
+  return {
+    kind: 'complaints',
+    title: `${who} — ${items.length} complaint(s)`,
+    emptyText: 'No complaints for the selected filters.',
+    columns: [
+      { key: 'caseId', label: 'Case ID' },
+      { key: 'date', label: 'Received' },
+      ...(involvementLabel ? [{ key: 'involvement', label: involvementLabel }] : []),
+      { key: 'type', label: 'Type' },
+      { key: 'complainant', label: 'Complainant' },
+      { key: 'subject', label: 'Subject' },
+      { key: 'priority', label: 'Priority' },
+      { key: 'status', label: 'Status' },
+      { key: 'lifespan', label: 'Lifespan' },
+    ],
+    rows: [...items]
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+      .map(i => {
+        const status = complaintStatusLabel(i.status);
+        const closed = COMPLAINT_CLOSED_STATUSES.includes(status);
+        return {
+          caseId: i.caseId || '—',
+          date: formatDate(i.createdAt),
+          involvement: i.involvement,
+          type: i.type || '—',
+          complainant: detailAccess ? (i.complainantName || '—') : maskValue(i.complainantName, 2),
+          subject: detailAccess ? (i.subject || '—') : 'Restricted',
+          priority: i.priority || 'Medium',
+          status,
+          lifespan: closed
+            ? (i.resolvedAt ? `Closed in ${dayCount(i.createdAt, i.resolvedAt)}d` : 'Closed (date not recorded)')
+            : `Open ${dayCount(i.createdAt, now)}d`,
+          escalated: Boolean(i.escalated),
+          targetDate: i.slaDueDate ? formatDate(i.slaDueDate) : '',
+          timeline: complaintTimeline(i, detailAccess),
+        };
+      }),
+  };
+}
+
+async function buildComplaintsResolutionTracker(query = {}, ctxOrUser = null) {
+  const { permCtx } = await resolveContext(ctxOrUser);
+  const detailAccess = hasComplaintDetailAccess(permCtx);
+  const { filter, range, sessionIds } = complaintBaseFilter(query);
+  const { startStr, endStr } = range;
+  applyMultiStringFilter(filter, 'category', query.category, { caseInsensitive: true });
+  applyMultiStringFilter(filter, 'priority', query.priority, { caseInsensitive: true });
+  const assignedIds = applyMultiIdFilter(filter, 'assignedToIds', query.assignedTo);
 
   const complaints = await FrontOfficeComplaint.find(filter)
+    .select('caseId status createdAt resolvedAt slaDueDate escalated complainantNotified category priority assignedToIds complainantName details')
     .populate('assignedToIds', 'name staffId')
     .sort({ createdAt: -1 })
     .lean();
@@ -411,7 +549,7 @@ async function buildComplaintsResolutionTracker(query = {}, ctxOrUser = null) {
 
     return {
       _rowId: String(c._id),
-      caseId: `CMP-${String(c._id).slice(-6).toUpperCase()}`,
+      caseId: c.caseId || '—',
       receivedDate: formatDate(c.createdAt),
       category: c.category || 'General',
       priority: c.priority || 'Medium',
@@ -428,22 +566,19 @@ async function buildComplaintsResolutionTracker(query = {}, ctxOrUser = null) {
         status: stRaw,
         priority: c.priority || 'Medium',
         escalated: c.escalated ? 'true' : 'false',
+        slaDueDate: c.slaDueDate ? toLocalDateStr(c.slaDueDate) : '',
       },
       // Redact sensitive grievance narratives / complainant identity if user lacks Complaints/Front Office read/update
-      complainantName: hasComplaintDetailAccess ? (c.complainantName || '—') : maskValue(c.complainantName, 2),
-      details: hasComplaintDetailAccess ? (c.details || '—') : 'Restricted',
-      actionTaken: hasComplaintDetailAccess ? (c.actionTaken || '—') : 'Restricted',
+      complainantName: detailAccess ? (c.complainantName || '—') : maskValue(c.complainantName, 2),
+      details: detailAccess ? (c.details || '—') : 'Restricted',
     };
   });
 
   return {
-    selectedFilters: buildSelectedFilters([
-      ['dateFrom', startStr, 'From'],
-      ['dateTo', endStr, 'To'],
-      ['category', query.category, 'Category'],
-      ['priority', query.priority, 'Priority'],
-      ['status', query.status, 'Status'],
-    ]),
+    selectedFilters: await namedFilterChips(query, { startStr, endStr }, [
+      sessionChip(sessionIds),
+      ['assignedTo', 'Assigned staff', assignedIds, Staff, (d) => d.name],
+    ], [['category', 'Category'], ['priority', 'Priority'], ['status', 'Status']]),
     kpis: [
       { label: 'Total cases', value: formatNum(rows.length), tone: 'info' },
       { label: 'Open', value: formatNum(openCount), tone: openCount > 0 ? 'warning' : 'default' },
@@ -477,9 +612,409 @@ async function buildComplaintsResolutionTracker(query = {}, ctxOrUser = null) {
     secondaryTables: [],
     insight: {
       severity: overdueCount > 0 ? 'warning' : 'info',
-      message: hasComplaintDetailAccess
+      message: detailAccess
         ? `${rows.length} complaint case(s): ${openCount} open, ${resolvedCount} resolved, ${overdueCount} SLA-overdue.`
         : `${rows.length} complaint case(s) (${overdueCount} overdue). Sensitive complaint narratives and complainant identities are restricted.`,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Page 54 — Staff Complaint Report: per staff member, complaints they made (type Staff → staffId)
+// and complaints assigned to them (assignedToIds). Counting happens in Mongo; only names are read after.
+// ---------------------------------------------------------------------------
+
+async function buildStaffComplaintReport(query = {}, ctxOrUser = null) {
+  const { permCtx } = await resolveContext(ctxOrUser);
+  const detailAccess = hasComplaintDetailAccess(permCtx);
+  const { filter, range, sessionIds } = complaintBaseFilter(query);
+  const staffIds = toObjectIds(query.staffId);
+  const involvement = String(query.involvement || 'ALL').toUpperCase();
+  const wantMade = involvement !== 'ASSIGNED';
+  const wantAssigned = involvement !== 'MADE';
+  const onlyStaff = (field) => (staffIds.length ? [{ $match: { [field]: { $in: staffIds } } }] : []);
+
+  const [agg = {}] = await FrontOfficeComplaint.aggregate([ // $facet returns one document
+    { $match: filter },
+    { $sort: { createdAt: -1 } },
+    { $project: { ...COMPLAINT_ITEM_FIELDS, staffId: 1, assignedToIds: 1, assignees: '$assignedToIds', resolvedAt: 1, closed: COMPLAINT_CLOSED_EXPR } },
+    {
+      $facet: {
+        made: wantMade ? [
+          { $match: { type: 'Staff', staffId: { $ne: null } } },
+          ...onlyStaff('staffId'),
+          { $group: { _id: '$staffId', made: { $sum: 1 }, items: { $push: { ...COMPLAINT_ITEM_PUSH, assignees: '$assignees' } } } },
+        ] : [{ $match: { _id: null } }],
+        assigned: wantAssigned ? [
+          { $unwind: '$assignedToIds' },
+          ...onlyStaff('assignedToIds'),
+          {
+            $group: {
+              _id: '$assignedToIds',
+              assigned: { $sum: 1 },
+              closed: { $sum: { $cond: ['$closed', 1, 0] } },
+              timed: { $sum: { $cond: [{ $and: ['$closed', { $ne: ['$resolvedAt', null] }] }, 1, 0] } },
+              timedMs: { $sum: { $cond: [{ $and: ['$closed', { $ne: ['$resolvedAt', null] }] }, { $subtract: ['$resolvedAt', '$createdAt'] }, 0] } },
+              items: { $push: { ...COMPLAINT_ITEM_PUSH, assignees: '$assignees' } },
+            },
+          },
+        ] : [{ $match: { _id: null } }],
+        unlinked: [{ $match: { type: 'Staff', staffId: null } }, { $count: 'n' }],
+      },
+    },
+  ]);
+
+  const byStaff = new Map();
+  const entry = (id) => {
+    const key = String(id);
+    if (!byStaff.has(key)) byStaff.set(key, { id, made: 0, assigned: 0, closed: 0, timed: 0, timedMs: 0, items: [] });
+    return byStaff.get(key);
+  };
+  (agg.made || []).forEach(g => {
+    const e = entry(g._id);
+    e.made = g.made;
+    e.items.push(...(g.items || []).map(i => ({ ...i, involvement: 'Made' })));
+  });
+  (agg.assigned || []).forEach(g => {
+    const e = entry(g._id);
+    Object.assign(e, { assigned: g.assigned, closed: g.closed, timed: g.timed, timedMs: g.timedMs });
+    e.items.push(...(g.items || []).map(i => ({ ...i, involvement: 'Assigned' })));
+  });
+
+  // one lookup for the listed staff and everyone assigned to their complaints (for the dialog's Involvement column)
+  const assigneeIds = [...byStaff.values()].flatMap(e => e.items.flatMap(i => i.assignees || []));
+  const staffDocs = await Staff.find({ _id: { $in: [...byStaff.values()].map(e => e.id).concat(assigneeIds) } })
+    .select('name staffId empDepartment').lean();
+  const staffById = new Map(staffDocs.map(d => [String(d._id), d]));
+
+  const rows = [...byStaff.values()].map(e => {
+    const st = staffById.get(String(e.id));
+    const staffName = st ? `${st.name} (${st.staffId})` : 'Deleted staff record';
+    return {
+      _rowId: String(e.id),
+      staffName,
+      dialog: complaintListDialog(staffName, e.items.map(i => {
+        const names = (i.assignees || []).map(id => staffById.get(String(id))?.name || 'Deleted staff record').join(', ');
+        return { ...i, involvement: names || 'Unassigned' };
+      }), detailAccess, 'Involvement'),
+      department: st?.empDepartment || '—',
+      madeCount: e.made,
+      assignedCount: e.assigned,
+      assignedOpen: e.assigned - e.closed,
+      assignedClosed: e.closed,
+      avgResolutionDays: e.timed ? Math.round((e.timedMs / e.timed / 86400000) * 10) / 10 : '—',
+    };
+  }).sort((a, b) => a.staffName.localeCompare(b.staffName));
+
+  const sum = (k) => rows.reduce((t, r) => t + r[k], 0);
+  const unlinked = agg.unlinked?.[0]?.n || 0;
+  return {
+    selectedFilters: await namedFilterChips(query, range, [
+      sessionChip(sessionIds),
+      ['staffId', 'Staff', staffIds, Staff, (d) => d.name],
+    ], [['involvement', 'Involvement'], ['status', 'Status']]),
+    kpis: [
+      { label: 'Staff listed', value: formatNum(rows.length), tone: 'info' },
+      { label: 'Complaints made', value: formatNum(sum('madeCount')), tone: 'default' },
+      { label: 'Assignments', value: formatNum(sum('assignedCount')), tone: 'default' },
+      { label: 'Assigned — open', value: formatNum(sum('assignedOpen')), tone: sum('assignedOpen') > 0 ? 'warning' : 'default' },
+    ],
+    columns: [
+      { key: 'staffName', label: 'Staff', align: 'left' },
+      { key: 'department', label: 'Department', align: 'left' },
+      { key: 'madeCount', label: 'Complaints made', align: 'right' },
+      { key: 'assignedCount', label: 'Complaints assigned', align: 'right' },
+      { key: 'assignedOpen', label: 'Assigned — open', align: 'right' },
+      { key: 'assignedClosed', label: 'Assigned — closed', align: 'right' },
+      { key: 'avgResolutionDays', label: 'Avg resolution (days)', align: 'right' },
+    ],
+    rows,
+    totalsRow: rows.length
+      ? {
+          staffName: 'Total', department: `${rows.length} staff`,
+          madeCount: sum('madeCount'), assignedCount: sum('assignedCount'),
+          assignedOpen: sum('assignedOpen'), assignedClosed: sum('assignedClosed'), avgResolutionDays: '—',
+        }
+      : null,
+    charts: [],
+    secondaryTables: [],
+    insight: {
+      severity: unlinked > 0 ? 'warning' : 'info',
+      message: `${rows.length} staff member(s) with complaints from ${range.startStr} to ${range.endStr}. Closed = resolved, dismissed or rejected; average resolution counts only closed complaints with a resolved date.`
+        + (unlinked > 0 ? ` ${unlinked} staff complaint(s) in this range are not linked to a staff record and are not counted as "made".` : ''),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Page 55 — Student Complaint Report: per student, complaints made by the student or their parent (studentId).
+// ---------------------------------------------------------------------------
+
+async function buildStudentComplaintReport(query = {}, ctxOrUser = null) {
+  const { permCtx } = await resolveContext(ctxOrUser);
+  const detailAccess = hasComplaintDetailAccess(permCtx);
+  const { filter, range, sessionIds } = complaintBaseFilter(query);
+  const classIds = toObjectIds(query.classId);
+  let studentIds = toObjectIds(query.studentId);
+  if (classIds.length) {
+    const inClass = await Student.find({ classId: { $in: classIds }, ...(studentIds.length ? { _id: { $in: studentIds } } : {}) })
+      .select('_id').lean();
+    studentIds = inClass.map(s => s._id);
+  }
+  const studentMatch = classIds.length || toObjectIds(query.studentId).length
+    ? { studentId: { $in: studentIds } }
+    : { studentId: { $ne: null } };
+
+  const [agg = {}] = await FrontOfficeComplaint.aggregate([ // $facet returns one document
+    { $match: { ...filter, type: { $in: ['Student', 'Parent'] } } },
+    { $sort: { createdAt: -1 } },
+    {
+      $facet: {
+        perStudent: [
+          { $match: studentMatch },
+          {
+            $group: {
+              _id: '$studentId',
+              byStudent: { $sum: { $cond: [{ $eq: ['$type', 'Student'] }, 1, 0] } },
+              byParent: { $sum: { $cond: [{ $eq: ['$type', 'Parent'] }, 1, 0] } },
+              total: { $sum: 1 },
+              closed: { $sum: { $cond: [COMPLAINT_CLOSED_EXPR, 1, 0] } },
+              items: { $push: COMPLAINT_ITEM_PUSH },
+            },
+          },
+        ],
+        unlinked: [{ $match: { studentId: null } }, { $count: 'n' }],
+      },
+    },
+  ]);
+
+  const students = await Student.find({ _id: { $in: (agg.perStudent || []).map(g => g._id) } })
+    .select('fName lName rollNumber classId').populate('classId', 'name').lean();
+  const studentById = new Map(students.map(st => [String(st._id), st]));
+
+  const rows = (agg.perStudent || []).map(g => {
+    const st = studentById.get(String(g._id));
+    const name = st ? fullName(st) : 'Deleted student record';
+    return {
+      _rowId: String(g._id),
+      dialog: complaintListDialog(detailAccess ? `${name} (${st?.rollNumber || '—'})` : maskValue(name, 2), g.items || [], detailAccess),
+      rollNumber: st?.rollNumber || '—',
+      studentName: detailAccess ? name : maskValue(name, 2),
+      className: st?.classId?.name || '—',
+      byStudent: g.byStudent,
+      byParent: g.byParent,
+      total: g.total,
+      open: g.total - g.closed,
+      closed: g.closed,
+    };
+  }).sort((a, b) => b.total - a.total || String(a.rollNumber).localeCompare(String(b.rollNumber)));
+
+  const sum = (k) => rows.reduce((t, r) => t + r[k], 0);
+  const unlinked = agg.unlinked?.[0]?.n || 0;
+  return {
+    selectedFilters: await namedFilterChips(query, range, [
+      sessionChip(sessionIds),
+      ['classId', 'Class', classIds, Class, (d) => d.name],
+      ['studentId', 'Student', toObjectIds(query.studentId), Student, (d) => `${fullName(d)} (${d.rollNumber})`],
+    ], [['status', 'Status']]),
+    kpis: [
+      { label: 'Students', value: formatNum(rows.length), tone: 'info' },
+      { label: 'Complaints', value: formatNum(sum('total')), tone: 'default' },
+      { label: 'Open', value: formatNum(sum('open')), tone: sum('open') > 0 ? 'warning' : 'default' },
+      { label: 'Closed', value: formatNum(sum('closed')), tone: 'success' },
+    ],
+    columns: [
+      { key: 'rollNumber', label: 'Roll No', align: 'left' },
+      { key: 'studentName', label: 'Student', align: 'left' },
+      { key: 'className', label: 'Class', align: 'left' },
+      { key: 'byStudent', label: 'By student', align: 'right' },
+      { key: 'byParent', label: 'By parent', align: 'right' },
+      { key: 'total', label: 'Total', align: 'right' },
+      { key: 'open', label: 'Open', align: 'right' },
+      { key: 'closed', label: 'Closed', align: 'right' },
+    ],
+    rows,
+    totalsRow: rows.length
+      ? {
+          rollNumber: 'Total', studentName: `${rows.length} student(s)`, className: '—',
+          byStudent: sum('byStudent'), byParent: sum('byParent'), total: sum('total'), open: sum('open'), closed: sum('closed'),
+        }
+      : null,
+    charts: [],
+    secondaryTables: [],
+    insight: {
+      severity: unlinked > 0 ? 'warning' : 'info',
+      message: `${sum('total')} complaint(s) from ${rows.length} student(s) / parent(s) from ${range.startStr} to ${range.endStr}. Closed = resolved, dismissed or rejected.`
+        + (unlinked > 0 ? ` ${unlinked} student/parent complaint(s) in this range are not linked to a student and are not listed.` : ''),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Page 56 — Complaint Resolution Rate: status of every complaint at the end of each day / week / month,
+// rebuilt from its step history (Created + Status steps), with what was received and closed in each period.
+// Resolution rate = closed in the period ÷ (open at the period start + received in the period).
+// ---------------------------------------------------------------------------
+
+function complaintPeriods(start, end, groupBy) {
+  const periods = [];
+  let cur = new Date(start.getFullYear(), start.getMonth(), start.getDate());
+  while (cur <= end) {
+    let next;
+    if (groupBy === 'month') next = new Date(cur.getFullYear(), cur.getMonth() + 1, 1);
+    else if (groupBy === 'week') next = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + (8 - (cur.getDay() || 7))); // next Monday
+    else next = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1);
+    const pEnd = new Date(Math.min(next.getTime() - 1, end.getTime()));
+    const label = groupBy === 'month'
+      ? cur.toLocaleString('en-GB', { month: 'short', year: 'numeric' })
+      : groupBy === 'week' ? `${formatDate(cur)} – ${formatDate(pEnd)}` : formatDate(cur);
+    periods.push({ start: cur, end: pEnd, label });
+    cur = next;
+  }
+  return periods;
+}
+
+async function buildComplaintResolutionRate(query = {}, ctxOrUser = null) {
+  const { permCtx } = await resolveContext(ctxOrUser);
+  const detailAccess = hasComplaintDetailAccess(permCtx);
+  const range = query.dateFrom || query.dateTo ? safeDateRange(query.dateFrom, query.dateTo, 30) : monthBounds();
+  const groupBy = ['week', 'month'].includes(String(query.groupBy || '').toLowerCase()) ? String(query.groupBy).toLowerCase() : 'day';
+
+  // Complaints that existed during the range and were not already closed before it
+  const match = {
+    createdAt: { $lte: range.end },
+    $or: [{ resolvedAt: null }, { resolvedAt: { $gte: range.start } }],
+  };
+  const sessionIds = applyMultiIdFilter(match, 'sessionId', query.sessionId);
+  const assignedIds = applyMultiIdFilter(match, 'assignedToIds', query.assignedTo);
+  const staffIds = applyMultiIdFilter(match, 'staffId', query.staffId);
+  const studentIds = applyMultiIdFilter(match, 'studentId', query.studentId);
+  applyMultiStringFilter(match, 'type', query.complainantType, { caseInsensitive: true });
+  applyMultiStringFilter(match, 'category', query.category, { caseInsensitive: true });
+  applyMultiStringFilter(match, 'priority', query.priority, { caseInsensitive: true });
+
+  // ponytail: one query, then every period re-walks the complaints in memory (fine at school volume; each row also
+  // carries its complaints for the row dialog). For very large ranges, bucket the steps in Mongo instead.
+  const complaints = await FrontOfficeComplaint.aggregate([
+    { $match: match },
+    { $sort: { createdAt: -1 } },
+    { $project: COMPLAINT_ITEM_FIELDS },
+  ]);
+
+  // Each complaint as its status changes over time; ones whose path cannot be rebuilt are left out (and counted)
+  const tracks = [];
+  let noHistory = 0;
+  for (const c of complaints) {
+    const steps = complaintStatusSteps(c);
+    if (!steps) { noHistory += 1; continue; }
+    tracks.push({ item: c, steps });
+  }
+  const statusAt = (steps, t) => {
+    let st = null;
+    for (const s2 of steps) { if (s2.at <= t) st = s2.to; else break; }
+    return st;
+  };
+  const isOpen = (st) => st && !COMPLAINT_CLOSED_STATUSES.includes(st);
+
+  const rows = complaintPeriods(range.start, range.end, groupBy).map(p => {
+    const before = new Date(p.start.getTime() - 1);
+    let received = 0; let started = 0; let resolved = 0; let rejected = 0;
+    let openAtStart = 0; let pending = 0; let inProgress = 0;
+    const counted = []; // complaints behind this row's numbers, with what each did in the period
+    for (const { item, steps } of tracks) {
+      const tags = [];
+      if (isOpen(statusAt(steps, before))) { openAtStart += 1; tags.push('Open at start'); }
+      for (const st of steps) {
+        if (st.at < p.start || st.at > p.end) continue;
+        if (st.created) { received += 1; tags.push('Received'); }
+        else if (st.to === 'In Progress') { started += 1; tags.push('Moved to In Progress'); }
+        else if (st.to === 'Resolved') { resolved += 1; tags.push('Resolved'); }
+        else if (COMPLAINT_CLOSED_STATUSES.includes(st.to)) { rejected += 1; tags.push(st.to); }
+        else tags.push(`Back to ${st.to}`);
+      }
+      const end = statusAt(steps, p.end);
+      if (end === 'Pending') { pending += 1; tags.push('Pending at end'); }
+      else if (end === 'In Progress') { inProgress += 1; tags.push('In Progress at end'); }
+      if (tags.length) counted.push({ ...item, involvement: tags.join(' · ') });
+    }
+    const base = openAtStart + received;
+    return {
+      _rowId: p.label,
+      dialog: complaintListDialog(p.label, counted, detailAccess, 'In this period'),
+      period: p.label,
+      openAtStart,
+      received,
+      started,
+      resolved,
+      rejected,
+      pending,
+      inProgress,
+      openAtEnd: pending + inProgress,
+      resolutionRate: base ? formatPct(resolved + rejected, base) : '—',
+      _rate: base ? pctValue(resolved + rejected, base) : 0,
+    };
+  });
+
+  const sum = (k) => rows.reduce((t, r) => t + r[k], 0);
+  const last = rows[rows.length - 1] || { pending: 0, inProgress: 0, openAtEnd: 0 };
+  const openAtRangeStart = rows[0]?.openAtStart || 0;
+  const closures = sum('resolved') + sum('rejected');
+  const overallBase = openAtRangeStart + sum('received');
+  const overallRate = overallBase ? formatPct(closures, overallBase) : '—';
+
+  return {
+    selectedFilters: await namedFilterChips(query, range, [
+      sessionChip(sessionIds),
+      ['assignedTo', 'Assigned staff', assignedIds, Staff, (d) => d.name],
+      ['staffId', 'Complainant staff', staffIds, Staff, (d) => d.name],
+      ['studentId', 'Student', studentIds, Student, (d) => `${fullName(d)} (${d.rollNumber})`],
+    ], [['groupBy', 'Group by'], ['complainantType', 'Complainant'], ['category', 'Category'], ['priority', 'Priority']]),
+    kpis: [
+      { label: 'Received', value: formatNum(sum('received')), tone: 'info' },
+      { label: 'Closed', value: formatNum(closures), tone: 'success' },
+      { label: 'Open at end', value: formatNum(last.openAtEnd), tone: last.openAtEnd > 0 ? 'warning' : 'default' },
+      { label: 'Resolution rate', value: overallRate, tone: 'default' },
+    ],
+    columns: [
+      { key: 'period', label: groupBy === 'month' ? 'Month' : groupBy === 'week' ? 'Week' : 'Day', align: 'left' },
+      { key: 'openAtStart', label: 'Open at start', align: 'right' },
+      { key: 'received', label: 'Received', align: 'right' },
+      { key: 'started', label: 'Moved to In Progress', align: 'right' },
+      { key: 'resolved', label: 'Resolved', align: 'right' },
+      { key: 'rejected', label: 'Rejected / Dismissed', align: 'right' },
+      { key: 'pending', label: 'Pending at end', align: 'right' },
+      { key: 'inProgress', label: 'In Progress at end', align: 'right' },
+      { key: 'openAtEnd', label: 'Open at end', align: 'right' },
+      { key: 'resolutionRate', label: 'Resolution rate', align: 'right' },
+    ],
+    rows,
+    totalsRow: rows.length
+      ? {
+          period: 'Total', openAtStart: openAtRangeStart, received: sum('received'), started: sum('started'),
+          resolved: sum('resolved'), rejected: sum('rejected'), pending: last.pending, inProgress: last.inProgress,
+          openAtEnd: last.openAtEnd, resolutionRate: overallRate,
+        }
+      : null,
+    charts: rows.length
+      ? [{
+          type: 'line',
+          title: 'Complaint status over time',
+          xKey: 'period',
+          data: rows,
+          series: [
+            { dataKey: 'pending', label: 'Pending at end' },
+            { dataKey: 'inProgress', label: 'In Progress at end' },
+            { dataKey: 'received', label: 'Received' },
+            { dataKey: 'resolved', label: 'Resolved' },
+          ],
+        }]
+      : [],
+    secondaryTables: [],
+    insight: {
+      severity: noHistory > 0 ? 'warning' : 'info',
+      message: `${tracks.length} complaint(s) tracked from ${range.startStr} to ${range.endStr}, grouped by ${groupBy}. `
+        + `Resolution rate = resolved + rejected/dismissed in the period ÷ (open at its start + received in it). Click a row to see the complaints behind it.`
+        + (noHistory > 0 ? ` ${noHistory} complaint(s) changed status before step history was recorded and the date of that change is unknown, so they are not counted.` : ''),
     },
   };
 }
@@ -503,23 +1038,37 @@ async function updateComplaintSlaAction(payload = {}, ctx = {}) {
     throw err;
   }
 
+  const next = {};
   if (payload.slaDueDate !== undefined && payload.slaDueDate !== '') {
-    complaint.slaDueDate = payload.slaDueDate ? new Date(payload.slaDueDate) : null;
+    next.slaDueDate = payload.slaDueDate ? new Date(payload.slaDueDate) : null;
   }
   if (payload.escalated !== undefined && payload.escalated !== '') {
-    complaint.escalated = parseBooleanFlag(payload.escalated, false);
-    complaint.escalatedAt = complaint.escalated ? new Date() : null;
+    next.escalated = parseBooleanFlag(payload.escalated, false);
   }
   if (payload.complainantNotified !== undefined && payload.complainantNotified !== '') {
     complaint.complainantNotified = parseBooleanFlag(payload.complainantNotified, false);
   }
-  if (payload.priority) complaint.priority = payload.priority;
-  if (payload.actionTaken !== undefined) complaint.actionTaken = String(payload.actionTaken);
-  if (payload.status) {
-    complaint.status = payload.status;
-    if (/resolved/i.test(payload.status) && !complaint.resolvedAt) {
-      complaint.resolvedAt = new Date();
-    }
+  if (payload.priority) next.priority = payload.priority;
+  if (payload.status) next.status = payload.status;
+  // same lifecycle dates + step history as the complaint form (compared against the stored values first)
+  const { set, history } = await require('../frontOffice.service')._trackChanges(
+    complaint, next, { id: ctx.reqUser?.id, name: ctx.reqUser?.name || ctx.reqUser?.email || 'Staff' }
+  );
+  Object.assign(complaint, next, set);
+  if (history.length) complaint.history = [...(complaint.history || []), ...history];
+  // The note goes into the complaint's remarks history (the same list the complaint screens show)
+  const remarkText = String(payload.remark || '').trim();
+  if (remarkText) {
+    const now = new Date();
+    complaint.remarks = complaint.remarks || [];
+    complaint.remarks.push({
+      text: remarkText,
+      remark: remarkText,
+      authorName: ctx.reqUser?.name || ctx.reqUser?.email || 'Staff',
+      authorId: mongoose.Types.ObjectId.isValid(ctx.reqUser?.id) ? ctx.reqUser.id : null,
+      date: now,
+      createdAt: now,
+    });
   }
 
   await complaint.save();
@@ -531,7 +1080,7 @@ async function updateComplaintSlaAction(payload = {}, ctx = {}) {
     subModule: 'SLA Tracker',
     action: 'UPDATE_COMPLAINT_SLA',
     actionType: 'UPDATE',
-    description: `Updated complaint CMP-${String(complaint._id).slice(-6).toUpperCase()} SLA/escalation`,
+    description: `Updated complaint ${complaint.caseId || complaint._id} SLA/escalation${remarkText ? ' with a remark' : ''}`,
     endpoint: '/api/reports/complaints-resolution-tracker/action',
     status: 'SUCCESS',
   }).catch(() => {});
@@ -2026,7 +2575,7 @@ async function buildManagementExceptions(query = {}) {
       .lean(),
     FrontOfficeComplaint.find(compQuery)
       .populate('assignedToIds', 'name')
-      .select('priority slaDueDate escalated createdAt assignedToIds')
+      .select('caseId priority slaDueDate escalated createdAt assignedToIds')
       .lean(),
   ]);
 
@@ -2146,7 +2695,7 @@ async function buildManagementExceptions(query = {}) {
       _domain: 'COMPLAINT',
       _severity: isOverdue ? 'OVERDUE' : 'HIGH',
       module: 'Complaints',
-      recordRef: `CMP-${String(c._id).slice(-6).toUpperCase()}`,
+      recordRef: c.caseId || '—',
       exception: `${c.priority || 'Medium'} priority complaint${isOverdue ? ' (SLA overdue)' : ''}`,
       ageOrValue: `${ageDays}d open`,
       owner: ownerNames,
@@ -2387,14 +2936,16 @@ const CATALOG = [
             ],
           },
           { key: 'slaDueDate', label: 'Target Date', type: 'date' },
-          { key: 'actionTaken', label: 'Action Note', type: 'text', placeholder: 'What step was taken?' },
+          { key: 'remark', label: 'Remark', type: 'text', placeholder: 'Added to the complaint remarks history' },
         ],
       },
     ],
     filterSchema: [
-      { key: 'dateFrom', label: 'From Date', type: 'date' },
-      { key: 'dateTo', label: 'To Date', type: 'date' },
-      { key: 'category', label: 'Category', type: 'text' },
+      { key: 'dateFrom', label: 'From Date', type: 'date', defaultValue: 'month-start' },
+      { key: 'dateTo', label: 'To Date', type: 'date', defaultValue: 'month-end' },
+      { key: 'sessionId', label: 'Academic Session', type: 'select', optionsSource: 'sessions' },
+      { key: 'assignedTo', label: 'Assigned Staff', type: 'select', optionsSource: 'staff' },
+      { key: 'category', label: 'Category', type: 'select', options: COMPLAINT_CATEGORIES },
       {
         key: 'priority',
         label: 'Priority',
@@ -2416,6 +2967,135 @@ const CATALOG = [
           { value: 'Pending', label: 'Pending' },
           { value: 'In Progress', label: 'In Progress' },
           { value: 'Resolved', label: 'Resolved' },
+        ],
+      },
+    ],
+  },
+  {
+    key: 'complaints-staff-report',
+    pageNumber: 54,
+    module: 'Complaints',
+    category: 'Complaints',
+    categoryKey: 'Complaints',
+    rbacModule: 'Complaints',
+    rbacSubModule: 'reports',
+    altRbacModule: 'Front Office',
+    altRbacSubModule: 'complaint',
+    title: 'Staff Complaint Report',
+    purpose: 'Per staff member: complaints they made and complaints assigned to them, with resolution status.',
+    filterSchema: [
+      { key: 'sessionId', label: 'Academic Session', type: 'select', optionsSource: 'sessions' },
+      { key: 'dateFrom', label: 'From Date', type: 'date', defaultValue: 'month-start' },
+      { key: 'dateTo', label: 'To Date', type: 'date', defaultValue: 'month-end' },
+      { key: 'staffId', label: 'Staff', type: 'select', optionsSource: 'staff' },
+      {
+        key: 'involvement',
+        label: 'Involvement',
+        type: 'select',
+        multi: false,
+        options: [
+          { value: 'ALL', label: 'Made or assigned' },
+          { value: 'MADE', label: 'Made by staff' },
+          { value: 'ASSIGNED', label: 'Assigned to staff' },
+        ],
+      },
+      {
+        key: 'status',
+        label: 'Status',
+        type: 'select',
+        options: [
+          { value: 'ALL', label: 'All' },
+          { value: 'Pending', label: 'Pending' },
+          { value: 'In Progress', label: 'In Progress' },
+          { value: 'Resolved', label: 'Resolved' },
+          { value: 'Rejected', label: 'Rejected' },
+        ],
+      },
+    ],
+  },
+  {
+    key: 'complaints-student-report',
+    pageNumber: 55,
+    module: 'Complaints',
+    category: 'Complaints',
+    categoryKey: 'Complaints',
+    rbacModule: 'Complaints',
+    rbacSubModule: 'reports',
+    altRbacModule: 'Front Office',
+    altRbacSubModule: 'complaint',
+    title: 'Student Complaint Report',
+    purpose: 'Per student: complaints made by the student or their parent, with resolution status.',
+    filterSchema: [
+      { key: 'sessionId', label: 'Academic Session', type: 'select', optionsSource: 'sessions' },
+      { key: 'dateFrom', label: 'From Date', type: 'date', defaultValue: 'month-start' },
+      { key: 'dateTo', label: 'To Date', type: 'date', defaultValue: 'month-end' },
+      { key: 'classId', label: 'Class', type: 'select', optionsSource: 'classes' },
+      { key: 'studentId', label: 'Student', type: 'select', optionsSource: 'students', searchable: true },
+      {
+        key: 'status',
+        label: 'Status',
+        type: 'select',
+        options: [
+          { value: 'ALL', label: 'All' },
+          { value: 'Pending', label: 'Pending' },
+          { value: 'In Progress', label: 'In Progress' },
+          { value: 'Resolved', label: 'Resolved' },
+          { value: 'Rejected', label: 'Rejected' },
+        ],
+      },
+    ],
+  },
+  {
+    key: 'complaints-resolution-rate',
+    pageNumber: 56,
+    module: 'Complaints',
+    category: 'Complaints',
+    categoryKey: 'Complaints',
+    rbacModule: 'Complaints',
+    rbacSubModule: 'reports',
+    altRbacModule: 'Front Office',
+    altRbacSubModule: 'complaint',
+    title: 'Complaint Resolution Rate',
+    purpose: 'How many complaints were pending, in progress and closed over time, and the share closed in each period.',
+    filterSchema: [
+      { key: 'dateFrom', label: 'From Date', type: 'date', defaultValue: 'month-start' },
+      { key: 'dateTo', label: 'To Date', type: 'date', defaultValue: 'month-end' },
+      {
+        key: 'groupBy',
+        label: 'Group By',
+        type: 'select',
+        multi: false,
+        defaultValue: 'day',
+        options: [
+          { value: 'day', label: 'Day' },
+          { value: 'week', label: 'Week' },
+          { value: 'month', label: 'Month' },
+        ],
+      },
+      { key: 'sessionId', label: 'Academic Session', type: 'select', optionsSource: 'sessions' },
+      { key: 'assignedTo', label: 'Assigned Staff', type: 'select', optionsSource: 'staff' },
+      { key: 'staffId', label: 'Complainant Staff', type: 'select', optionsSource: 'staff' },
+      { key: 'studentId', label: 'Student', type: 'select', optionsSource: 'students', searchable: true },
+      {
+        key: 'complainantType',
+        label: 'Complainant',
+        type: 'select',
+        options: [
+          { value: 'Student', label: 'Student' },
+          { value: 'Parent', label: 'Parent' },
+          { value: 'Staff', label: 'Staff' },
+        ],
+      },
+      { key: 'category', label: 'Category', type: 'select', options: COMPLAINT_CATEGORIES },
+      {
+        key: 'priority',
+        label: 'Priority',
+        type: 'select',
+        options: [
+          { value: 'Low', label: 'Low' },
+          { value: 'Medium', label: 'Medium' },
+          { value: 'High', label: 'High' },
+          { value: 'Critical', label: 'Critical' },
         ],
       },
     ],
@@ -2752,6 +3432,9 @@ const CATALOG = [
 const HANDLERS = {
   'front-office-visitor-inquiry': buildFrontOfficeVisitorInquiry,
   'complaints-resolution-tracker': buildComplaintsResolutionTracker,
+  'complaints-staff-report': buildStaffComplaintReport,
+  'complaints-student-report': buildStudentComplaintReport,
+  'complaints-resolution-rate': buildComplaintResolutionRate,
   'boarding-hostel-occupancy': buildBoardingHostelOccupancy,
   'inventory-stock-on-hand': buildInventoryStockOnHand,
   'inventory-purchase-grn': buildInventoryPurchaseGrn,
@@ -2776,6 +3459,9 @@ module.exports = {
   ACTIONS,
   buildFrontOfficeVisitorInquiry,
   buildComplaintsResolutionTracker,
+  buildStaffComplaintReport,
+  buildStudentComplaintReport,
+  buildComplaintResolutionRate,
   buildBoardingHostelOccupancy,
   buildInventoryStockOnHand,
   buildInventoryPurchaseGrn,

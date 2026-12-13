@@ -110,14 +110,61 @@ VisitorSchema.set('toJSON', { virtuals: true });
 VisitorSchema.set('toObject', { virtuals: true });
 
 // Complaint
+// Categories offered by the complaint forms and the report filters (value is stored, label is shown)
+const COMPLAINT_CATEGORIES = [
+  { value: 'General', label: 'General Issue' },
+  { value: 'Academic', label: 'Academic / Curriculum' },
+  { value: 'Maintenance', label: 'Maintenance & Facilities' },
+  { value: 'Discipline', label: 'Student Discipline' },
+  { value: 'Administrative', label: 'Administrative / HR' },
+  { value: 'Technical', label: 'IT / Computer Lab / Equipment' },
+  { value: 'Other', label: 'Other' },
+];
+const formatComplaintCaseId = (seq) => `CMP-${String(seq).padStart(5, '0')}`;
+const COMPLAINT_STATUSES = ['Pending', 'In Progress', 'Resolved', 'Rejected', 'Dismissed'];
+const COMPLAINT_CLOSED_STATUSES = ['Resolved', 'Rejected', 'Dismissed'];
+/** 'In_Progress' / 'pending' / 'resolved' … → one display label */
+const complaintStatusLabel = (status) => {
+  const key = String(status || 'Pending').replace(/_/g, ' ').trim().toLowerCase();
+  return COMPLAINT_STATUSES.find((st) => st.toLowerCase() === key) || String(status);
+};
+
+/**
+ * A complaint's status over time, oldest first: [{ at, to, from, created, derived }].
+ * Built from the recorded Created / Status steps. Complaints saved before step history existed are filled in only
+ * with what their stored fields prove: every complaint is created as Pending (at createdAt), and a closed complaint
+ * closed at resolvedAt. Returns null when the path cannot be known (an unrecorded status change with no date).
+ */
+const complaintStatusSteps = (c) => {
+  const steps = (c.history || [])
+    .filter((h) => h.action === 'Created' || h.action === 'Status')
+    .map((h) => ({ at: new Date(h.at), to: complaintStatusLabel(h.to), from: h.from ? complaintStatusLabel(h.from) : '', created: h.action === 'Created', derived: false }))
+    .sort((a, b) => a.at - b.at);
+  if (!steps.some((st) => st.created)) {
+    if (!c.createdAt) return null;
+    if (steps[0] && steps[0].from !== 'Pending') return null; // it changed before history was recorded, date unknown
+    steps.unshift({ at: new Date(c.createdAt), to: 'Pending', from: '', created: true, derived: true });
+  }
+  const last = steps[steps.length - 1];
+  const current = complaintStatusLabel(c.status);
+  if (last.to !== current) {
+    // reached its current status without a recorded step: only a close with a resolved date is known
+    if (!COMPLAINT_CLOSED_STATUSES.includes(current) || !c.resolvedAt || new Date(c.resolvedAt) < last.at) return null;
+    steps.push({ at: new Date(c.resolvedAt), to: current, from: last.to, created: false, derived: true });
+  }
+  return steps;
+};
 const ComplaintSchema = new mongoose.Schema({
+  caseId: { type: String }, // CMP-00001…, assigned on create from the 'complaintCase' counter
   type: { type: String, default: 'Student' },
   complainantName: { type: String, required: true },
   contact: { type: String, default: '' },
   details: { type: String, required: true },
   subject: { type: String, default: '' },
   category: { type: String, default: 'General' },
-  staffId: { type: mongoose.Schema.Types.ObjectId, ref: 'Staff' },
+  staffId: { type: mongoose.Schema.Types.ObjectId, ref: 'Staff' }, // complainant when type is Staff
+  studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Student', default: null }, // complainant (or their child) when type is Student/Parent
+  sessionId: { type: mongoose.Schema.Types.ObjectId, ref: 'AcademicSession', default: null },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   status: {
     type: String,
@@ -132,14 +179,37 @@ const ComplaintSchema = new mongoose.Schema({
   actionTaken: { type: String, default: '' },
   complainantNotified: { type: Boolean, default: false },
   resolvedAt: { type: Date, default: null },
+  // Every step the complaint went through (created, status / priority / escalation / target date / assignment changes)
+  history: [{
+    _id: false,
+    at: { type: Date, default: Date.now },
+    action: { type: String, required: true }, // Created | Status | Priority | Escalation | Target date | Assigned
+    from: { type: String, default: '' },
+    to: { type: String, default: '' },
+    byName: { type: String, default: '' },
+    byId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  }],
   remarks: [{
     text: { type: String, default: '' },
     remark: { type: String, default: '' },
     authorName: { type: String, default: 'Staff' },
+    authorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     date: { type: Date, default: Date.now },
     createdAt: { type: Date, default: Date.now }
   }]
 }, { timestamps: true });
+
+// New complaints get the next case ID and land in the active session unless one is given
+// (covers front-office and teacher submissions)
+ComplaintSchema.pre('save', async function () {
+  if (!this.isNew) return;
+  if (!this.caseId) this.caseId = formatComplaintCaseId(await mongoose.model('Counter').next('complaintCase'));
+  if (this.sessionId) return;
+  const active = await mongoose.model('AcademicSession').findOne({ isActive: true }).select('_id').lean();
+  if (active) this.sessionId = active._id;
+});
+ComplaintSchema.index({ sessionId: 1, createdAt: -1 });
+ComplaintSchema.index({ caseId: 1 }, { unique: true, partialFilterExpression: { caseId: { $type: 'string' } } });
 
 ComplaintSchema.virtual('id').get(function () {
   return this._id.toHexString();
@@ -184,5 +254,11 @@ module.exports = {
   FrontOfficeInquiry,
   FrontOfficeVisitor,
   FrontOfficeComplaint,
-  FrontOfficeContact
+  FrontOfficeContact,
+  formatComplaintCaseId,
+  COMPLAINT_CATEGORIES,
+  COMPLAINT_STATUSES,
+  COMPLAINT_CLOSED_STATUSES,
+  complaintStatusLabel,
+  complaintStatusSteps
 };

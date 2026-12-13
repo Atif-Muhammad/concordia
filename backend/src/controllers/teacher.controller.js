@@ -189,7 +189,7 @@ class TeacherController {
       const frontOfficeService = require('../services/frontOffice.service');
       const id = req.params.id;
       const { remark } = req.body;
-      const author = req.user?.name || 'Teacher';
+      const author = { id: req.user?.id, name: req.user?.name || 'Teacher' };
       const updated = await frontOfficeService.addComplaintRemark(id, remark, author);
       res.json(updated);
     } catch (err) {

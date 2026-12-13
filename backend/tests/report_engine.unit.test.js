@@ -77,13 +77,13 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
   }
 
   it('registers all active unique report templates with zero campus references', () => {
-    assert.strictEqual(REPORT_CATALOG.length, 49);
+    assert.strictEqual(REPORT_CATALOG.length, 52);
 
     const pages = REPORT_CATALOG.map((r) => r.pageNumber).sort((a, b) => a - b);
-    assert.strictEqual(pages.length, 49);
+    assert.strictEqual(pages.length, 52);
 
     const keys = new Set(REPORT_CATALOG.map((r) => r.key));
-    assert.strictEqual(keys.size, 49);
+    assert.strictEqual(keys.size, 52);
 
     const serialized = JSON.stringify(REPORT_CATALOG).toLowerCase();
     assert(!serialized.includes('campusname'));

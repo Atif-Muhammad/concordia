@@ -291,7 +291,8 @@ class TeacherService {
       staffId: primaryStaffId || user?.refId,
       createdBy: user?._id || user?.id,
       status: 'Pending',
-      remarks: []
+      remarks: [],
+      history: (await require('./frontOffice.service')._trackChanges(null, { status: 'Pending' }, { id: user?.id, name: user?.name || complainantName })).history
     });
 
     return complaint;
@@ -322,21 +323,25 @@ class TeacherService {
   async updateAssignedComplaintStatus(complaintId, status, user, remark) {
     const { FrontOfficeComplaint } = require('../models');
     const normStatus = status === 'In_Progress' ? 'In Progress' : status;
-    const updateData = { status: normStatus };
+    const current = await FrontOfficeComplaint.findById(complaintId).select('status resolvedAt').lean();
+    const { set, history } = await require('./frontOffice.service')
+      ._trackChanges(current || {}, { status: normStatus }, { id: user?.id, name: user?.name || 'Teacher' });
+    const updateData = { status: normStatus, ...set };
 
     const author = user?.name || 'Teacher';
-    const pushObj = {};
+    const pushObj = history.length ? { history: { $each: history } } : {};
     if (remark && remark.trim()) {
       pushObj.remarks = {
         text: remark.trim(),
         remark: remark.trim(),
         authorName: author,
+        authorId: user?.id || null,
         date: new Date(),
         createdAt: new Date()
       };
     }
 
-    const updateQuery = pushObj.remarks
+    const updateQuery = Object.keys(pushObj).length
       ? { $set: updateData, $push: pushObj }
       : { $set: updateData };
 

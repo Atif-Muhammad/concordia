@@ -410,6 +410,27 @@ export const MODULE_REPORT_LISTS = {
       icon: ShieldAlert,
       badge: "#39",
     },
+    {
+      key: "complaints-staff-report",
+      title: "Staff Complaint Report",
+      description: "Complaints each staff member made and complaints assigned to them.",
+      icon: Users,
+      badge: "#54",
+    },
+    {
+      key: "complaints-student-report",
+      title: "Student Complaint Report",
+      description: "Complaints made by each student or their parent.",
+      icon: Users,
+      badge: "#55",
+    },
+    {
+      key: "complaints-resolution-rate",
+      title: "Complaint Resolution Rate",
+      description: "Pending, in progress and closed complaints over time, and the share closed per period.",
+      icon: TrendingUp,
+      badge: "#56",
+    },
   ],
   Executive: [
     {

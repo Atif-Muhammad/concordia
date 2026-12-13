@@ -113,6 +113,9 @@ test('Catalog & handler exports for Pages 32-48 match exact keys without campus 
     [
       [38, 'front-office-visitor-inquiry'],
       [39, 'complaints-resolution-tracker'],
+      [54, 'complaints-staff-report'],
+      [55, 'complaints-student-report'],
+      [56, 'complaints-resolution-rate'],
       [40, 'boarding-hostel-occupancy'],
       [41, 'inventory-stock-on-hand'],
       [42, 'inventory-purchase-grn'],

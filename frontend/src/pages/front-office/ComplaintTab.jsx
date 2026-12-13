@@ -40,27 +40,20 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Popover, PopoverTrigger, PopoverContent } from "@/components/ui/popover";
-import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from "@/components/ui/command";
+import { SearchableSelect } from "@/components/ui/SearchableSelect";
+import { CheckboxMultiSelect } from "@/components/ui/CheckboxMultiSelect";
+import { DatePicker } from "@/components/ui/date-picker";
+import { formatLocalDate } from "@/lib/utils";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Badge } from "@/components/ui/badge";
 import {
   MessageSquare,
-  Users,
   User,
   Edit,
   Trash2,
   Eye,
   Search,
   Plus,
-  Check,
-  X,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import usePermissions from "@/hooks/usePermissions";
@@ -70,10 +63,113 @@ import {
   updateComplaint as updateComplaintApi,
   delComplaint as delComplaintApi,
   getEmployeesByDept,
+  getAcademicSessions,
+  searchStudents,
   addComplaintRemark as addComplaintRemarkApi,
 } from "../../../config/apis";
 
-const getStatusColor = (status) => {
+const idOf = (v) => (v && typeof v === "object" ? v.id || v._id : v) || "";
+const studentName = (s) => [s?.fName, s?.lName].filter(Boolean).join(" ");
+const emptyComplaintForm = (sessionId = "") => ({
+  type: "Student",
+  complainantName: "",
+  contact: "",
+  details: "",
+  subject: "",
+  status: "Pending",
+  assignedToIds: [],
+  studentId: "",
+  staffId: "",
+  sessionId,
+  priority: "Medium",
+  escalated: "false",
+  slaDueDate: "",
+  category: "General",
+});
+
+export const PRIORITIES = ["Low", "Medium", "High", "Critical"];
+// Same values as the backend's COMPLAINT_CATEGORIES (models/FrontOffice.js)
+export const COMPLAINT_CATEGORIES = [
+  { value: "General", label: "General Issue" },
+  { value: "Academic", label: "Academic / Curriculum" },
+  { value: "Maintenance", label: "Maintenance & Facilities" },
+  { value: "Discipline", label: "Student Discipline" },
+  { value: "Administrative", label: "Administrative / HR" },
+  { value: "Technical", label: "IT / Computer Lab / Equipment" },
+  { value: "Other", label: "Other" },
+];
+const categoryLabel = (v) => COMPLAINT_CATEGORIES.find((c) => c.value === v)?.label || v || "General Issue";
+
+export const EMPTY_COMPLAINT_FILTERS = { sessionIds: [], assignedTo: "", priority: [], escalated: "", targetBy: "" };
+
+/** Filter bar shared by Front Office → Complaints and My Assigned Complaints (values go to getComplaints / getMyComplaints). */
+export function ComplaintFilters({ value, onChange, sessionOptions, staffOptions }) {
+  const set = (key) => (v) => onChange({ ...value, [key]: v });
+  const active = value.sessionIds.length || value.assignedTo || value.priority.length || value.escalated || value.targetBy;
+  return (
+    <>
+      <CheckboxMultiSelect
+        title="Sessions"
+        placeholder="All sessions"
+        options={sessionOptions}
+        selected={value.sessionIds}
+        onChange={set("sessionIds")}
+        className="w-[150px] h-8 sm:h-9"
+      />
+      <SearchableSelect
+        options={staffOptions}
+        value={value.assignedTo}
+        onChange={set("assignedTo")}
+        placeholder="Assigned staff"
+        allLabel="All assigned staff"
+        searchPlaceholder="Search staff..."
+        className="w-[160px] h-8 sm:h-9"
+      />
+      <CheckboxMultiSelect
+        title="Priorities"
+        placeholder="All priorities"
+        options={PRIORITIES.map((p) => ({ value: p, label: p }))}
+        selected={value.priority}
+        onChange={set("priority")}
+        className="w-[140px] h-8 sm:h-9"
+      />
+      <Select value={value.escalated || "all"} onValueChange={(v) => set("escalated")(v === "all" ? "" : v)}>
+        <SelectTrigger className="w-[145px] h-8 sm:h-9 text-xs">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">All escalation levels</SelectItem>
+          <SelectItem value="true">Escalated</SelectItem>
+          <SelectItem value="false">Normal handling</SelectItem>
+        </SelectContent>
+      </Select>
+      <DatePicker
+        value={value.targetBy}
+        onChange={(v) => set("targetBy")(v || "")}
+        placeholder="Target date by"
+        className="w-[150px] h-8 sm:h-9"
+      />
+      {active ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-8 sm:h-9 px-2 text-xs text-muted-foreground hover:text-foreground"
+          onClick={() => onChange(EMPTY_COMPLAINT_FILTERS)}
+        >
+          Reset
+        </Button>
+      ) : null}
+    </>
+  );
+}
+const priorityColor = (p) =>
+  ({
+    Low: "bg-slate-50 text-slate-700 border-slate-200",
+    High: "bg-orange-50 text-orange-700 border-orange-200",
+    Critical: "bg-red-50 text-red-700 border-red-200",
+  })[p] || "bg-sky-50 text-sky-700 border-sky-200";
+
+export const getStatusColor = (status) => {
   switch (status?.toLowerCase()) {
     case "pending":
       return "bg-yellow-50 text-yellow-700 border-yellow-200";
@@ -98,7 +194,7 @@ export default function ComplaintTab() {
   const [editingComplaint, setEditingComplaint] = useState(null);
   const [dateFilter, setDateFilter] = useState();
   const [complaintNameSearch, setComplaintNameSearch] = useState("");
-  const [employeeSearch, setEmployeeSearch] = useState("");
+  const [listFilters, setListFilters] = useState(EMPTY_COMPLAINT_FILTERS);
 
   const [deleteDialog, setDeleteDialog] = useState({ open: false, id: "", name: "" });
   const [viewDetailsDialog, setViewDetailsDialog] = useState({
@@ -106,26 +202,42 @@ export default function ComplaintTab() {
     data: null,
   });
 
-  const [complaintForm, setComplaintForm] = useState({
-    type: "Student",
-    complainantName: "",
-    contact: "",
-    details: "",
-    subject: "",
-    status: "Pending",
-    assignedToIds: [],
-  });
+  const [complaintForm, setComplaintForm] = useState(emptyComplaintForm);
 
   const { data: employees = [] } = useQuery({
-    queryKey: ["employees", employeeSearch],
-    queryFn: () => getEmployeesByDept("", employeeSearch),
-    enabled: true,
+    queryKey: ["employees", ""],
+    queryFn: () => getEmployeesByDept("", ""),
   });
+  const { data: sessions = [] } = useQuery({
+    queryKey: ["academicSessions"],
+    queryFn: getAcademicSessions,
+  });
+  // same key/query as the report engine's searchable student list, so the cache is shared
+  const { data: students = [], isLoading: studentsLoading } = useQuery({
+    queryKey: ["ref-students-all"],
+    queryFn: () => searchStudents("", { status: "all", limit: 5000 }).then((r) => (Array.isArray(r) ? r : r?.students || [])),
+    enabled: complaintDialog,
+    staleTime: 5 * 60_000,
+  });
+  const activeSessionId = idOf(sessions.find((s) => s.isActive));
+
+  const sessionOptions = useMemo(() => sessions.map((s) => ({ value: idOf(s), label: s.name })), [sessions]);
+  const staffOptions = useMemo(
+    () => employees.map((e) => ({ value: idOf(e), label: e.name, amount: e.empDepartment, keywords: e.staffId })),
+    [employees]
+  );
+  const studentOptions = useMemo(
+    () => students.map((st) => ({
+      value: idOf(st),
+      label: `${studentName(st)} (${st.rollNumber})`,
+      keywords: `${st.fatherOrguardian || ""} ${st.parentOrGuardianPhone || ""}`,
+    })),
+    [students]
+  );
 
   const { data: complaints = [] } = useQuery({
-    queryKey: ["complaints", dateFilter?.toDateString()],
-    queryFn: () => getComplaints(dateFilter),
-    enabled: true,
+    queryKey: ["complaints", dateFilter?.toDateString(), listFilters],
+    queryFn: () => getComplaints(dateFilter, listFilters),
   });
 
   const createComplaintMutation = useMutation({
@@ -208,22 +320,38 @@ export default function ComplaintTab() {
   };
 
   const closeComplaintDialog = () => {
-    setComplaintForm({
-      type: "Student",
-      complainantName: "",
-      contact: "",
-      details: "",
-      subject: "",
-      status: "Pending",
-      assignedToIds: [],
-    });
+    setComplaintForm(emptyComplaintForm());
     setEditingComplaint(null);
     setComplaintDialog(false);
+  };
+
+  // Picking the linked student/staff fills name + contact (still editable)
+  const pickStudent = (id) => {
+    const st = students.find((x) => idOf(x) === id);
+    setComplaintForm((f) => ({
+      ...f,
+      studentId: id,
+      complainantName: st ? (f.type === "Parent" ? st.fatherOrguardian : studentName(st)) || f.complainantName : f.complainantName,
+      contact: st?.parentOrGuardianPhone || f.contact,
+    }));
+  };
+  const pickStaff = (id) => {
+    const emp = employees.find((x) => idOf(x) === id);
+    setComplaintForm((f) => ({
+      ...f,
+      staffId: id,
+      complainantName: emp?.name || f.complainantName,
+      contact: emp?.phone || f.contact,
+    }));
   };
 
   const handleComplaintSubmit = () => {
     if (!complaintForm.complainantName || !complaintForm.details) {
       toast({ title: "Please fill required fields", variant: "destructive" });
+      return;
+    }
+    if (complaintForm.type === "Staff" ? !complaintForm.staffId : !complaintForm.studentId) {
+      toast({ title: `Select the ${complaintForm.type === "Staff" ? "staff member" : "student"}`, variant: "destructive" });
       return;
     }
 
@@ -254,6 +382,13 @@ export default function ComplaintTab() {
       subject: complaint.subject || "",
       status: complaint.status || "Pending",
       assignedToIds: ids,
+      studentId: idOf(complaint.studentId),
+      staffId: idOf(complaint.staffId),
+      sessionId: idOf(complaint.sessionId),
+      priority: complaint.priority || "Medium",
+      escalated: complaint.escalated ? "true" : "false",
+      slaDueDate: complaint.slaDueDate ? formatLocalDate(new Date(complaint.slaDueDate)) : "",
+      category: complaint.category || "General",
     });
     setEditingComplaint(complaint);
     setComplaintDialog(true);
@@ -263,7 +398,7 @@ export default function ComplaintTab() {
     () =>
       (complaints || []).filter((complaint) =>
         !complaintNameSearch.trim() ||
-        String(complaint.complainantName || "")
+        `${complaint.complainantName || ""} ${complaint.caseId || ""}`
           .toLowerCase()
           .includes(complaintNameSearch.trim().toLowerCase())
       ),
@@ -284,10 +419,16 @@ export default function ComplaintTab() {
               <Input
                 value={complaintNameSearch}
                 onChange={(e) => setComplaintNameSearch(e.target.value)}
-                placeholder="Search by name"
+                placeholder="Search name or case ID"
                 className="w-full sm:w-[180px] lg:w-[220px] pl-8 h-8 sm:h-9 text-xs sm:text-sm"
               />
             </div>
+            <ComplaintFilters
+              value={listFilters}
+              onChange={setListFilters}
+              sessionOptions={sessionOptions}
+              staffOptions={staffOptions}
+            />
             <div className="flex items-center gap-1.5">
               <Popover>
                 <PopoverTrigger asChild>
@@ -319,7 +460,14 @@ export default function ComplaintTab() {
 
             {canCreate && (
               <DialogTrigger asChild>
-                <Button size="sm" className="h-8 sm:h-9 text-xs sm:text-sm" onClick={() => setEditingComplaint(null)}>
+                <Button
+                  size="sm"
+                  className="h-8 sm:h-9 text-xs sm:text-sm"
+                  onClick={() => {
+                    setEditingComplaint(null);
+                    setComplaintForm(emptyComplaintForm(activeSessionId));
+                  }}
+                >
                   <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1 sm:mr-2" />
                   Register
                 </Button>
@@ -337,7 +485,7 @@ export default function ComplaintTab() {
                   <Select
                     value={complaintForm.type}
                     onValueChange={(v) =>
-                      setComplaintForm({ ...complaintForm, type: v })
+                      setComplaintForm({ ...complaintForm, type: v, studentId: "", staffId: "" })
                     }
                   >
                     <SelectTrigger>
@@ -352,7 +500,50 @@ export default function ComplaintTab() {
                 </div>
 
                 <div>
-                  <Label>Name *</Label>
+                  <Label>{complaintForm.type === "Staff" ? "Staff Member *" : "Student *"}</Label>
+                  {complaintForm.type === "Staff" ? (
+                    <SearchableSelect
+                      options={staffOptions}
+                      value={complaintForm.staffId}
+                      onChange={pickStaff}
+                      allowAll={false}
+                      placeholder="Search staff"
+                      searchPlaceholder="Name, department or staff ID..."
+                      className="mt-1 h-10"
+                    />
+                  ) : (
+                    <SearchableSelect
+                      options={studentOptions}
+                      value={complaintForm.studentId}
+                      onChange={pickStudent}
+                      allowAll={false}
+                      isLoading={studentsLoading}
+                      placeholder="Search student"
+                      searchPlaceholder="Name, roll no, father name or phone..."
+                      className="mt-1 h-10"
+                    />
+                  )}
+                </div>
+
+                <div>
+                  <Label>Academic Session</Label>
+                  <Select
+                    value={complaintForm.sessionId || undefined}
+                    onValueChange={(v) => setComplaintForm({ ...complaintForm, sessionId: v })}
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Select session" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {sessionOptions.map((o) => (
+                        <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div>
+                  <Label>{complaintForm.type === "Parent" ? "Parent Name *" : "Name *"}</Label>
                   <Input
                     value={complaintForm.complainantName}
                     onChange={(e) =>
@@ -379,6 +570,23 @@ export default function ComplaintTab() {
                 </div>
 
                 <div>
+                  <Label>Category</Label>
+                  <Select
+                    value={complaintForm.category}
+                    onValueChange={(v) => setComplaintForm({ ...complaintForm, category: v })}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {COMPLAINT_CATEGORIES.map((c) => (
+                        <SelectItem key={c.value} value={c.value}>{c.label}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div>
                   <Label>Subject *</Label>
                   <Input
                     value={complaintForm.subject}
@@ -389,82 +597,58 @@ export default function ComplaintTab() {
                 </div>
 
                 <div>
-                  <Label>Assign To Employees</Label>
-                  <Popover>
-                    <PopoverTrigger asChild>
-                      <Button
-                        variant="outline"
-                        role="combobox"
-                        className="w-full justify-between mt-1 h-auto min-h-[40px] py-2"
-                      >
-                        <div className="flex flex-wrap gap-1">
-                          {complaintForm.assignedToIds?.length > 0 ? (
-                            complaintForm.assignedToIds.map((id) => (
-                              <Badge
-                                key={id}
-                                variant="secondary"
-                                className="flex items-center gap-1"
-                              >
-                                {employees.find((e) => e.id === id)?.name || id}
-                                <X
-                                  className="h-3 w-3 cursor-pointer hover:text-destructive"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    const ids = complaintForm.assignedToIds || [];
-                                    setComplaintForm({
-                                      ...complaintForm,
-                                      assignedToIds: ids.filter((aid) => aid !== id),
-                                    });
-                                  }}
-                                />
-                              </Badge>
-                            ))
-                          ) : (
-                            "Select Employees"
-                          )}
-                        </div>
-                        <Users className="ml-2 h-4 w-4 shrink-0 opacity-50" />
-                      </Button>
-                    </PopoverTrigger>
-                    <PopoverContent className="w-[400px] p-0">
-                      <Command>
-                        <CommandInput
-                          placeholder="Search employee..."
-                          onValueChange={setEmployeeSearch}
-                        />
-                        <CommandList>
-                          <CommandEmpty>No employee found.</CommandEmpty>
-                          <CommandGroup>
-                            {employees.map((employee) => (
-                              <CommandItem
-                                key={employee.id}
-                                value={employee.name}
-                                onSelect={() => {
-                                  const ids = complaintForm.assignedToIds || [];
-                                  const newIds = ids.includes(employee.id)
-                                    ? ids.filter((id) => id !== employee.id)
-                                    : [...ids, employee.id];
-                                  setComplaintForm({
-                                    ...complaintForm,
-                                    assignedToIds: newIds,
-                                  });
-                                }}
-                              >
-                                <Check
-                                  className={`mr-2 h-4 w-4 ${
-                                    complaintForm.assignedToIds?.includes(employee.id)
-                                      ? "opacity-100"
-                                      : "opacity-0"
-                                  }`}
-                                />
-                                {employee.name} - {employee.empDepartment}
-                              </CommandItem>
-                            ))}
-                          </CommandGroup>
-                        </CommandList>
-                      </Command>
-                    </PopoverContent>
-                  </Popover>
+                  <Label>Assign to Staff</Label>
+                  <CheckboxMultiSelect
+                    title="Staff"
+                    placeholder="Select staff"
+                    options={staffOptions}
+                    selected={complaintForm.assignedToIds || []}
+                    onChange={(ids) => setComplaintForm({ ...complaintForm, assignedToIds: ids })}
+                    className="mt-1 h-10"
+                  />
+                </div>
+
+                <div>
+                  <Label>Priority</Label>
+                  <Select
+                    value={complaintForm.priority}
+                    onValueChange={(v) => setComplaintForm({ ...complaintForm, priority: v })}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {PRIORITIES.map((p) => (
+                        <SelectItem key={p} value={p}>{p}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div>
+                  <Label>Escalate Case</Label>
+                  <Select
+                    value={complaintForm.escalated}
+                    onValueChange={(v) => setComplaintForm({ ...complaintForm, escalated: v })}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="false">Normal Handling</SelectItem>
+                      <SelectItem value="true">Escalate Case</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div>
+                  <Label>Target Date</Label>
+                  <DatePicker
+                    value={complaintForm.slaDueDate}
+                    onChange={(v) => setComplaintForm({ ...complaintForm, slaDueDate: v || "" })}
+                    placeholder="Resolve by"
+                    className="mt-1 w-full h-10"
+                  />
                 </div>
               </div>
 
@@ -494,11 +678,13 @@ export default function ComplaintTab() {
         <Table>
           <TableHeader>
             <TableRow>
+              <TableHead className="hidden sm:table-cell py-2 px-3 text-sm">Case ID</TableHead>
               <TableHead className="hidden sm:table-cell py-2 px-3 text-sm">Date</TableHead>
               <TableHead className="hidden md:table-cell py-2 px-3 text-sm">Type</TableHead>
               <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm">Complainant / Subject</TableHead>
               <TableHead className="hidden lg:table-cell py-2 px-3 text-sm">Subject</TableHead>
               <TableHead className="hidden xl:table-cell py-2 px-3 text-sm">Assigned To</TableHead>
+              <TableHead className="hidden md:table-cell py-2 px-3 text-sm">Priority</TableHead>
               <TableHead className="py-2 px-2 sm:px-3 text-xs sm:text-sm">Status</TableHead>
               <TableHead className="hidden sm:table-cell py-2 px-3 text-sm text-right">Actions</TableHead>
             </TableRow>
@@ -507,7 +693,7 @@ export default function ComplaintTab() {
             {filteredComplaints?.length === 0 ? (
               <TableRow>
                 <TableCell
-                  colSpan={7}
+                  colSpan={9}
                   className="py-6 px-3 text-xs sm:text-sm text-center text-muted-foreground"
                 >
                   No complaints recorded yet.
@@ -525,14 +711,22 @@ export default function ComplaintTab() {
                     })
                   }
                 >
+                  <TableCell className="hidden sm:table-cell py-2 px-3 text-sm font-mono text-xs whitespace-nowrap">
+                    {complaint.caseId || "—"}
+                  </TableCell>
                   <TableCell className="hidden sm:table-cell py-2 px-3 text-sm">
                     {complaint.createdAt?.split("T")[0]}
                   </TableCell>
                   <TableCell className="hidden md:table-cell py-2 px-3 text-sm">{complaint.type}</TableCell>
                   <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm font-medium">
                     <div className="font-semibold text-foreground">{complaint.complainantName}</div>
+                    {complaint.type === "Parent" && complaint.studentId?.fName && (
+                      <div className="text-[11px] text-muted-foreground">
+                        re: {studentName(complaint.studentId)} ({complaint.studentId.rollNumber})
+                      </div>
+                    )}
                     <div className="text-[11px] text-muted-foreground sm:hidden mt-0.5 line-clamp-1">
-                      {complaint.type} · {complaint.subject || "No subject"}
+                      {complaint.caseId || "—"} · {complaint.type} · {complaint.subject || "No subject"}
                     </div>
                     <div className="text-[10px] text-muted-foreground sm:hidden mt-0.5">
                       {complaint.createdAt?.split("T")[0]}
@@ -563,6 +757,16 @@ export default function ComplaintTab() {
                         </span>
                       )}
                     </div>
+                  </TableCell>
+                  <TableCell className="hidden md:table-cell py-2 px-3 text-sm">
+                    <span className={`inline-block px-2 py-0.5 rounded-full text-[11px] font-semibold border ${priorityColor(complaint.priority)}`}>
+                      {complaint.priority || "Medium"}
+                    </span>
+                    {complaint.escalated && (
+                      <span className="ml-1 inline-block px-1.5 py-0.5 rounded-full text-[10px] font-semibold border bg-red-50 text-red-700 border-red-200">
+                        Escalated
+                      </span>
+                    )}
                   </TableCell>
                   <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm">
                     {canUpdate ? (
@@ -697,15 +901,18 @@ export default function ComplaintTab() {
         open={viewDetailsDialog.open}
         onOpenChange={(open) => setViewDetailsDialog((prev) => ({ ...prev, open }))}
       >
-        <DialogContent className="max-h-[90vh] md:max-w-[680px] overflow-y-auto">
+        <DialogContent className="max-h-[90vh] md:max-w-[680px] overflow-y-auto overflow-x-hidden">
           <DialogHeader>
             <DialogTitle className="text-xl font-semibold border-b pb-4">
               Complaint Details
+              {viewDetailsDialog.data?.caseId && (
+                <span className="ml-2 font-mono text-sm text-muted-foreground">{viewDetailsDialog.data.caseId}</span>
+              )}
             </DialogTitle>
           </DialogHeader>
           {viewDetailsDialog.data && (
-            <div className="space-y-6 mt-4">
-              <div className="grid grid-cols-2 gap-4">
+            <div className="space-y-6 mt-4 min-w-0">
+              <div className="grid grid-cols-2 gap-4 [&>div]:min-w-0 [overflow-wrap:anywhere]">
                 <div className="space-y-1">
                   <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                     Type
@@ -746,6 +953,72 @@ export default function ComplaintTab() {
                 </div>
                 <div className="space-y-1">
                   <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    {viewDetailsDialog.data.type === "Staff" ? "Linked Staff" : "Linked Student"}
+                  </h4>
+                  <div className="text-sm font-medium">
+                    {viewDetailsDialog.data.type === "Staff"
+                      ? viewDetailsDialog.data.staffId?.name
+                        ? `${viewDetailsDialog.data.staffId.name} (${viewDetailsDialog.data.staffId.staffId})`
+                        : "Not linked"
+                      : viewDetailsDialog.data.studentId?.fName
+                        ? `${studentName(viewDetailsDialog.data.studentId)} (${viewDetailsDialog.data.studentId.rollNumber})`
+                        : "Not linked"}
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Category
+                  </h4>
+                  <div className="text-sm font-medium">{categoryLabel(viewDetailsDialog.data.category)}</div>
+                </div>
+                <div className="space-y-1">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Case ID
+                  </h4>
+                  <div className="text-sm font-medium font-mono">
+                    {viewDetailsDialog.data.caseId || "—"}
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Priority
+                  </h4>
+                  <div className="text-sm font-medium">
+                    <span className={`px-2 py-0.5 rounded text-sm font-medium border ${priorityColor(viewDetailsDialog.data.priority)}`}>
+                      {viewDetailsDialog.data.priority || "Medium"}
+                    </span>
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Escalation
+                  </h4>
+                  <div className="text-sm font-medium">
+                    {viewDetailsDialog.data.escalated
+                      ? `Escalated${viewDetailsDialog.data.escalatedAt ? ` on ${new Date(viewDetailsDialog.data.escalatedAt).toLocaleDateString()}` : ""}`
+                      : "Normal handling"}
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Target Date
+                  </h4>
+                  <div className="text-sm font-medium">
+                    {viewDetailsDialog.data.slaDueDate
+                      ? new Date(viewDetailsDialog.data.slaDueDate).toLocaleDateString()
+                      : "Not set"}
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Session
+                  </h4>
+                  <div className="text-sm font-medium">
+                    {viewDetailsDialog.data.sessionId?.name || "Not set"}
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                     Contact
                   </h4>
                   <div className="text-sm font-medium">
@@ -767,7 +1040,7 @@ export default function ComplaintTab() {
               {(viewDetailsDialog.data.description || viewDetailsDialog.data.details) && (
                 <div className="space-y-2 pt-4 border-t">
                   <h4 className="text-sm font-semibold">Details / Description</h4>
-                  <div className="bg-muted/30 p-4 rounded-md text-sm leading-relaxed whitespace-pre-wrap">
+                  <div className="bg-muted/30 p-4 rounded-md text-sm leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                     {viewDetailsDialog.data.description ||
                       viewDetailsDialog.data.details}
                   </div>
@@ -777,7 +1050,7 @@ export default function ComplaintTab() {
               {viewDetailsDialog.data.assignedTo?.length > 0 && (
                 <div className="space-y-3 pt-4 border-t">
                   <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    Assigned Employees
+                    Assigned Staff
                   </h4>
                   <div className="flex flex-wrap gap-4">
                     {viewDetailsDialog.data.assignedTo.map((emp) => (
@@ -803,7 +1076,7 @@ export default function ComplaintTab() {
               {viewDetailsDialog.data.remarks?.length > 0 && (
                 <div className="space-y-3 pt-4 border-t">
                   <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    Status History & Remarks
+                    Remarks History ({viewDetailsDialog.data.remarks.length})
                   </h4>
                   <div className="space-y-3">
                     {viewDetailsDialog.data.remarks.map((remark, idx) => {
@@ -836,7 +1109,7 @@ export default function ComplaintTab() {
                               {formattedDate}
                             </span>
                           </div>
-                          <p className="text-muted-foreground leading-snug whitespace-pre-wrap">
+                          <p className="text-muted-foreground leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                             {remark.remark || remark.text || ""}
                           </p>
                         </div>
@@ -851,19 +1124,19 @@ export default function ComplaintTab() {
                   <Label htmlFor="adminReplyText" className="text-xs font-medium">
                     Add Follow-up Remark / Action Note
                   </Label>
-                  <div className="flex gap-2">
-                    <Input
-                      id="adminReplyText"
-                      placeholder="Type remark or action note..."
-                      value={newRemarkText}
-                      onChange={(e) => setNewRemarkText(e.target.value)}
-                      className="text-xs h-9"
-                    />
+                  <Textarea
+                    id="adminReplyText"
+                    placeholder="Type remark or action note..."
+                    value={newRemarkText}
+                    onChange={(e) => setNewRemarkText(e.target.value)}
+                    className="text-sm min-h-[90px]"
+                  />
+                  <div className="flex justify-end">
                     <Button
                       type="submit"
                       size="sm"
                       disabled={addRemarkMutation.isPending || !newRemarkText.trim()}
-                      className="h-9 text-xs bg-primary hover:bg-primary/90 text-primary-foreground font-medium shrink-0"
+                      className="h-9 text-xs bg-primary hover:bg-primary/90 text-primary-foreground font-medium"
                     >
                       {addRemarkMutation.isPending ? "Posting..." : "Post Remark"}
                     </Button>

@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import {
   FileBarChart2, History, Loader2, Search, ArrowLeft, ArrowRight,
   DollarSign, CalendarCheck,
-  BriefcaseBusiness, Wallet, PhoneCall, AlertCircle, Bed,
+  BriefcaseBusiness, Wallet, PhoneCall, Bed,
   Boxes, Crown, Layers, ChevronRight, X, Sparkles, FolderOpen
 } from "lucide-react";
 import ReportEngineView from "@/components/reports/ReportEngineView";
@@ -92,10 +92,6 @@ const CATEGORY_CONFIGS = {
     icon: PhoneCall,
     description: "Visitor logs, reception register, parent-student inquiries, and front-desk tracking.",
   },
-  "Complaints": {
-    icon: AlertCircle,
-    description: "Grievance tracking, resolution time, priority escalations, and satisfaction logs.",
-  },
   "Boarding": {
     icon: Bed,
     description: "Hostel room occupancy, bed availability, boarding fee ledger, and resident registers.",
@@ -123,7 +119,6 @@ const CATEGORY_ORDER = [
   "Staff",
   "HR & Payroll",
   "Front Office",
-  "Complaints",
   "Boarding",
   "Inventory",
   "Executive Dashboard",
@@ -162,6 +157,7 @@ const ReportCentre = () => {
           r.module !== "Students" &&
           r.module !== "Attendance" &&
           r.module !== "Fee Management" &&
+          r.module !== "Complaints" &&
           r.category !== "Fee Management"
       )
       .map((r) => {

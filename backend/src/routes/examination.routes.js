@@ -10,6 +10,9 @@ const { teacherScope } = require('../middlewares/teacherScope');
 const MARKS_READ = teacherScope([['Examination', 'marks', 'read']], { othersUnlimited: true });
 const MARKS_WRITE = teacherScope([['Examination', 'marks', 'create'], ['Examination', 'marks', 'update']]);
 const MARKS_DELETE = teacherScope([['Examination', 'marks', 'delete']]);
+// Generating results: anyone with Examination > Results; a teacher only for a class they teach (the service checks
+// it, and lets only the class teacher set custom remarks). Saving marks rebuilds results on its own.
+const RESULTS_GENERATE = teacherScope([['Examination', 'results', 'create'], ['Examination', 'results', 'update']]);
 router.get('/marks', authMiddleware, MARKS_READ, examinationController.getMarks);
 router.get('/marks/all', authMiddleware, MARKS_READ, examinationController.getMarks);
 router.post('/marks', authMiddleware, MARKS_WRITE, examinationController.createMarks);
@@ -22,12 +25,12 @@ router.delete('/marks/:id', authMiddleware, MARKS_DELETE, examinationController.
 router.get('/result/all', examinationController.getResults);
 router.get('/result/student', examinationController.getStudentResult);
 router.post('/result/create', authMiddleware, examinationController.createResult);
-router.post('/result/generate', authMiddleware, examinationController.generateResults);
+router.post('/result/generate', authMiddleware, RESULTS_GENERATE, examinationController.generateResults);
 router.patch('/result/update', authMiddleware, examinationController.updateResult);
 router.delete('/result/delete', authMiddleware, examinationController.deleteResult);
 
 router.get('/positions/all', examinationController.getPositions);
-router.post('/positions/generate', authMiddleware, examinationController.generateResults);
+router.post('/positions/generate', authMiddleware, RESULTS_GENERATE, examinationController.generateResults);
 router.put('/positions/update', authMiddleware, examinationController.updateResult);
 router.delete('/positions/delete', authMiddleware, examinationController.deleteResult);
 

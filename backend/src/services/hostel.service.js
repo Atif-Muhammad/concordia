@@ -16,6 +16,7 @@ const {
   HostelFeePayment,
   FeeHead,
 } = require('../models');
+const { walletRemainders } = require('./walletRemainders');
 const feePayment = require('./fee.payment.service');
 const hostelPayment = require('./hostel.payment.service');
 
@@ -1699,10 +1700,8 @@ class HostelService {
       const userName = user ? `${user.name} (${user.role})` : 'System';
       const challanNo = challan.challanNumber || challan.challanNo || '';
 
-      const txs = await WalletTransaction.find({
-        challanId: challan._id,
-        amount: { $gt: 0 },
-      });
+      // Only what the challan still holds in each wallet (reversed payments net to 0: never taken out twice)
+      const { remainders: txs, hasEntries } = await walletRemainders(challan._id);
 
       if (txs.length > 0) {
         for (const tx of txs) {
@@ -1738,7 +1737,7 @@ class HostelService {
             }
           }
         }
-      } else if (challan.walletId && Number(challan.paidAmount || 0) > 0) {
+      } else if (!hasEntries && challan.walletId && Number(challan.paidAmount || 0) > 0) {
         const wallet = await Wallet.findById(challan.walletId);
         if (wallet) {
           const paidAmt = Number(challan.paidAmount || 0);

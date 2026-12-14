@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { matchesSearchTokens } from "@/lib/studentSearch";
+import { useQuery, useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { Skeleton } from "@/components/ui/skeleton";
+import useLoadMoreOnScroll from "@/hooks/useLoadMoreOnScroll";
+import useDebouncedValue from "@/hooks/useDebouncedValue";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -57,7 +59,7 @@ import {
   createExam as createExamApi,
   updateExam,
   delExam,
-  getExams,
+  getExamsPage,
   getClasses,
   getProgramNames,
   getSubjects,
@@ -130,17 +132,7 @@ export function ExamsTab() {
     queryFn: getClasses,
   });
 
-  const { data: exams = [] } = useQuery({
-    queryKey: ["exams"],
-    queryFn: () => getExams(),
-  });
-
-  const { data: allSubjects = [] } = useQuery({
-    queryKey: ["subjects"],
-    queryFn: getSubjects,
-  });
-
-  const { data: sessions = [] } = useQuery({
+  const { data: sessions = [], isFetched: sessionsFetched } = useQuery({
     queryKey: ["academicSessions"],
     queryFn: getAcademicSessions,
   });
@@ -154,6 +146,41 @@ export function ExamsTab() {
       sessionInitializedRef.current = true;
     }
   }, [sessions]);
+
+  // Exams come 20 at a time, filtered on the server; the next page loads when the list is scrolled to its end
+  const debouncedExamSearch = useDebouncedValue(examSearch.trim());
+  const {
+    data: examPages,
+    isLoading: isLoadingExams,
+    fetchNextPage,
+    hasNextPage,
+    isFetchingNextPage,
+  } = useInfiniteQuery({
+    queryKey: ["exams", "page", examSessionFilter, examProgramFilter, examClassFilter, examDateFilter, debouncedExamSearch],
+    queryFn: ({ pageParam }) =>
+      getExamsPage({
+        sessionId: examSessionFilter,
+        programId: examProgramFilter,
+        classId: examClassFilter,
+        date: examDateFilter,
+        search: debouncedExamSearch,
+        page: pageParam,
+        limit: 20,
+      }),
+    initialPageParam: 1,
+    getNextPageParam: (last) => (last?.hasMore ? last.page + 1 : undefined),
+    // Wait for the sessions, so the first request already has the active session
+    enabled: sessionsFetched && (sessionInitializedRef.current || sessions.length === 0),
+  });
+  const exams = examPages?.pages.flatMap((p) => p?.items || []) ?? [];
+  const examsTotal = examPages?.pages[0]?.total ?? 0;
+  const loadMoreRef = useLoadMoreOnScroll({ hasNextPage, isFetchingNextPage, fetchNextPage });
+
+  const { data: allSubjects = [] } = useQuery({
+    queryKey: ["subjects"],
+    queryFn: getSubjects,
+  });
+
 
   const { data: classAssignedSubjects = [], isLoading: isLoadingClassSubjects } = useQuery({
     queryKey: ["classAssignedSubjects", examForm.classId, examForm.sessionId],
@@ -593,44 +620,6 @@ export function ExamsTab() {
     }
     return clean;
   };
-
-  const filteredExams = exams.filter((exam) => {
-    if (examSessionFilter) {
-      const selectedSession = sessions.find((s) => extractId(s) === examSessionFilter);
-      const sessionName = selectedSession?.name?.toLowerCase().trim();
-      const examSessionName = exam.session?.toLowerCase().trim();
-      const matchSession =
-        extractId(exam.sessionId) === examSessionFilter ||
-        (sessionName && examSessionName && examSessionName === sessionName) ||
-        (sessionName && examSessionName && examSessionName.includes(sessionName)) ||
-        (sessionName && examSessionName && sessionName.includes(examSessionName));
-      if (!matchSession) return false;
-    }
-    if (examProgramFilter) {
-      if (extractId(exam.programId || exam.program) !== examProgramFilter) return false;
-    }
-    if (examClassFilter) {
-      if (extractId(exam.classId || exam.class) !== examClassFilter) return false;
-    }
-    if (examDateFilter) {
-      const startMatches = exam.startDate && exam.startDate.startsWith(examDateFilter);
-      const scheduleMatches = (exam.schedule || exam.schedules || []).some(
-        (s) => s.date === examDateFilter
-      );
-      if (!startMatches && !scheduleMatches) return false;
-    }
-    if (examSearch.trim()) {
-      const matched = matchesSearchTokens(examSearch, [
-        exam.examName,
-        exam.program?.name || exam.programId?.name,
-        exam.class?.name || exam.classId?.name,
-        exam.type,
-        exam.session,
-      ]);
-      if (!matched) return false;
-    }
-    return true;
-  });
 
   return (
     <Card>
@@ -1486,8 +1475,16 @@ export function ExamsTab() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filteredExams
-                  ?.map((exam) => (
+                {isLoadingExams &&
+                  Array.from({ length: 8 }).map((_, i) => (
+                    <TableRow key={`sk-${i}`}>
+                      {Array.from({ length: 8 }).map((__, j) => (
+                        <TableCell key={j}><Skeleton className="h-4 w-full max-w-[140px]" /></TableCell>
+                      ))}
+                    </TableRow>
+                  ))}
+                {exams
+                  .map((exam) => (
                     <TableRow key={exam.id}>
                       <TableCell className="font-medium">
                         {exam.examName}
@@ -1581,7 +1578,15 @@ export function ExamsTab() {
                       </TableCell>
                     </TableRow>
                   ))}
-                {filteredExams?.length === 0 && (
+                {isFetchingNextPage &&
+                  Array.from({ length: 3 }).map((_, i) => (
+                    <TableRow key={`more-${i}`}>
+                      {Array.from({ length: 8 }).map((__, j) => (
+                        <TableCell key={j}><Skeleton className="h-4 w-full max-w-[140px]" /></TableCell>
+                      ))}
+                    </TableRow>
+                  ))}
+                {!isLoadingExams && exams.length === 0 && (
                   <TableRow>
                     <TableCell
                       colSpan={8}
@@ -1593,6 +1598,12 @@ export function ExamsTab() {
                 )}
               </TableBody>
             </Table>
+            <div ref={loadMoreRef} className="h-1" />
+            {!isLoadingExams && exams.length > 0 && (
+              <p className="text-xs text-muted-foreground text-center py-2">
+                Showing {exams.length} of {examsTotal} exams{hasNextPage ? " — scroll for more" : ""}
+              </p>
+            )}
           </div>
         </div>
       </CardContent>

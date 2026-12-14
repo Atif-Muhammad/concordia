@@ -3,7 +3,21 @@ const { Exam, ExamMarks, ExamResult, Student, Subject, Class, GradeScheme, Progr
 const { ACTIVE_STUDENT_FILTER, isStudentActive, getActiveStudentIds } = require('../utils/studentStatus');
 const { applyMultiIdFilter } = require('../utils/filterHelpers');
 const { enrolledSet, onlyEnrolled, subjectsForClass, studentLabel, badRequest } = require('./studentSubjects');
-const { canEnterMarks, canSeeMarks, forbidden } = require('../utils/teacherScope');
+const { canEnterMarks, canSeeMarks, canMarkAttendance, forbidden } = require('../utils/teacherScope');
+const { buildStudentSearchCondition, escapeRegex } = require('../utils/studentSearch');
+
+// Fields the examination screens read from linked records (the full student record is ~20 KB per row)
+const STUDENT_FIELDS = 'fName lName rollNumber fatherOrguardian classId sectionId programId status passedOut classSubjects';
+const STUDENT_POPULATE = {
+  path: 'studentId',
+  select: STUDENT_FIELDS,
+  populate: [
+    { path: 'classId', select: 'name allowSections programId' },
+    { path: 'sectionId', select: 'name classId' },
+    { path: 'programId', select: 'name level' },
+  ],
+};
+const EXAM_FIELDS = 'examName classId programId sessionId session startDate endDate type resultLocked passPercentage gradeSchemeId schedule';
 
 // Marks can be written only while the exam is unlocked (Marks Entry & Verification > Lock)
 const canQuery = (model, method) => mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(model, method);
@@ -78,24 +92,49 @@ const isCustomRemark = (remarks) =>
 
 class ExaminationService {
   // Exams
+  /**
+   * Exams, newest first. Filters: sessionId, programId, classId (one or comma-separated ids), date (YYYY-MM-DD: the
+   * start date or a paper on that day), search (exam name, type, session, program or class name).
+   * With page (1-based) it returns { items, total, page, limit, hasMore } instead of the whole list.
+   */
   async getExams(filters = {}) {
     const query = {};
+    const and = [];
     applyMultiIdFilter(query, 'programId', filters.programId);
     applyMultiIdFilter(query, 'classId', filters.classId);
-    applyMultiIdFilter(query, 'sessionId', filters.sessionId);
-    if (filters.search && typeof filters.search === 'string') {
-      query.examName = new RegExp(filters.search, 'i');
+    const sessionIds = String(filters.sessionId || '').split(',').filter(id => mongoose.Types.ObjectId.isValid(id));
+    if (sessionIds.length) {
+      // Older exams may carry only the session name
+      const names = (await AcademicSession.find({ _id: { $in: sessionIds } }).select('name').lean()).map(x => x.name);
+      and.push({ $or: [{ sessionId: { $in: sessionIds } }, { sessionId: null, session: { $in: names } }] });
     }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(filters.date || ''))) {
+      and.push({ $or: [{ startDate: { $regex: `^${filters.date}` } }, { 'schedule.date': filters.date }] });
+    }
+    const search = String(filters.search || '').trim();
+    if (search) {
+      const re = new RegExp(escapeRegex(search), 'i');
+      const [programIds, classIds] = await Promise.all([
+        Program.find({ name: re }).distinct('_id'),
+        Class.find({ name: re }).distinct('_id'),
+      ]);
+      and.push({ $or: [{ examName: re }, { type: re }, { session: re }, { programId: { $in: programIds } }, { classId: { $in: classIds } }] });
+    }
+    if (and.length) query.$and = and;
 
-    const exams = await Exam.find(query)
-      .populate('programId')
-      .populate('classId')
-      .populate('sessionId')
-      .populate('schedule.subjectId')
+    const page = Math.max(0, parseInt(filters.page, 10) || 0);
+    const limit = Math.min(100, Math.max(1, parseInt(filters.limit, 10) || 20));
+    let find = Exam.find(query)
+      .populate('programId', 'name level')
+      .populate('classId', 'name allowSections programId')
+      .populate('sessionId', 'name isActive')
+      .populate('schedule.subjectId', 'name code')
       .populate('gradeSchemeId')
-      .sort({ startDate: -1 });
+      .sort({ startDate: -1, _id: -1 });
+    if (page) find = find.skip((page - 1) * limit).limit(limit);
+    const [exams, total] = await Promise.all([find, page ? Exam.countDocuments(query) : null]);
 
-    return exams.map(exam => {
+    const items = exams.map(exam => {
       const obj = exam.toObject();
       return {
         ...obj,
@@ -105,6 +144,7 @@ class ExaminationService {
         schedules: exam.schedule,
       };
     });
+    return page ? { items, total, page, limit, hasMore: page * limit < total } : items;
   }
 
   async getExamById(id) {
@@ -191,11 +231,18 @@ class ExaminationService {
   }
 
   // Marks
+  /**
+   * Marks with their student, exam and subject. Filters: examId, studentId, subjectId, sectionId, and sessionId /
+   * programId / classId (by the exam's class, program and session), search (student name, father, roll number).
+   * With page (1-based) the marks come grouped per student and exam, sorted by exam then roll number:
+   * { items: [{ examId, student, marks }], total, page, limit, hasMore }.
+   * ponytail: the filters run in memory after one query, so a page still reads every matching mark (fine for one
+   * session's exams); move them into an aggregation if a filter ever covers many sessions.
+   */
   async getMarks(filters = {}, scope = null) {
     const query = {};
     if (filters.examId && mongoose.Types.ObjectId.isValid(filters.examId)) query.examId = filters.examId;
     if (filters.studentId && mongoose.Types.ObjectId.isValid(filters.studentId)) query.studentId = filters.studentId;
-    if (filters.classId && mongoose.Types.ObjectId.isValid(filters.classId)) query.classId = filters.classId;
     if (filters.sectionId && filters.sectionId !== '*' && mongoose.Types.ObjectId.isValid(filters.sectionId)) {
       query.$or = [
         { sectionId: filters.sectionId },
@@ -204,18 +251,28 @@ class ExaminationService {
       ];
     }
     if (filters.subjectId && mongoose.Types.ObjectId.isValid(filters.subjectId)) query.subjectId = filters.subjectId;
-    if (filters.sessionId && mongoose.Types.ObjectId.isValid(filters.sessionId) && !query.examId) {
-      const examIds = await Exam.find({ sessionId: filters.sessionId }).distinct('_id');
-      query.examId = { $in: examIds };
+    // Session, program and class narrow the exams (a mark belongs to its exam's class)
+    const examFilter = {};
+    if (filters.sessionId && mongoose.Types.ObjectId.isValid(filters.sessionId)) examFilter.sessionId = filters.sessionId;
+    applyMultiIdFilter(examFilter, 'programId', filters.programId);
+    applyMultiIdFilter(examFilter, 'classId', filters.classId);
+    if (Object.keys(examFilter).length) {
+      const examIds = (await Exam.find(examFilter).distinct('_id')).map(String);
+      query.examId = query.examId
+        ? (examIds.includes(String(query.examId)) ? query.examId : { $in: [] })
+        : { $in: examIds };
+    }
+    const searchCond = buildStudentSearchCondition(filters.search || '');
+    if (searchCond) {
+      const ids = await Student.find(searchCond).distinct('_id');
+      query.studentId = query.studentId ? (ids.map(String).includes(String(query.studentId)) ? query.studentId : { $in: [] }) : { $in: ids };
     }
 
     let list = await ExamMarks.find(query)
-      .populate({
-        path: 'studentId',
-        populate: [{ path: 'classId' }, { path: 'sectionId' }, { path: 'programId' }]
-      })
-      .populate('examId')
-      .populate('subjectId');
+      .select('-editHistory')
+      .populate(STUDENT_POPULATE)
+      .populate('examId', 'examName classId programId sessionId session resultLocked startDate')
+      .populate('subjectId', 'name code');
 
     if (filters.includeInactive !== true && filters.includeInactive !== 'true') {
       list = list.filter(m => !m.studentId || typeof m.studentId !== 'object' || isStudentActive(m.studentId));
@@ -261,7 +318,7 @@ class ExaminationService {
       foundSubs.forEach(s => subjectMap.set(s._id.toString(), s.name));
     }
 
-    return list.map(m => {
+    const rows = list.map(m => {
       const obj = m.toObject();
       const sId = (m.subjectId?._id || m.subjectId)?.toString();
       const resolvedSubjectName =
@@ -285,9 +342,28 @@ class ExaminationService {
         subjectId: sId || m.subjectId,
       };
     });
+
+    const page = Math.max(0, parseInt(filters.page, 10) || 0);
+    if (!page) return rows;
+    const limit = Math.min(100, Math.max(1, parseInt(filters.limit, 10) || 10));
+    const groups = new Map();
+    for (const row of rows) {
+      const examId = String(row.examId?._id || row.examId);
+      const key = `${examId}_${row.student?.id || row.studentId}`;
+      if (!groups.has(key)) groups.set(key, { examId, exam: row.exam, student: row.student, marks: [] });
+      // The group carries the student and exam; each mark keeps its own fields and the ids
+      const { student, exam, ...mark } = row; // eslint-disable-line no-unused-vars
+      groups.get(key).marks.push({ ...mark, studentId: student?.id || row.studentId, examId });
+    }
+    const sorted = [...groups.values()].sort((a, b) =>
+      String(b.exam?.startDate || '').localeCompare(String(a.exam?.startDate || ''))
+      || String(a.exam?.examName || '').localeCompare(String(b.exam?.examName || ''))
+      || String(a.student?.rollNumber || '').localeCompare(String(b.student?.rollNumber || ''), undefined, { numeric: true }));
+    const items = sorted.slice((page - 1) * limit, page * limit);
+    return { items, total: sorted.length, page, limit, hasMore: page * limit < sorted.length };
   }
 
-  async createMarks(data, user = null, scope = null) {
+  async createMarks(data, user = null, scope = null, out = null) {
     if (data && typeof data === 'object') {
       const extractCleanId = (val) => {
         if (!val) return null;
@@ -346,7 +422,8 @@ class ExaminationService {
         const ex = await Exam.findById(data.examId).select('classId').catch(() => null);
         cId = ex?.classId;
       }
-      await this.generateResults(data.examId, cId).catch(() => null);
+      const resultsError = await this.refreshResults(data.examId, cId);
+      if (resultsError && out) out.resultsError = resultsError;
     }
     return created;
   }
@@ -448,7 +525,8 @@ class ExaminationService {
     });
     const writeResult = await ExamMarks.bulkWrite(ops);
 
-    // Automatically sync/generate results for affected exams and classes so ExamResult is always up-to-date
+    // Results are rebuilt for every affected exam / class; a failure is reported back (the marks stay saved)
+    const resultsErrors = [];
     if (mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(ExamMarks, 'bulkWrite') || this.generateResults !== ExaminationService.prototype.generateResults) {
       try {
         const examClassMap = new Map();
@@ -466,22 +544,36 @@ class ExaminationService {
               const ex = await Exam.findById(eId).select('classId').catch(() => null);
               cId = ex?.classId;
             }
-            await this.generateResults(eId, cId, remarksMap).catch(() => null);
+            const e = await this.refreshResults(eId, cId, remarksMap, scope);
+            if (e) resultsErrors.push(e);
           } else {
             for (const cId of classSet) {
-              await this.generateResults(eId, cId, remarksMap).catch(() => null);
+              const e = await this.refreshResults(eId, cId, remarksMap, scope);
+              if (e) resultsErrors.push(e);
             }
           }
         }
-      } catch {
-        // Non-fatal if auto-generation encounters partial mock environment
+      } catch (err) {
+        resultsErrors.push(err?.message || 'Results could not be updated.');
       }
     }
 
-    return writeResult;
+    if (resultsErrors.length === 0) return writeResult;
+    const { matchedCount, modifiedCount, upsertedCount, insertedCount } = writeResult || {};
+    return { matchedCount, modifiedCount, upsertedCount, insertedCount, resultsError: [...new Set(resultsErrors)].join(' ') };
   }
 
-  async updateMarks(id, data, user = null, scope = null) {
+  /** Rebuilds an exam's results after its marks changed. Returns why it failed, or null when it worked. */
+  async refreshResults(examId, classId, remarks = null, scope = null) {
+    try {
+      await this.generateResults(examId, classId, remarks, scope);
+      return null;
+    } catch (err) {
+      return err?.message || 'Results could not be updated.';
+    }
+  }
+
+  async updateMarks(id, data, user = null, scope = null, out = null) {
     const found = await ExamMarks.findById(id);
     const old = found?.toObject ? found.toObject() : found;
     if (!old) return null;
@@ -500,12 +592,13 @@ class ExaminationService {
         const ex = await Exam.findById(updated.examId).select('classId').catch(() => null);
         cId = ex?.classId;
       }
-      await this.generateResults(updated.examId, cId).catch(() => null);
+      const resultsError = await this.refreshResults(updated.examId, cId);
+      if (resultsError && out) out.resultsError = resultsError;
     }
     return updated;
   }
 
-  async deleteMarks(id, user = null, scope = null) {
+  async deleteMarks(id, user = null, scope = null, out = null) {
     const mark = await ExamMarks.findById(id);
     if (!mark) return null;
     await assertMarksOpen([mark.examId]);
@@ -517,7 +610,8 @@ class ExaminationService {
         const ex = await Exam.findById(mark.examId).select('classId').catch(() => null);
         cId = ex?.classId;
       }
-      await this.generateResults(mark.examId, cId).catch(() => null);
+      const resultsError = await this.refreshResults(mark.examId, cId);
+      if (resultsError && out) out.resultsError = resultsError;
     }
     return deleted;
   }
@@ -761,13 +855,11 @@ class ExaminationService {
     }
 
     let results = await ExamResult.find(query)
-      .populate({
-        path: 'studentId',
-        populate: [{ path: 'classId' }, { path: 'sectionId' }, { path: 'programId' }]
-      })
+      .populate(STUDENT_POPULATE)
       .populate({
         path: 'examId',
-        populate: [{ path: 'classId' }, { path: 'programId' }, { path: 'gradeSchemeId' }]
+        select: EXAM_FIELDS,
+        populate: [{ path: 'classId', select: 'name allowSections programId' }, { path: 'programId', select: 'name level' }, { path: 'gradeSchemeId' }]
       })
       .sort({ position: 1 });
 
@@ -775,13 +867,11 @@ class ExaminationService {
       try {
         await this.generateResults(String(filters.examId), filters.classId ? String(filters.classId) : null);
         results = await ExamResult.find(query)
-          .populate({
-            path: 'studentId',
-            populate: [{ path: 'classId' }, { path: 'sectionId' }, { path: 'programId' }]
-          })
+          .populate(STUDENT_POPULATE)
           .populate({
             path: 'examId',
-            populate: [{ path: 'classId' }, { path: 'programId' }, { path: 'gradeSchemeId' }]
+            select: EXAM_FIELDS,
+            populate: [{ path: 'classId', select: 'name allowSections programId' }, { path: 'programId', select: 'name level' }, { path: 'gradeSchemeId' }]
           })
           .sort({ position: 1 });
       } catch {
@@ -856,19 +946,18 @@ class ExaminationService {
         absenteesCount: Number(r.absenteesCount || 0),
         remarks,
         position: r.position,
-        student: studentDoc ? {
-          ...(studentDoc.toObject ? studentDoc.toObject() : studentDoc),
-          id: (studentDoc._id || studentDoc.id || '').toString(),
-          class: studentDoc.classId,
-          section: studentDoc.sectionId,
-          program: studentDoc.programId,
-        } : null,
-        exam: examDoc ? {
-          ...(examDoc.toObject ? examDoc.toObject() : examDoc),
-          id: (examDoc._id || examDoc.id || '').toString(),
-          class: examDoc.classId,
-          program: examDoc.programId,
-        } : null,
+        // The student and exam are sent once (as student / exam); studentId / examId carry only the ids
+        studentId: studentDoc?._id || r.studentId,
+        examId: examDoc?._id || r.examId,
+        student: studentDoc ? (() => {
+          const { classSubjects, ...st } = studentDoc.toObject ? studentDoc.toObject() : studentDoc; // eslint-disable-line no-unused-vars
+          return { ...st, id: (studentDoc._id || studentDoc.id || '').toString(), class: st.classId, section: st.sectionId, program: st.programId };
+        })() : null,
+        exam: examDoc ? (() => {
+          const { schedule, schedules, ...ex } = examDoc.toObject ? examDoc.toObject() : examDoc; // eslint-disable-line no-unused-vars
+          const schemeId = ex.gradeSchemeId?._id || ex.gradeSchemeId || null;
+          return { ...ex, gradeSchemeId: schemeId, id: (examDoc._id || examDoc.id || '').toString(), class: ex.classId, program: ex.programId };
+        })() : null,
       });
     }
 
@@ -1041,7 +1130,7 @@ class ExaminationService {
     return compareForPosition(a, b);
   }
 
-  async generateResults(examId, classId, customRemarks = null) {
+  async generateResults(examId, classId, customRemarks = null, scope = null) {
     if (!examId) throw new Error('examId is required');
 
     const exam = await Exam.findById(examId)
@@ -1050,6 +1139,11 @@ class ExaminationService {
       .populate('sessionId')
       .populate('gradeSchemeId');
     if (!exam) throw new Error('Exam not found');
+    // A teacher (scope = their mappings; null = holds the permission) only for exams of a class they teach in
+    const examClassId = String(exam.classId?._id || exam.classId);
+    if (scope && !scope.some(m => String(m.classId?._id || m.classId) === examClassId)) {
+      throw forbidden('You can only generate results for the classes you teach.');
+    }
 
     const existingRemarksMap = new Map();
     if (mongoose.connection.readyState === 1 || typeof ExamResult.find === 'function') {
@@ -1148,7 +1242,8 @@ class ExaminationService {
       let remarks = defaultRemarks;
 
       let userRemark = null;
-      if (customRemarks) {
+      // Custom remarks: only from the class teacher of the student's class / section when a teacher saves them
+      if (customRemarks && (!scope || canMarkAttendance(scope, exam.classId, student.sectionId))) {
         if (customRemarks instanceof Map) userRemark = customRemarks.get(sId);
         else if (typeof customRemarks === 'object') userRemark = customRemarks[sId];
       }
@@ -1371,13 +1466,11 @@ class ExaminationService {
     if (filters.studentId) query.studentId = filters.studentId;
 
     let results = await ExamResult.find(query)
-      .populate({
-        path: 'studentId',
-        populate: [{ path: 'classId' }, { path: 'sectionId' }, { path: 'programId' }]
-      })
+      .populate(STUDENT_POPULATE)
       .populate({
         path: 'examId',
-        populate: [{ path: 'classId' }, { path: 'programId' }, { path: 'gradeSchemeId' }]
+        select: EXAM_FIELDS,
+        populate: [{ path: 'classId', select: 'name allowSections programId' }, { path: 'programId', select: 'name level' }, { path: 'gradeSchemeId' }]
       })
       .sort({ position: 1 });
 
@@ -1385,13 +1478,11 @@ class ExaminationService {
       try {
         await this.generateResults(String(filters.examId), filters.classId ? String(filters.classId) : null);
         results = await ExamResult.find(query)
-          .populate({
-            path: 'studentId',
-            populate: [{ path: 'classId' }, { path: 'sectionId' }, { path: 'programId' }]
-          })
+          .populate(STUDENT_POPULATE)
           .populate({
             path: 'examId',
-            populate: [{ path: 'classId' }, { path: 'programId' }, { path: 'gradeSchemeId' }]
+            select: EXAM_FIELDS,
+            populate: [{ path: 'classId', select: 'name allowSections programId' }, { path: 'programId', select: 'name level' }, { path: 'gradeSchemeId' }]
           })
           .sort({ position: 1 });
       } catch {

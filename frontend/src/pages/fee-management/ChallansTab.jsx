@@ -106,6 +106,7 @@ import {
   setCachedTemplate,
   getCachedTemplate,
   format12HourDateTime,
+  receiptTransactions,
 } from "./feeFinancialUtils";
 import { openManagedPrintWindow, renderAndPrintChallans } from "@/lib/managedPrint";
 import { PaymentDialog } from "./PaymentDialog";
@@ -243,17 +244,7 @@ export const ChallansTab = ({
     if (!selectedChallanForHistory) return [];
 
     if (Array.isArray(historyReceiptsData) && historyReceiptsData.length > 0) {
-      return historyReceiptsData.map((r, idx) => ({
-        id: r._id || r.id || idx,
-        receiptNo: r.receiptNo || '-',
-        amount: Number(r.amountPaid ?? r.amount ?? 0),
-        date: r.paidDate || r.createdAt || selectedChallanForHistory?.paidDate,
-        time: r.paidTime || selectedChallanForHistory?.paidTime,
-        receivedBy: r.recordedBy?.name || r.receivedByName || selectedChallanForHistory?.receivedByName || selectedChallanForHistory?.paidBy || 'Super Admin',
-        paymentMode: r.paymentMode || selectedChallanForHistory?.paymentMode || 'Cash',
-        depositAccount: r.walletId?.name || r.walletName || selectedChallanForHistory?.walletName || selectedChallanForHistory?.walletId?.name || (r.walletId?.type ? `Account (${r.walletId.type})` : '-'),
-        remarks: r.remarks || '-',
-      }));
+      return receiptTransactions(historyReceiptsData, selectedChallanForHistory);
     }
 
     const hist = typeof selectedChallanForHistory?.paymentHistory === 'string'
@@ -3483,15 +3474,15 @@ export const ChallansTab = ({
                     </TableHeader>
                     <TableBody>
                       {historyTransactions.map((tx, idx) => (
-                        <TableRow key={tx.id || idx} className="h-9 hover:bg-muted/30">
+                        <TableRow key={tx.id || idx} className={cn("h-9 hover:bg-muted/30", tx.reversed && "text-muted-foreground line-through", tx.receiptType === 'REVERSAL' && "bg-red-50/60")}>
                           <TableCell className="px-3 py-2 text-xs font-mono text-slate-600 font-medium whitespace-nowrap">
-                            {tx.receiptNo}
+                            {tx.receiptNo}{tx.reversed ? ' (reversed)' : ''}
                           </TableCell>
                           <TableCell className="px-3 py-2 text-xs text-slate-700 whitespace-nowrap">
                             {format12HourDateTime(tx.date, tx.time)}
                           </TableCell>
-                          <TableCell className="px-3 py-2 text-xs font-bold font-mono text-emerald-700 text-right whitespace-nowrap">
-                            PKR {formatAmount(tx.amount)}
+                          <TableCell className={cn("px-3 py-2 text-xs font-bold font-mono text-right whitespace-nowrap", tx.amount < 0 ? "text-red-700" : "text-emerald-700")}>
+                            {tx.amount < 0 ? '- ' : ''}PKR {formatAmount(Math.abs(tx.amount))}
                           </TableCell>
                           <TableCell className="px-3 py-2 text-xs font-medium text-slate-800 whitespace-nowrap">
                             {tx.receivedBy}

@@ -109,7 +109,7 @@ export function buildReportPrintHtml(payload, options = {}) {
       ? dataRows
           .map(
             (r, rIdx) =>
-              `<tr class="${r._tone === "danger" ? "danger-row" : rIdx % 2 === 1 ? "even-row" : "odd-row"}">${cols
+              `<tr class="${r._tone === "group" ? "group-row" : r._tone === "danger" ? "danger-row" : rIdx % 2 === 1 ? "even-row" : "odd-row"}">${cols
                 .map(
                   (c) =>
                     `<td style="text-align:${c.align || "left"}">${esc(
@@ -502,6 +502,12 @@ export function buildReportPrintHtml(payload, options = {}) {
       font-size: 9px;
       font-weight: 600;
       color: #334155;
+    }
+
+    .group-row td {
+      background: #e2e8f0 !important;
+      font-weight: 700;
+      border-top: 1.5px solid #64748b;
     }
 
     /* Footer */

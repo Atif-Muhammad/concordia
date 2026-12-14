@@ -23,6 +23,7 @@ const {
   AcademicSession,
   Attendance
 } = require('../models');
+const { walletRemainders } = require('./walletRemainders');
 const {
   ACTIVE_STUDENT_FILTER,
   buildStudentStatusCondition,
@@ -331,8 +332,10 @@ class FeeService {
     const defaultLateFeeRate = Number(feeSettings?.lateFeeRatePerDay || 0);
 
     // Fetch receipts for these challans to resolve recorded staff/admin user (skip in report mode)
+    // Reversed (VOID) receipts are not money on the challan: print and lists skip them
     const paymentReceipts = isReportMode ? [] : await FeePaymentReceipt.find({
-      challanId: { $in: challanIds }
+      challanId: { $in: challanIds },
+      status: { $ne: 'VOID' }
     }).populate('recordedBy', 'name role email').sort({ createdAt: -1 }).lean();
 
     const receiptMap = {};
@@ -1574,10 +1577,8 @@ class FeeService {
       const studentName = challan.studentName || '';
       const rollNumber = challan.rollNumber || '';
 
-      const feeTxs = await WalletTransaction.find({
-        challanId: challan._id,
-        amount: { $gt: 0 },
-      });
+      // Only what the challan still holds in each wallet (reversed payments net to 0: never taken out twice)
+      const { remainders: feeTxs, hasEntries } = await walletRemainders(challan._id);
 
       if (feeTxs.length > 0) {
         for (const tx of feeTxs) {
@@ -1613,7 +1614,7 @@ class FeeService {
             }
           }
         }
-      } else if (challan.walletId && Number(challan.paidAmount || 0) > 0) {
+      } else if (!hasEntries && challan.walletId && Number(challan.paidAmount || 0) > 0) {
         // Fallback: If no WalletTransaction was found but walletId and paidAmount exist
         const wallet = await Wallet.findById(challan.walletId);
         if (wallet) {
@@ -2183,7 +2184,8 @@ class FeeService {
       // Check what prior DIRECT receipts on this challan already allocated to components
       const priorReceipts = await FeePaymentReceipt.find({
         challanId: challan._id,
-        receiptType: { $ne: 'ARREARS_SETTLEMENT' }
+        receiptType: { $ne: 'ARREARS_SETTLEMENT' },
+        status: { $ne: 'VOID' }
       }).select('allocatedToLateFee allocatedToHeads allocatedToTuition').lean();
 
       const alreadyAllocatedLate = priorReceipts.reduce((sum, r) => sum + (Number(r.allocatedToLateFee) || 0), 0);
@@ -2852,10 +2854,8 @@ class FeeService {
       const userName = user ? `${user.name} (${user.role})` : 'System';
       const challanNo = challan.challanNo || challan.challanNumber || '';
 
-      const feeTxs = await WalletTransaction.find({
-        challanId: challan._id,
-        amount: { $gt: 0 },
-      });
+      // Only what the challan still holds in each wallet (reversed payments net to 0: never taken out twice)
+      const { remainders: feeTxs, hasEntries } = await walletRemainders(challan._id);
 
       if (feeTxs.length > 0) {
         for (const tx of feeTxs) {
@@ -2891,7 +2891,7 @@ class FeeService {
             }
           }
         }
-      } else if (challan.walletId && Number(challan.paidAmount || 0) > 0) {
+      } else if (!hasEntries && challan.walletId && Number(challan.paidAmount || 0) > 0) {
         const wallet = await Wallet.findById(challan.walletId);
         if (wallet) {
           const paidAmt = Number(challan.paidAmount || 0);
@@ -3592,39 +3592,42 @@ class FeeService {
     };
   }
 
+  /**
+   * Fee money received, one entry per posted receipt with money (the same source as Finance), on the receipt's own
+   * paid date (Pakistan calendar). A challan later rolled into a newer one (SUPERSEDED) keeps the payments made on it;
+   * settlement receipts carry 0 and are skipped. Fee challans and extra challans only (hostel has its own reports).
+   * Session filter: the challan's session, or a student of that session.
+   */
+  async _receivedFeeMoney({ sessionId, sessionMatch, studentSessionMatch }) {
+    const receipts = await FeePaymentReceipt.find({
+      status: { $ne: 'VOID' },
+      amountPaid: { $gt: 0 },
+      challanType: { $in: ['FeeChallan', 'ExtraChallan'] },
+    }).select('challanType challanId studentId amountPaid paidDate').lean();
+    const feeIds = receipts.filter(r => r.challanType === 'FeeChallan').map(r => r.challanId);
+    const challans = new Map((await FeeChallan.find({ _id: { $in: feeIds } }).select('sessionId classId').lean()).map(c => [String(c._id), c]));
+    const sessionStudents = sessionId ? new Set((await Student.find(studentSessionMatch).distinct('_id')).map(String)) : null;
+    const pktMonth = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi', year: 'numeric', month: '2-digit' });
+    return receipts
+      .map(r => {
+        const challan = r.challanType === 'FeeChallan' ? challans.get(String(r.challanId)) : null;
+        const d = r.paidDate ? new Date(r.paidDate) : null;
+        return {
+          kind: r.challanType === 'FeeChallan' ? 'installment' : 'extra',
+          amount: Number(r.amountPaid) || 0,
+          studentId: r.studentId ? String(r.studentId) : '',
+          classId: challan?.classId ? String(challan.classId) : '',
+          sessionId: challan?.sessionId ? String(challan.sessionId) : '',
+          month: d && !isNaN(d.getTime()) ? pktMonth.format(d).slice(0, 7) : null,
+        };
+      })
+      .filter(m => !sessionId || m.sessionId === String(sessionMatch.sessionId) || sessionStudents.has(m.studentId));
+  }
+
   async getRevenueOverTime(filters = {}) {
-    const { sessionId, sessionMatch, studentSessionMatch } = this._buildFeeReportFilters(filters);
+    const money = await this._receivedFeeMoney(this._buildFeeReportFilters(filters));
 
-    let sessionStudentIds = [];
-    if (sessionId) {
-      sessionStudentIds = await Student.find(studentSessionMatch).distinct('_id').catch(() => []);
-    }
-
-    const challanFilter = {
-      status: { $in: ['PAID', 'PARTIAL', 'SETTLED'] },
-      paidAmount: { $gt: 0 },
-    };
-    if (sessionId) {
-      challanFilter.$or = [
-        { sessionId: sessionMatch.sessionId },
-        { studentId: { $in: sessionStudentIds } }
-      ];
-    }
-
-    const extraFilter = {
-      status: { $in: ['PAID', 'PARTIAL'] },
-      paidAmount: { $gt: 0 },
-    };
-    if (sessionId) {
-      extraFilter.studentId = { $in: sessionStudentIds };
-    }
-
-    const [challans, extraChallans] = await Promise.all([
-      FeeChallan.find(challanFilter).select('paidAmount paidDate updatedAt createdAt').lean().catch(() => []),
-      ExtraChallan.find(extraFilter).select('paidAmount paidDate updatedAt createdAt').lean().catch(() => []),
-    ]);
-
-    // Build default past 12 months map: "YYYY-MM"
+    // Default: the past 12 months; months with money outside that are added
     const monthMap = {};
     const now = new Date();
     for (let i = 11; i >= 0; i--) {
@@ -3632,35 +3635,12 @@ class FeeService {
       const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
       monthMap[key] = { name: key, installment: 0, extra: 0, value: 0 };
     }
-
-    const getMonthKey = (item) => {
-      const d = item.paidDate ? new Date(item.paidDate) : (item.updatedAt ? new Date(item.updatedAt) : (item.createdAt ? new Date(item.createdAt) : null));
-      if (!d || isNaN(d.getTime())) return null;
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    };
-
-    for (const c of challans) {
-      const k = getMonthKey(c);
-      if (!k) continue;
-      if (!monthMap[k]) {
-        monthMap[k] = { name: k, installment: 0, extra: 0, value: 0 };
-      }
-      const paid = Number(c.paidAmount || 0);
-      monthMap[k].installment += paid;
-      monthMap[k].value += paid;
+    for (const m of money) {
+      if (!m.month) continue;
+      if (!monthMap[m.month]) monthMap[m.month] = { name: m.month, installment: 0, extra: 0, value: 0 };
+      monthMap[m.month][m.kind] += m.amount;
+      monthMap[m.month].value += m.amount;
     }
-
-    for (const ec of extraChallans) {
-      const k = getMonthKey(ec);
-      if (!k) continue;
-      if (!monthMap[k]) {
-        monthMap[k] = { name: k, installment: 0, extra: 0, value: 0 };
-      }
-      const paid = Number(ec.paidAmount || 0);
-      monthMap[k].extra += paid;
-      monthMap[k].value += paid;
-    }
-
     return Object.keys(monthMap).sort().map(k => monthMap[k]);
   }
 
@@ -3772,7 +3752,6 @@ class FeeService {
 
       const paid = Number(c.paidAmount || 0);
       const total = Number(c.totalAmount || c.netPayable || c.amount || 0);
-      stat.collected += paid;
 
       const sIdStr = c.studentId ? c.studentId.toString() : '';
       if (!['PAID', 'SETTLED'].includes(c.status) && sIdStr && activeStudentSet.has(sIdStr)) {
@@ -3801,12 +3780,24 @@ class FeeService {
 
       const paid = Number(ec.paidAmount || 0);
       const total = Number(ec.totalAmount || ec.amount || 0);
-      stat.collected += paid;
 
       const sIdStr = ec.studentId ? ec.studentId.toString() : '';
       if (ec.status !== 'PAID' && sIdStr && activeStudentSet.has(sIdStr)) {
         stat.outstanding += Math.max(0, total - paid);
       }
+    }
+
+    // Collected = money received (receipts), by the challan's class, else the student's current class
+    const money = await this._receivedFeeMoney({ sessionId, sessionMatch, studentSessionMatch });
+    for (const m of money) {
+      const cId = m.classId || studentClassMap.get(m.studentId) || null;
+      if (!cId) continue;
+      let stat = classStatsMap.get(cId);
+      if (!stat) {
+        stat = { classId: cId, className: 'Class', programName: studentProgramMap.get(m.studentId) || 'General', collected: 0, outstanding: 0, totalStudents: 0 };
+        classStatsMap.set(cId, stat);
+      }
+      stat.collected += m.amount;
     }
 
     return Array.from(classStatsMap.values()).map(item => ({
@@ -4754,6 +4745,7 @@ class FeeService {
     const challanIds = challans.map(c => c._id);
     const [receipts, reverseAllocChallans] = await Promise.all([
       FeePaymentReceipt.find({
+        status: { $ne: 'VOID' },
         $or: [
           { studentId },
           { challanId: { $in: challanIds } }

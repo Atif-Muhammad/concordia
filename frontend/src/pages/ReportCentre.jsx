@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import {
   FileBarChart2, History, Loader2, Search, ArrowLeft, ArrowRight,
   DollarSign, CalendarCheck,
-  BriefcaseBusiness, Wallet, PhoneCall, Bed,
+  BriefcaseBusiness, Wallet, Bed,
   Boxes, Crown, Layers, ChevronRight, X, Sparkles, FolderOpen
 } from "lucide-react";
 import ReportEngineView from "@/components/reports/ReportEngineView";
@@ -88,10 +88,6 @@ const CATEGORY_CONFIGS = {
     icon: Wallet,
     description: "Monthly salary registers, payment status, staff compensation breakdown, and payroll slips.",
   },
-  "Front Office": {
-    icon: PhoneCall,
-    description: "Visitor logs, reception register, parent-student inquiries, and front-desk tracking.",
-  },
   "Boarding": {
     icon: Bed,
     description: "Hostel room occupancy, bed availability, boarding fee ledger, and resident registers.",
@@ -118,7 +114,6 @@ const CATEGORY_ORDER = [
   "Attendance",
   "Staff",
   "HR & Payroll",
-  "Front Office",
   "Boarding",
   "Inventory",
   "Executive Dashboard",
@@ -145,7 +140,7 @@ const ReportCentre = () => {
   });
 
   // Sanitize catalog reports matching business requirements (Admissions, Students, Fee Management,
-  // Examination, Attendance, Academics and Finance have their own report pages)
+  // Examination, Attendance, Academics, Finance, Complaints and Front Office have their own report pages)
   const reports = useMemo(() => {
     return (catalogData?.reports || [])
       .filter(
@@ -158,6 +153,7 @@ const ReportCentre = () => {
           r.module !== "Attendance" &&
           r.module !== "Fee Management" &&
           r.module !== "Complaints" &&
+          r.module !== "Front Office" &&
           r.category !== "Fee Management"
       )
       .map((r) => {

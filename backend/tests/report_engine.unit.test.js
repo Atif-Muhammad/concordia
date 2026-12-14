@@ -530,10 +530,12 @@ describe('Concordia ERP Central Report Engine (Pages 2–48)', () => {
         assert.ok(act.name, `Action on ${rep.key} missing name`);
         assert.ok(act.label && act.label.length <= 24, `Action ${act.name} label too long or missing`);
         assert.ok(['row', 'report'].includes(act.scope), `Action ${act.name} invalid scope`);
-        assert.ok(Array.isArray(act.fields) && act.fields.length > 0, `Action ${act.name} missing modal fields`);
+        // A "dialog" action only shows a prepared table; every other action opens a form
+        if (act.type === 'dialog') assert.ok(act.dialogKey, `Action ${act.name} missing dialogKey`);
+        else assert.ok(Array.isArray(act.fields) && act.fields.length > 0, `Action ${act.name} missing modal fields`);
       }
     }
-    assert.strictEqual(actionsSeen.length, 13); // 13 action definitions (incl. the guardian contact log on the shortage list)
+    assert.strictEqual(actionsSeen.length, 14); // 14 action definitions (incl. guardian contact log and fee reminder history)
 
     await assert.rejects(
       () => reportEngineService.runAction('exam-grade-distribution', undefined, {}, superUser),

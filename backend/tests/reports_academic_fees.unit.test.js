@@ -214,8 +214,7 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     assert.strictEqual(p18.rows[0].cash, 'Rs 8,000');
     assert.strictEqual(p18.rows[0].online, 'Rs 4,000');
     assert.strictEqual(p18.rows[0].total, 'Rs 12,000');
-    assert.ok(p18.rows[0].childScreen, 'Child screen attached for drilldown');
-    assert.strictEqual(p18.rows[0].childScreen.rows.length, 2);
+    assert.strictEqual(p18.secondaryTables[0].rows.length, 3, 'one staff row and its 2 receipts');
     assert.strictEqual(feesReports.ACTIONS['save-cashier-reconciliation'], undefined, 'Close counter action removed');
   });
 

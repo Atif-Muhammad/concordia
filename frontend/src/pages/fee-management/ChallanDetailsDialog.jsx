@@ -29,6 +29,7 @@ import {
   normalizeChallan,
   safeFormatDate,
   format12HourDateTime,
+  receiptTransactions,
 } from "./feeFinancialUtils";
 
 export const ChallanDetailsDialog = ({
@@ -86,21 +87,7 @@ export const ChallanDetailsDialog = ({
     if (!currentChallan) return [];
 
     if (Array.isArray(receiptsData) && receiptsData.length > 0) {
-      return receiptsData.map((r, idx) => ({
-        id: r._id || r.id || idx,
-        receiptNo: r.receiptNo || '-',
-        receiptType: r.receiptType || 'DIRECT',
-        amount: Number(r.amountPaid ?? r.amount ?? 0),
-        advanceCreditUsed: Number(r.advanceCreditUsed || 0),
-        settledViaArrearsAmount: Number(r.settledViaArrearsAmount || 0),
-        sourceChallanNo: r.sourceChallanNo || '',
-        date: r.paidDate || r.createdAt || currentChallan?.paidDate,
-        time: r.paidTime || currentChallan?.paidTime,
-        receivedBy: r.recordedBy?.name || r.receivedByName || currentChallan?.receivedByName || currentChallan?.paidBy || 'Super Admin',
-        paymentMode: r.paymentMode || currentChallan?.paymentMode || 'Cash',
-        depositAccount: r.walletId?.name || r.walletName || currentChallan?.walletName || currentChallan?.walletId?.name || (r.walletId?.type ? `Account (${r.walletId.type})` : '-'),
-        remarks: r.remarks || '-',
-      }));
+      return receiptTransactions(receiptsData, currentChallan);
     }
 
     const hist = typeof currentChallan?.paymentHistory === 'string'
@@ -1072,7 +1059,7 @@ export const ChallanDetailsDialog = ({
                     </TableHeader>
                     <TableBody>
                       {transactions.map((tx, idx) => (
-                        <TableRow key={tx.id || idx} className="h-9 hover:bg-muted/30">
+                        <TableRow key={tx.id || idx} className={cn("h-9 hover:bg-muted/30", tx.reversed && "text-muted-foreground line-through", tx.receiptType === 'REVERSAL' && "bg-red-50/60")}>
                           <TableCell className="px-3 py-2 text-xs font-mono text-slate-700 font-medium whitespace-nowrap">
                             {tx.receiptNo}
                           </TableCell>
@@ -1080,7 +1067,15 @@ export const ChallanDetailsDialog = ({
                             {format12HourDateTime(tx.date, tx.time)}
                           </TableCell>
                           <TableCell className="px-3 py-2 text-xs whitespace-nowrap">
-                            {tx.receiptType === 'ADVANCE_SETTLEMENT' ? (
+                            {tx.receiptType === 'REVERSAL' ? (
+                              <Badge variant="outline" className="text-[10px] font-normal bg-red-50 text-red-700 border-red-200">
+                                Reversal
+                              </Badge>
+                            ) : tx.reversed ? (
+                              <Badge variant="outline" className="text-[10px] font-normal bg-slate-50 text-slate-500 border-slate-300">
+                                Reversed
+                              </Badge>
+                            ) : tx.receiptType === 'ADVANCE_SETTLEMENT' ? (
                               <Badge variant="outline" className="text-[10px] font-normal bg-slate-50 text-slate-700 border-slate-300">
                                 Advance Settle
                               </Badge>
@@ -1110,8 +1105,8 @@ export const ChallanDetailsDialog = ({
                                 </span>
                               </div>
                             ) : (
-                              <span className="text-slate-900">
-                                PKR {formatAmount(tx.amount)}
+                              <span className={tx.amount < 0 ? "text-red-700" : "text-slate-900"}>
+                                {tx.amount < 0 ? '- ' : ''}PKR {formatAmount(Math.abs(tx.amount))}
                               </span>
                             )}
                           </TableCell>

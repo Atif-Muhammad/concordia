@@ -1,5 +1,9 @@
 const examinationService = require('../services/examination.service');
 
+const withResultsError = (doc, out) => (out.resultsError
+  ? { ...(typeof doc?.toJSON === 'function' ? doc.toJSON() : doc), resultsError: out.resultsError }
+  : doc);
+
 class ExaminationController {
   // Exams
   async getExams(req, res, next) {
@@ -59,8 +63,9 @@ class ExaminationController {
 
   async createMarks(req, res, next) {
     try {
-      const marks = await examinationService.createMarks(req.body, req.user, req.teacherScope);
-      res.status(201).json(marks);
+      const out = {};
+      const marks = await examinationService.createMarks(req.body, req.user, req.teacherScope, out);
+      res.status(201).json(withResultsError(marks, out));
     } catch (err) {
       next(err);
     }
@@ -79,8 +84,9 @@ class ExaminationController {
 
   async updateMarks(req, res, next) {
     try {
-      const marks = await examinationService.updateMarks(req.params.id, req.body, req.user, req.teacherScope);
-      res.json(marks);
+      const out = {};
+      const marks = await examinationService.updateMarks(req.params.id, req.body, req.user, req.teacherScope, out);
+      res.json(withResultsError(marks, out));
     } catch (err) {
       next(err);
     }
@@ -89,8 +95,9 @@ class ExaminationController {
   async deleteMarks(req, res, next) {
     try {
       const id = req.params.id || req.query.id;
-      await examinationService.deleteMarks(id, req.user, req.teacherScope);
-      res.json({ message: 'Marks deleted' });
+      const out = {};
+      await examinationService.deleteMarks(id, req.user, req.teacherScope, out);
+      res.json({ message: 'Marks deleted', ...(out.resultsError ? { resultsError: out.resultsError } : {}) });
     } catch (err) {
       next(err);
     }
@@ -122,7 +129,7 @@ class ExaminationController {
       const examId = req.query.examId || req.body.examId;
       const classId = req.query.classId || req.body.classId;
       const studentRemarks = req.body?.studentRemarks || req.body?.remarks || null;
-      const results = await examinationService.generateResults(examId, classId, studentRemarks);
+      const results = await examinationService.generateResults(examId, classId, studentRemarks, req.teacherScope);
       res.json(results);
     } catch (err) {
       next(err);

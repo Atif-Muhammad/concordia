@@ -3081,6 +3081,30 @@ export const getExams = async (sessionOrFilters) => {
 };
 
 
+// One page of a list endpoint that pages on the server: { items, total, page, limit, hasMore }.
+// Empty filters (and "all" / "*") are left out.
+const getPage = async (path, filters = {}) => {
+  try {
+    const params = new URLSearchParams();
+    Object.entries(filters).forEach(([key, value]) => {
+      if (value === undefined || value === null) return;
+      const v = String(value).trim();
+      if (v && !["*", "all", "__all__"].includes(v)) params.append(key, v);
+    });
+    const { data } = await axios.get(`${base_url}${path}?${params.toString()}`, { withCredentials: true });
+    return data;
+  } catch (error) {
+    const message = error.response?.data?.message || error.response?.data?.error || error.message || "Something went wrong";
+    throw { message, status: error.response?.status || 500 };
+  }
+};
+
+/** Exams, newest first: { sessionId, programId, classId, date, search, page, limit }. */
+export const getExamsPage = (filters) => getPage("/exams", filters);
+
+/** Marks grouped per student and exam: { sessionId, programId, classId, examId, sectionId, search, page, limit }. */
+export const getMarksPage = (filters) => getPage("/exams/marks", filters);
+
 // marks
 export const createMarks = async (payload) => {
   try {

@@ -1044,6 +1044,15 @@ function logReportActivity(reqUser, action, description, target = {}) {
   }).catch(() => {});
 }
 
+// Opens the row's reminder log (row.reminderDialog) beside "Log Reminder"; nothing is saved
+const REMINDER_HISTORY_ACTION_DEF = {
+  name: 'view-reminder-history',
+  label: 'Reminder history',
+  scope: 'row',
+  type: 'dialog',
+  dialogKey: 'reminderDialog',
+};
+
 const REMINDER_ACTION_DEF = {
   name: 'log-fee-reminder',
   label: 'Log Reminder',
@@ -1121,6 +1130,9 @@ const REMINDER_ACTION_DEF = {
     },
   ],
 };
+const optionLabels = (field) => Object.fromEntries(field.options.map(o => [o.value, o.label]));
+const REMINDER_CHANNEL_LABEL = optionLabels(REMINDER_ACTION_DEF.fields.find(f => f.key === 'channel'));
+const REMINDER_STATUS_LABEL = optionLabels(REMINDER_ACTION_DEF.fields.find(f => f.key === 'status'));
 
 // ---------------------------------------------------------------------------
 // Catalog definitions (Pages 11 - 18)
@@ -1238,7 +1250,7 @@ const CATALOG = [
     title: 'Fees — Defaulters & Overdue Installments',
     purpose: 'One row per defaulter: the fee challan to pay (it carries every older unpaid month), how long they have been overdue and what they owe, for follow-up.',
     signatures: ['Admin & Accounts Manager', 'Accounts Officer', 'Principal / Director'],
-    inlineActions: [REMINDER_ACTION_DEF],
+    inlineActions: [REMINDER_ACTION_DEF, REMINDER_HISTORY_ACTION_DEF],
     filterSchema: [
       { key: 'asOfDate', label: 'As of date', type: 'date' },
       { key: 'commitmentDate', label: 'Commitment date', type: 'date' },
@@ -2884,6 +2896,31 @@ async function buildDefaultersOverdue(query = {}, ctx = null) {
     balance: formatRs(d.balance),
     drilldownKey: 'fees-student-ledger',
     drilldownFilters: { studentId: d.studentId },
+    // Every reminder logged for the student, newest first
+    reminderDialog: {
+      title: `Reminder history — ${[d.student?.fName, d.student?.lName].filter(Boolean).join(' ') || 'Student'} (${d.student?.rollNumber || 'no roll no.'})`,
+      columns: [
+        { key: 'createdAt', label: 'Logged at' },
+        { key: 'channel', label: 'Channel' },
+        { key: 'status', label: 'Status' },
+        { key: 'contact', label: 'Contacted' },
+        { key: 'commitmentDate', label: 'Promised to pay by' },
+        { key: 'nextFollowUpDate', label: 'Next follow-up' },
+        { key: 'notes', label: 'Outcome / remarks' },
+        { key: 'loggedByName', label: 'Logged by' },
+      ],
+      rows: (d.reminderHistory || []).map(l => ({
+        createdAt: l.createdAt,
+        channel: REMINDER_CHANNEL_LABEL[l.channel] || l.channel,
+        status: REMINDER_STATUS_LABEL[l.status] || l.status,
+        contact: [l.contactedPerson, l.contactPhone].filter(Boolean).join(' · ') || '—',
+        commitmentDate: l.commitmentDate || '—',
+        nextFollowUpDate: l.nextFollowUpDate || '—',
+        notes: [...new Set([l.contactOutcome, l.remarks].map(v => String(v || '').trim()).filter(Boolean))].join(' — ') || '—',
+        loggedByName: l.loggedByName,
+      })),
+    },
+    ...((d.reminderHistory || []).length === 0 ? { disabledActions: ['view-reminder-history'] } : {}),
     actionContext: {
       studentId: d.studentId,
       // A reminder is about the challan the parent has to pay
@@ -3565,7 +3602,7 @@ async function buildCashierReconciliation(query = {}, ctx = null) {
   for (const r of receipts) {
     const recId = r.recordedBy?._id ? String(r.recordedBy._id) : (r.recordedBy ? String(r.recordedBy) : 'counter');
     if (cashierSet && !cashierSet.has(recId)) continue;
-    const cashierName = r.recordedBy?.name || 'Counter / Front Desk';
+    const cashierName = r.recordedBy?.name || 'Not recorded (no staff on the receipt)';
     if (!groupMap.has(recId)) {
       groupMap.set(recId, {
         cashierId: recId === 'counter' ? null : recId,
@@ -3618,47 +3655,14 @@ async function buildCashierReconciliation(query = {}, ctx = null) {
   let grandCount = 0;
   let grandTotal = 0;
 
-  const rows = Array.from(groupMap.values())
-    .sort((a, b) => b.total - a.total)
+  const groups = Array.from(groupMap.values()).sort((a, b) => b.total - a.total);
+  const rows = groups
     .map(g => {
       grandCash += g.cash;
       grandBank += g.bankTransfer;
       grandOnline += g.online;
       grandCount += g.receiptCount;
       grandTotal += g.total;
-
-      const childScreen = {
-        title: `Cashier Receipts — ${g.cashierName}`,
-        subtitle: `Itemized collection records received by ${g.cashierName} (${formatDate(start)} to ${formatDate(end)})`,
-        kpis: [
-          { key: 'totalCollected', label: 'Total Amount Collected', value: formatRs(g.total), changeType: 'positive' },
-          { key: 'cash', label: 'Cash Amount', value: formatRs(g.cash), changeType: 'neutral' },
-          { key: 'bankTransfer', label: 'Bank Transfer Amount', value: formatRs(g.bankTransfer), changeType: 'neutral' },
-          { key: 'online', label: 'Online / Gateway Amount', value: formatRs(g.online), changeType: 'neutral' },
-          { key: 'receiptCount', label: 'Total Receipts Issued', value: g.receiptCount, changeType: 'neutral' },
-        ],
-        columns: [
-          { key: 'receiptNo', label: 'Receipt no.', align: 'left' },
-          { key: 'paidDate', label: 'Paid date', align: 'left' },
-          { key: 'student', label: 'Student', align: 'left' },
-          { key: 'challanNo', label: 'Challan no.', align: 'left' },
-          { key: 'paymentMode', label: 'Payment mode', align: 'left' },
-          { key: 'amount', label: 'Amount (Rs)', align: 'right' },
-          { key: 'status', label: 'Status', align: 'left' },
-          { key: 'remarks', label: 'Remarks / Ref', align: 'left' },
-        ],
-        rows: g.receipts,
-        totalsRow: {
-          receiptNo: 'TOTAL',
-          paidDate: '—',
-          student: '—',
-          challanNo: '—',
-          paymentMode: '—',
-          amount: formatRs(g.total),
-          status: '—',
-          remarks: '—',
-        },
-      };
 
       return {
         id: g.cashierId || 'counter',
@@ -3668,7 +3672,6 @@ async function buildCashierReconciliation(query = {}, ctx = null) {
         online: formatRs(g.online),
         receiptCount: g.receiptCount,
         total: formatRs(g.total),
-        childScreen,
         _raw: {
           cash: g.cash,
           bankTransfer: g.bankTransfer,
@@ -3720,11 +3723,39 @@ async function buildCashierReconciliation(query = {}, ctx = null) {
     columns,
     rows,
     totalsRow,
-    secondaryTables: [],
+    // Every staff member's receipts, listed under a bold row with their totals (no click needed)
+    secondaryTables: groups.length ? [{
+      title: 'Receipts by staff',
+      columns: [
+        { key: 'receiptNo', label: 'Receipt no.', align: 'left' },
+        { key: 'paidDate', label: 'Paid date', align: 'left' },
+        { key: 'student', label: 'Student', align: 'left' },
+        { key: 'challanNo', label: 'Challan no.', align: 'left' },
+        { key: 'paymentMode', label: 'Payment mode', align: 'left' },
+        { key: 'amount', label: 'Amount (Rs)', align: 'right' },
+        { key: 'status', label: 'Status', align: 'left' },
+        { key: 'remarks', label: 'Remarks / Ref', align: 'left' },
+      ],
+      rows: groups.flatMap(g => [
+        {
+          _tone: 'group',
+          receiptNo: g.cashierName,
+          paidDate: `${formatNum(g.receiptCount)} receipt(s)`,
+          student: `Cash ${formatRs(g.cash)} · Bank ${formatRs(g.bankTransfer)} · Online ${formatRs(g.online)}`,
+          challanNo: '',
+          paymentMode: '',
+          amount: formatRs(g.total),
+          status: '',
+          remarks: '',
+        },
+        ...g.receipts,
+      ]),
+      totalsRow: { receiptNo: 'TOTAL', paidDate: `${formatNum(grandCount)} receipt(s)`, amount: formatRs(grandTotal) },
+    }] : [],
     charts,
     insight: {
       severity: 'info',
-      message: `Total collections across all cashiers and counters amount to ${formatRs(grandTotal)} across ${grandCount} receipt(s). Cash: ${formatRs(grandCash)}, Bank transfer: ${formatRs(grandBank)}, Online: ${formatRs(grandOnline)}. Click on any cashier row to inspect itemized receipts.`,
+      message: `Total collections across all staff amount to ${formatRs(grandTotal)} across ${grandCount} receipt(s). Cash: ${formatRs(grandCash)}, Bank transfer: ${formatRs(grandBank)}, Online: ${formatRs(grandOnline)}. Each staff member's receipts are listed below the summary.`,
     },
     rawExtra: {
       filterOptions: { cashierId: cashierOptions },

@@ -1005,6 +1005,8 @@ export const extractChallanPartialPayments = (challan, options = {}) => {
   const validEntries = rawList
     .map((entry, idx) => {
       if (!entry || typeof entry !== 'object') return null;
+      // A reversed payment's receipt is void: that money is no longer on the challan
+      if (String(entry.status || '').toUpperCase() === 'VOID') return null;
       const amt = Number(entry.amountPaid ?? entry.amount ?? entry.paidAmount ?? 0);
       if (amt <= 0) return null;
       if (entry.receiptType === 'ARREARS_SETTLEMENT' || entry.isArrearsSettlement) return null;
@@ -1041,6 +1043,52 @@ export const extractChallanPartialPayments = (challan, options = {}) => {
   });
 
   return validEntries;
+};
+
+/**
+ * Rows for a challan's payment-transactions table, from its receipts (getChallanReceipts).
+ * A reversed (VOID) receipt stays listed, marked reversed, and is followed by its reversal
+ * row with the negative amount, so the listed amounts add up to what is still paid.
+ */
+export const receiptTransactions = (receipts, challan) => {
+  const rows = [];
+  (Array.isArray(receipts) ? receipts : []).forEach((r, idx) => {
+    const amount = Number(r.amountPaid ?? r.amount ?? 0);
+    const row = {
+      id: r._id || r.id || idx,
+      receiptNo: r.receiptNo || '-',
+      receiptType: r.receiptType || 'DIRECT',
+      amount,
+      advanceCreditUsed: Number(r.advanceCreditUsed || 0),
+      settledViaArrearsAmount: Number(r.settledViaArrearsAmount || 0),
+      sourceChallanNo: r.sourceChallanNo || '',
+      date: r.paidDate || r.createdAt || challan?.paidDate,
+      time: r.paidTime || challan?.paidTime,
+      receivedBy: r.recordedBy?.name || r.receivedByName || challan?.receivedByName || challan?.paidBy || 'Super Admin',
+      paymentMode: r.paymentMode || challan?.paymentMode || 'Cash',
+      depositAccount: r.walletId?.name || r.walletName || challan?.walletName || challan?.walletId?.name || (r.walletId?.type ? `Account (${r.walletId.type})` : '-'),
+      remarks: r.remarks || '-',
+      reversed: String(r.status || '').toUpperCase() === 'VOID',
+    };
+    rows.push(row);
+    if (row.reversed) {
+      rows.push({
+        ...row,
+        id: `${row.id}-reversal`,
+        receiptNo: `REV-${row.receiptNo}`,
+        receiptType: 'REVERSAL',
+        amount: -amount,
+        advanceCreditUsed: -row.advanceCreditUsed,
+        settledViaArrearsAmount: -row.settledViaArrearsAmount,
+        date: r.voidedAt || row.date,
+        time: null,
+        receivedBy: '-',
+        remarks: r.voidReason ? `Reversed: ${r.voidReason}` : 'Payment reversed',
+        reversed: false,
+      });
+    }
+  });
+  return rows.sort((x, y) => (x.date ? new Date(x.date).getTime() : 0) - (y.date ? new Date(y.date).getTime() : 0));
 };
 
 export const generateChallanHtml = (rawChallan, manualTemplate = null, options = {}) => {

@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import useLoadMoreOnScroll from "@/hooks/useLoadMoreOnScroll";
+import useDebouncedValue from "@/hooks/useDebouncedValue";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -60,6 +62,7 @@ import {
   getSections,
   getProgramNames,
   getMarks,
+  getMarksPage,
   getStudents,
   bulkCreateMarks,
   delMarks,
@@ -96,6 +99,13 @@ const formatDateDisplay = (dateString) => {
   }
   return clean;
 };
+
+// Marks were saved, but the server could not rebuild the class results (the reports read the results)
+const RESULTS_NOT_UPDATED = (reason, verb = "saved") => ({
+  title: `Marks ${verb}, but results were not updated`,
+  description: `${reason} Reports will not show these marks until this is fixed. Ask the examination office or administration to fix it and generate the results again.`,
+  variant: "destructive",
+});
 
 export const MarksEntryTab = ({ isTeacherPortal = false }) => {
   const { toast } = useToast();
@@ -263,9 +273,15 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
     queryFn: getSections,
   });
 
+  const { data: sessions = [], isError: isSessionsError, isFetched: sessionsFetched } = useQuery({
+    queryKey: ["academicSessions"],
+    queryFn: getAcademicSessions,
+  });
+
   const { data: exams = [], isLoading: isLoadingExams } = useQuery({
-    queryKey: ["exams"],
-    queryFn: () => getExams(),
+    queryKey: ["exams", "session", marksSessionFilter],
+    queryFn: () => getExams(marksSessionFilter ? { sessionId: marksSessionFilter } : undefined),
+    enabled: sessionsFetched,
   });
 
   const { data: subjects = [] } = useQuery({
@@ -273,10 +289,6 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
     queryFn: getSubjects,
   });
 
-  const { data: sessions = [], isError: isSessionsError } = useQuery({
-    queryKey: ["academicSessions"],
-    queryFn: getAcademicSessions,
-  });
 
   useEffect(() => {
     if (isSessionsError) {
@@ -500,77 +512,37 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
     (marksFilterProgram && marksFilterProgram !== "*")
   );
 
-  const { data: marks = [], isLoading: isLoadingMarks } = useQuery({
-    queryKey: ["marks", marksFilterExam, marksFilterSection, marksSessionFilter, marksFilterClass],
-    queryFn: () =>
-      getMarks(
-        marksFilterExam && marksFilterExam !== "*" ? marksFilterExam : undefined,
-        isSectionApplicable && marksFilterSection && marksFilterSection !== "*" ? marksFilterSection : undefined,
-        marksSessionFilter || undefined,
-        marksFilterClass && marksFilterClass !== "*" ? marksFilterClass : undefined
-      ),
+  // The marks list: 10 student / exam groups per page, filtered on the server (a teacher gets only their own)
+  const debouncedMarksSearch = useDebouncedValue(marksStudentSearch.trim());
+  const {
+    data: marksPages,
+    isLoading: isLoadingMarks,
+    fetchNextPage: fetchNextMarksPage,
+    hasNextPage: hasMoreMarks,
+    isFetchingNextPage: isFetchingMoreMarks,
+  } = useInfiniteQuery({
+    queryKey: ["marks", "page", marksSessionFilter, marksFilterProgram, marksFilterClass, marksFilterExam, isSectionApplicable ? marksFilterSection : "", debouncedMarksSearch],
+    queryFn: ({ pageParam }) =>
+      getMarksPage({
+        sessionId: marksSessionFilter,
+        programId: marksFilterProgram,
+        classId: marksFilterClass,
+        examId: marksFilterExam,
+        sectionId: isSectionApplicable ? marksFilterSection : "",
+        search: debouncedMarksSearch,
+        page: pageParam,
+        limit: 10,
+      }),
+    initialPageParam: 1,
+    getNextPageParam: (last) => (last?.hasMore ? last.page + 1 : undefined),
     enabled: hasActiveMarksFilter,
   });
-
-  const filteredMarks = marks.filter((mark) => {
-    if (marksFilterExam && marksFilterExam !== "*") {
-      if (extractId(mark.examId || mark.exam) !== marksFilterExam) return false;
-    }
-    const clsId = extractId(
-      mark.classId ||
-      mark.student?.classId ||
-      mark.student?.class?.id ||
-      mark.student?.class?._id ||
-      mark.student?.class ||
-      mark.exam?.classId ||
-      mark.exam?.class
-    );
-    if (marksFilterClass && marksFilterClass !== "*") {
-      if (clsId && clsId !== marksFilterClass) return false;
-    }
-    if (isTeacher && teacherClassIds) {
-      // Same rule as the server: the subject teacher of that class / section, or its class teacher
-      const markSecId = extractId(mark.sectionId || mark.student?.sectionId || mark.student?.section);
-      const markSubId = extractId(mark.subjectId || mark.subject);
-      const covers = (m) =>
-        extractId(m.class || m.classId) === clsId &&
-        (!(m.section || m.sectionId) || extractId(m.section || m.sectionId) === markSecId);
-      const visible =
-        teacherClassMappings.some((m) => covers(m) && (m.isClassTeacher || (m.subjectIds || []).map(String).includes(markSubId))) ||
-        teacherSubjectsList.some((m) => covers(m) && extractId(m.subject || m.subjectId) === markSubId);
-      if (!visible) return false;
-    }
-    if (marksFilterProgram && marksFilterProgram !== "*") {
-      const progId = extractId(
-        mark.student?.programId ||
-        mark.student?.program?.id ||
-        mark.student?.program?._id ||
-        mark.student?.program ||
-        mark.exam?.programId ||
-        mark.exam?.program
-      );
-      if (progId && progId !== marksFilterProgram) return false;
-    }
-    if (isSectionApplicable && marksFilterSection && marksFilterSection !== "*") {
-      const secId = extractId(
-        mark.sectionId ||
-        mark.student?.sectionId ||
-        mark.student?.section?.id ||
-        mark.student?.section?._id ||
-        mark.student?.section
-      );
-      if (secId && secId !== marksFilterSection) return false;
-    }
-    if (marksStudentSearch.trim()) {
-      const mStudent = mark.student || (typeof mark.studentId === "object" ? mark.studentId : null);
-      const matched = matchesSearchTokens(marksStudentSearch, [
-        mStudent ? formatNormalizedFullName(mStudent.fName, mStudent.lName) : "",
-        mStudent?.fatherOrguardian,
-        mStudent?.rollNumber,
-      ]);
-      if (!matched) return false;
-    }
-    return true;
+  const markGroups = marksPages?.pages.flatMap((p) => p?.items || []) ?? [];
+  const markGroupsTotal = marksPages?.pages[0]?.total ?? 0;
+  const loadMoreMarksRef = useLoadMoreOnScroll({
+    hasNextPage: hasMoreMarks,
+    isFetchingNextPage: isFetchingMoreMarks,
+    fetchNextPage: fetchNextMarksPage,
   });
 
   const selectedExamForMarks = exams.find(
@@ -612,6 +584,7 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
         status: "ACTIVE",
         page: 1,
         limit: 1000,
+        fields: "_id fName lName rollNumber fatherOrguardian classId sectionId programId status passedOut classSubjects",
       }),
     enabled: bulkMarksDialog && !!selectedExamForMarks,
   });
@@ -756,24 +729,20 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
   ]);
 
   const bulkMarksMutation = useMutation({
-    mutationFn: async (payload) => {
-      const result = await bulkCreateMarks(payload);
-      // Auto-generate class examination results so non-technical users get updated results in 1 click
-      if (bulkExamId) {
-        const exam = exams.find((e) => extractId(e) === bulkExamId);
-        const classId = extractId(exam?.classId || exam?.class);
-        await generateResults(bulkExamId, classId, payload.studentRemarks).catch(() => null);
-      }
-      return result;
-    },
-    onSuccess: () => {
+    // The server saves the marks and rebuilds the class results in the same request
+    mutationFn: (payload) => bulkCreateMarks(payload),
+    onSuccess: (data) => {
       queryClient.invalidateQueries(["marks"]);
       queryClient.invalidateQueries(["results"]);
       queryClient.invalidateQueries(["positions"]);
-      toast({
-        title: "Marks saved & results generated",
-        description: "Student marks and class examination results are now up to date.",
-      });
+      if (data?.resultsError) {
+        toast({ ...RESULTS_NOT_UPDATED(data.resultsError), duration: 15000 });
+      } else {
+        toast({
+          title: "Marks saved & results generated",
+          description: "Student marks and class examination results are now up to date.",
+        });
+      }
       setHasUnsavedBulkMarks(false);
       setBulkMarksDialog(false);
     },
@@ -807,11 +776,12 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
 
   const deleteMarksMutation = useMutation({
     mutationFn: delMarks,
-    onSuccess: () => {
+    onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["marks"] });
       queryClient.invalidateQueries({ queryKey: ["results"] });
       queryClient.invalidateQueries({ queryKey: ["positions"] });
-      toast({ title: "Marks deleted & results updated" });
+      if (data?.resultsError) toast({ ...RESULTS_NOT_UPDATED(data.resultsError, "deleted"), duration: 15000 });
+      else toast({ title: "Marks deleted & results updated" });
     },
     onError: (err) =>
       toast({ title: err.message || "Failed to delete marks", variant: "destructive" }),
@@ -1089,13 +1059,15 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
 
                 <div className="flex-1 min-h-0 overflow-auto p-0 flex flex-col">
                   {isLoadingStudents ? (
-                    <div className="flex-1 flex items-center justify-center">
-                      <div className="flex flex-col items-center gap-2 py-20">
-                        <Loader2 className="w-8 h-8 animate-spin text-orange-600" />
-                        <p className="text-sm text-muted-foreground">
-                          Loading student list...
-                        </p>
-                      </div>
+                    <div className="flex-1 space-y-2 p-3">
+                      {Array.from({ length: 8 }).map((_, i) => (
+                        <div key={i} className="flex items-center gap-3">
+                          <Skeleton className="h-9 w-48" />
+                          {Array.from({ length: 5 }).map((__, j) => (
+                            <Skeleton key={j} className="h-9 w-20" />
+                          ))}
+                        </div>
+                      ))}
                     </div>
                   ) : bulkExamId ? (
                     (() => {
@@ -1565,11 +1537,18 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
             <p className="text-sm">Please select a program, class, or exam above to display student marks.</p>
           </div>
         ) : isLoadingMarks ? (
-          <div className="flex flex-col items-center justify-center py-16 gap-3 text-muted-foreground">
-            <Loader2 className="w-8 h-8 animate-spin text-orange-600" />
-            <p className="text-sm">Loading examination marks...</p>
+          <div className="space-y-2">
+            {Array.from({ length: 10 }).map((_, i) => (
+              <div key={i} className="flex items-center gap-4">
+                <Skeleton className="h-8 w-40" />
+                <Skeleton className="h-8 w-52" />
+                <Skeleton className="h-8 flex-1" />
+                <Skeleton className="h-8 w-16" />
+                <Skeleton className="h-8 w-24" />
+              </div>
+            ))}
           </div>
-        ) : filteredMarks.length === 0 ? (
+        ) : markGroups.length === 0 ? (
           <div className="text-center py-16 text-muted-foreground flex flex-col items-center gap-2">
             <FileText className="w-10 h-10 opacity-20" />
             <p className="text-base font-medium">No marks found</p>
@@ -1577,18 +1556,8 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
           </div>
         ) : (
           (() => {
-            const grouped = filteredMarks.reduce((acc, mark) => {
-              const examId = extractId(mark.examId || mark.exam);
-              const studentId = extractId(mark.studentId || mark.student);
-              const key = `${examId}-${studentId}`;
-              if (!acc[key]) {
-                acc[key] = { examId, student: mark.student || mark.studentId, marks: [] };
-              }
-              acc[key].marks.push(mark);
-              return acc;
-            }, {});
-
             return (
+              <>
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -1602,8 +1571,8 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {Object.values(grouped).map((group) => {
-                    const exam = exams.find((e) => extractId(e) === extractId(group.examId));
+                  {markGroups.map((group) => {
+                    const exam = group.exam || exams.find((e) => extractId(e) === extractId(group.examId));
                     const totalMarks = roundMarksValue(
                       group.marks.reduce((s, m) => s + (m.totalMarks || 0), 0)
                     );
@@ -1657,6 +1626,7 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                                   onClick={() =>
                                     setViewMarksDetail({
                                       examId: group.examId,
+                                      exam: group.exam,
                                       student: group.student,
                                       marks: group.marks,
                                     })
@@ -1711,8 +1681,21 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
                       </TableRow>
                     );
                   })}
+                  {isFetchingMoreMarks &&
+                    Array.from({ length: 3 }).map((_, i) => (
+                      <TableRow key={`more-${i}`}>
+                        {Array.from({ length: 7 }).map((__, j) => (
+                          <TableCell key={j}><Skeleton className="h-4 w-full max-w-[140px]" /></TableCell>
+                        ))}
+                      </TableRow>
+                    ))}
                 </TableBody>
               </Table>
+              <div ref={loadMoreMarksRef} className="h-1" />
+              <p className="text-xs text-muted-foreground text-center py-2">
+                Showing {markGroups.length} of {markGroupsTotal}{hasMoreMarks ? " — scroll for more" : ""}
+              </p>
+              </>
             );
           })()
         )}
@@ -1734,7 +1717,7 @@ export const MarksEntryTab = ({ isTeacherPortal = false }) => {
           </DialogHeader>
           {viewMarksDetail &&
             (() => {
-              const exam = exams.find((e) => extractId(e.id || e._id || e) === extractId(viewMarksDetail.examId));
+              const exam = viewMarksDetail.exam || exams.find((e) => extractId(e.id || e._id || e) === extractId(viewMarksDetail.examId));
               const student = viewMarksDetail.student;
               const totalMarks = roundMarksValue(
                 viewMarksDetail.marks.reduce(

@@ -2161,6 +2161,12 @@ export const ReportEngineView = ({
                                     disabled={isDisabled}
                                     className="h-7 px-2 text-[11px] border-primary/30 text-primary hover:bg-primary/10 hover:text-primary font-medium disabled:opacity-40 inline-flex items-center gap-1"
                                     onClick={() => {
+                                      // type "dialog": shows the row's prepared table (e.g. reminder history), nothing is saved
+                                      if (act.type === "dialog") {
+                                        const dlg = row?.[act.dialogKey || "dialog"];
+                                        if (dlg) setRowDialog(dlg);
+                                        return;
+                                      }
                                       if (isNavigate) {
                                         const targetPath =
                                           row?.actionContext?.navigatePath ||
@@ -2237,11 +2243,12 @@ export const ReportEngineView = ({
                     ) : (
                       <>
                         {st.rows.map((r, ri) => (
-                          <TableRow key={ri}>
+                          // _tone "group": a bold heading row for the rows under it (e.g. a staff member and their totals)
+                          <TableRow key={ri} className={r._tone === "group" ? "bg-slate-100 font-bold border-t-2 border-slate-300 hover:bg-slate-100" : ""}>
                             {(st.columns || []).map((c) => (
                               <TableCell
                                 key={c.key}
-                                className={`text-xs py-1.5 ${
+                                className={`text-xs py-1.5 ${r._tone === "group" ? "font-bold text-foreground" : ""} ${
                                   typeof r[c.key] === "string" && r[c.key].includes("\n")
                                     ? "whitespace-pre-line leading-tight"
                                     : ""

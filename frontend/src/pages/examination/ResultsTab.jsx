@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/dialog";
 import { Award, FileText, PlusCircle, Printer, SlidersHorizontal, Loader2, Search, PenSquare } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
 import { CheckboxMultiSelect } from "@/components/ui/CheckboxMultiSelect";
 import {
@@ -231,6 +232,8 @@ export const ResultsTab = () => {
     : (selectedSectionIds.length > 0 ? selectedSectionIds.join(",") : undefined);
   const effectiveClassId = examClassId || (selectedClassIds.length > 0 ? selectedClassIds.join(",") : undefined);
 
+  // Results load only for the exam(s) picked; a whole session at once is too slow
+  const hasExamPicked = Boolean(effectiveExamId);
   const { data: results = [], isLoading: isLoadingResults } = useQuery({
     queryKey: [
       "results",
@@ -248,6 +251,7 @@ export const ResultsTab = () => {
         sectionId: effectiveSectionId,
         examId: effectiveExamId,
       }),
+    enabled: hasExamPicked,
   });
 
   const resultsSessionObj = sessions.find((s) => extractId(s.id || s._id) === resultsSessionFilter);
@@ -940,20 +944,27 @@ export const ResultsTab = () => {
             </div>
           </CardHeader>
           <CardContent>
-            {isLoadingResults ? (
-              <div className="flex flex-col items-center justify-center py-16 gap-3 text-muted-foreground">
-                <Loader2 className="w-8 h-8 animate-spin text-orange-600" />
-                <p className="text-sm">Loading examination results...</p>
-              </div>
-            ) : !resultsExamId && !resultsSessionFilter ? (
+            {!hasExamPicked ? (
               <div className="text-center py-16">
                 <Award className="w-12 h-12 mx-auto text-muted-foreground/60 mb-3" />
                 <p className="text-lg font-medium text-muted-foreground">
-                  Select an Exam or Session to View Results
+                  Select an Exam to View Results
                 </p>
                 <p className="text-sm text-muted-foreground mt-2">
-                  Choose an exam from the filter above to see examination results
+                  Choose an exam from "Filter by Exam" above to see its results
                 </p>
+              </div>
+            ) : isLoadingResults ? (
+              <div className="space-y-2 py-2">
+                {Array.from({ length: 10 }).map((_, i) => (
+                  <div key={i} className="flex items-center gap-4">
+                    <Skeleton className="h-8 w-12" />
+                    <Skeleton className="h-8 w-52" />
+                    <Skeleton className="h-8 w-24" />
+                    <Skeleton className="h-8 flex-1" />
+                    <Skeleton className="h-8 w-20" />
+                  </div>
+                ))}
               </div>
             ) : results.length === 0 ? (
               <div className="text-center py-16">

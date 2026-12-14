@@ -8,6 +8,9 @@ const {
   Attendance,
   FeeChallan,
   ExtraChallan,
+  Exam,
+  ExamMarks,
+  FeeStructure,
   ExamResult,
   FrontOfficeInquiry,
   HostelRegistration,
@@ -31,7 +34,7 @@ const {
 } = require('../../utils/studentStatus');
 const { buildStudentSearchCondition, escapeRegex } = require('../../utils/studentSearch');
 const { tally } = require('../../utils/attendanceStatus');
-const { loadCalendar } = require('../workingDays');
+const { loadCalendar, loadSessions } = require('../workingDays');
 const {
   parseMulti,
   toObjectIds,
@@ -1429,6 +1432,220 @@ async function runStatusMovement(query = {}, ctxOrUser = null) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Student Performance & Scholarship Standing
+// ---------------------------------------------------------------------------
+
+// Combined health = average of attendance % and exam average %; standing bands by combined health
+const PERFORMANCE_STANDINGS = [
+  { min: 85, label: 'Scholarship candidate' },
+  { min: 70, label: 'Good' },
+  { min: 50, label: 'Needs support' },
+  { min: 0, label: 'At risk' },
+];
+const NO_DATA = 'Not enough data';
+// Number filters: each compares one figure (at least / at most / exactly) with a 0–100 value
+const PCT_CRITERIA = [
+  { value: 'gte', label: 'At least' },
+  { value: 'lte', label: 'At most' },
+  { value: 'eq', label: 'Exactly' },
+];
+const PERFORMANCE_PCT_FILTERS = [
+  { key: 'attendance', label: 'Attendance', valueOf: (x) => x.p.attendanceRate },
+  { key: 'exam', label: 'Exam result', valueOf: (x) => x.p.examAvg },
+  { key: 'combined', label: 'Combined health', valueOf: (x) => x.p.combined },
+  { key: 'scholarship', label: 'Scholarship', valueOf: (x) => x.sch.pct },
+];
+const round1 = (n) => Math.round(n * 10) / 10;
+const PKT_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi', year: 'numeric', month: '2-digit', day: '2-digit' });
+
+/**
+ * One student's figures. Pure.
+ * daily: the student's days from the attendance report ({ date, status, isHoliday }); only days from firstDay
+ * to lastDay count, holidays never count. results: the student's stored exam results ({ percentage, isPass }).
+ * Combined health needs both figures (no guessing when one is missing).
+ */
+function studentPerformance({ daily = [], firstDay = null, lastDay, results = [] }) {
+  const statuses = daily
+    .filter(d => d.status && !d.isHoliday && (!firstDay || d.date >= firstDay) && d.date <= lastDay)
+    .map(d => d.status);
+  const t = tally(statuses);
+  const examMean = results.length ? results.reduce((sum, r) => sum + Number(r.percentage || 0), 0) / results.length : null;
+  const examAvg = examMean === null ? null : round1(examMean);
+  const combined = t.rate !== null && examMean !== null ? round1((t.rate + examMean) / 2) : null;
+  return {
+    present: t.present,
+    absent: t.absent,
+    leave: t.leave,
+    daysCounted: t.present + t.absent + t.leave,
+    attendanceRate: t.rate,
+    exams: results.length,
+    examsPassed: results.filter(r => r.isPass === true).length,
+    examAvg,
+    combined,
+    standing: combined === null ? NO_DATA : PERFORMANCE_STANDINGS.find(b => combined >= b.min).label,
+  };
+}
+
+async function runStudentPerformance(query = {}, ctxOrUser = null) {
+  const { sessionCtx } = await resolveCtx(query, ctxOrUser);
+  const session = sessionCtx.sessionDoc;
+  const { programId, classId, sectionId } = parseClassSectionFilter(query);
+  const selectedFilters = await resolveSelectedStudentFilters(query);
+
+  const empty = (message) => ({ selectedFilters, kpis: [], columns: [], rows: [], totalsRow: null, charts: [], secondaryTables: [], insight: { severity: 'info', message } });
+  if (!session) return empty('No academic session found.');
+
+  const range = (await loadSessions()).ranges.find(r => String(r.id) === String(session._id));
+  if (!range) return empty(`Session ${session.name} has no start / end dates, so attendance cannot be measured.`);
+  const today = PKT_DAY.format(new Date());
+  const lastDay = range.to < today ? range.to : today;
+
+  // Active students of the session, in their current program / class / section
+  const studentFilter = { ...ACTIVE_STUDENT_FILTER, ...buildSessionCondition(String(session._id)) };
+  applyMultiIdFilter(studentFilter, 'programId', programId);
+  applyMultiIdFilter(studentFilter, 'classId', classId);
+  applyMultiIdFilter(studentFilter, 'sectionId', sectionId);
+  const students = await Student.find(studentFilter)
+    .select('fName lName rollNumber fatherOrguardian admissionDate sessionId programId classId sectionId isScholarship100 tuitionFee')
+    .populate('programId', 'name').populate('classId', 'name').populate('sectionId', 'name')
+    .lean();
+  if (students.length === 0) return empty('No active students match these filters.');
+  const ids = students.map(s => s._id);
+
+  // Attendance: every record of these students in the session (whatever class it was marked in)
+  const attendanceService = require('../attendance.service');
+  const [attRows, exams, structures] = await Promise.all([
+    range.from <= lastDay
+      ? attendanceService.getAttendanceReport({ start: range.from, end: lastDay, sessionId: String(session._id), studentId: ids.map(String).join(',') })
+      : [],
+    Exam.find({ sessionId: session._id }).select('_id').lean(),
+    FeeStructure.find({}).select('programId classId totalAmount').lean(),
+  ]);
+  // Scholarship = the class's standard tuition (Fee Structures) less the student's agreed tuition fee
+  const standardFee = new Map(structures.map(f => [`${f.programId}:${f.classId}`, Number(f.totalAmount) || 0]));
+  const scholarshipOf = (s) => {
+    const std = standardFee.get(`${s.programId?._id || s.programId}:${s.classId?._id || s.classId}`);
+    if (std === undefined) return { pct: null, text: 'No fee structure' };
+    const agreed = s.isScholarship100 ? 0 : Number(s.tuitionFee) || 0;
+    const amount = Math.max(0, std - agreed);
+    const pct = std > 0 ? round1((amount / std) * 100) : null;
+    return { pct, text: `${formatRs(amount)} / ${formatRs(std)}${pct !== null ? `\n${pct}% of tuition` : ''}` };
+  };
+  const examIds = exams.map(e => e._id);
+  const [storedResults, markPairs] = exams.length
+    ? await Promise.all([
+        ExamResult.find({ examId: { $in: examIds }, studentId: { $in: ids } }).select('studentId examId percentage isPass').lean(),
+        ExamMarks.aggregate([{ $match: { examId: { $in: examIds }, studentId: { $in: ids } } }, { $group: { _id: { s: '$studentId', e: '$examId' } } }]),
+      ])
+    : [[], []];
+  // A result counts only when the student has marks entered for that exam (results are created before marking)
+  const marked = new Set(markPairs.map(m => `${m._id.s}:${m._id.e}`));
+  const results = storedResults.filter(r => marked.has(`${r.studentId}:${r.examId}`));
+  const unmarkedResults = storedResults.length - results.length;
+  const dailyOf = new Map(attRows.map(r => [String(r._id), r.attendance || []]));
+  const resultsOf = new Map();
+  results.forEach(r => { const k = String(r.studentId); if (!resultsOf.has(k)) resultsOf.set(k, []); resultsOf.get(k).push(r); });
+
+  const pctText = (v) => (v === null ? '—' : `${v.toFixed(1)}%`);
+  let all = students.map(s => {
+    // From start: the admission date, or the session start when admitted before the session began
+    const admissionDay = s.admissionDate ? new Date(s.admissionDate).toISOString().slice(0, 10) : null;
+    const firstDay = [admissionDay, range.from].filter(Boolean).sort().pop();
+    const p = studentPerformance({ daily: dailyOf.get(String(s._id)) || [], firstDay, lastDay, results: resultsOf.get(String(s._id)) || [] });
+    return { s, firstDay, p, sch: scholarshipOf(s) };
+  });
+  // % filters: criteria All (the default) shows everyone; otherwise a student with no figure (no attendance,
+  // no marked exam, no fee structure) drops out of that filter
+  for (const f of PERFORMANCE_PCT_FILTERS) {
+    const criteria = String(query[`${f.key}Criteria`] || 'all').split(',')[0];
+    if (criteria === 'all') continue;
+    const raw = String(query[`${f.key}Pct`] ?? '').trim();
+    if (raw === '') return empty(`Enter the ${f.label.toLowerCase()} % to compare with (0–100), or set its criteria to All.`);
+    const target = Number(raw);
+    if (!Number.isFinite(target) || target < 0 || target > 100) return empty(`${f.label} % must be a number from 0 to 100.`);
+    const test = { gte: (v) => v >= target, lte: (v) => v <= target, eq: (v) => Math.abs(v - target) < 0.05 }[criteria];
+    if (!test) return empty(`${f.label} criteria must be at least, at most or exactly.`);
+    all = all.filter(x => f.valueOf(x) !== null && test(f.valueOf(x)));
+    selectedFilters.push({ label: `${f.label} %`, value: `${PCT_CRITERIA.find(c => c.value === criteria).label.toLowerCase()} ${target}%` });
+  }
+
+  all.sort((a, b) => ((b.p.combined ?? -1) - (a.p.combined ?? -1))
+    || ((b.p.attendanceRate ?? -1) - (a.p.attendanceRate ?? -1))
+    || String(a.s.rollNumber || '').localeCompare(String(b.s.rollNumber || ''), undefined, { numeric: true }));
+
+  const rows = all.map(({ s, firstDay, p, sch }, i) => ({
+    rank: p.combined === null ? '—' : i + 1,
+    studentInfo: `${fullName(s)}\nRoll #: ${s.rollNumber || '—'} • S/O: ${s.fatherOrguardian || '—'}`,
+    classLabel: [s.programId?.name, s.classId?.name, s.sectionId?.name].filter(Boolean).join(' — ') || '—',
+    countedFrom: formatDate(firstDay),
+    daysCounted: p.daysCounted,
+    present: p.present,
+    absent: p.absent,
+    leave: p.leave,
+    attendancePct: pctText(p.attendanceRate),
+    exams: p.exams,
+    examsPassed: p.exams ? `${p.examsPassed} / ${p.exams}` : '—',
+    examAvgPct: pctText(p.examAvg),
+    combinedPct: pctText(p.combined),
+    standing: p.standing,
+    scholarship: sch.text,
+    _tone: p.standing === 'At risk' ? 'danger' : undefined,
+    _raw: { attendanceRate: p.attendanceRate, examAvg: p.examAvg, combined: p.combined },
+  }));
+
+  const avg = (vals) => { const v = vals.filter(x => x !== null); return v.length ? round1(v.reduce((a, b) => a + b, 0) / v.length) : null; };
+  const count = (label) => all.filter(x => x.p.standing === label).length;
+  const noAttendance = all.filter(x => x.p.attendanceRate === null).length;
+  const noExams = all.filter(x => x.p.examAvg === null).length;
+  const notes = [
+    `Session ${session.name}; attendance from each student's start (admission date, or the session start when admitted earlier) to ${formatDate(lastDay)}`,
+    'Attendance % = Present ÷ (Present + Absent + Leave); holidays and unmarked days are not counted; records count whatever class they were marked in',
+    'Exam average % = average of the stored result % of every exam in the session that has marks entered for the student',
+    'Combined health = (Attendance % + Exam average %) ÷ 2, shown only when the student has both',
+    'Standing (KPIs): 85%+ Scholarship candidate, 70%+ Good, 50%+ Needs support, below 50% At risk',
+    'Scholarship = standard tuition of the class (Fee Structures) less the student\'s agreed tuition fee'
+  ];
+  if (noAttendance) notes.push(`${noAttendance} student(s) have no attendance counted yet`);
+  if (unmarkedResults) notes.push(`${unmarkedResults} stored exam result(s) have no marks entered yet and are left out`);
+  if (noExams) notes.push(`${noExams} student(s) have no marked exam result in this session`);
+
+  return {
+    selectedFilters,
+    kpis: [
+      { label: 'Students', value: formatNum(all.length), tone: 'info' },
+      { label: 'Average attendance', value: pctText(avg(all.map(x => x.p.attendanceRate))), tone: 'success' },
+      { label: 'Average exam result', value: pctText(avg(all.map(x => x.p.examAvg))), tone: 'success' },
+      { label: 'Average combined health', value: pctText(avg(all.map(x => x.p.combined))), tone: 'info' },
+      { label: 'Scholarship candidates', value: formatNum(count('Scholarship candidate')), tone: 'success' },
+      { label: 'At risk', value: formatNum(count('At risk')), tone: count('At risk') ? 'warning' : 'default' },
+    ],
+    columns: [
+      { key: 'rank', label: 'Rank', align: 'right' },
+      { key: 'studentInfo', label: 'Student / Roll # / Father', align: 'left' },
+      { key: 'classLabel', label: 'Program — Class — Section', align: 'left' },
+      { key: 'countedFrom', label: 'Counted from', align: 'left' },
+      { key: 'daysCounted', label: 'Days counted', align: 'right' },
+      { key: 'present', label: 'Present', align: 'right' },
+      { key: 'absent', label: 'Absent', align: 'right' },
+      { key: 'leave', label: 'Leave', align: 'right' },
+      { key: 'attendancePct', label: 'Attendance %', align: 'right' },
+      { key: 'examsPassed', label: 'Exams passed', align: 'right' },
+      { key: 'examAvgPct', label: 'Exam average %', align: 'right' },
+      { key: 'combinedPct', label: 'Combined health %', align: 'right' },
+      { key: 'scholarship', label: 'Scholarship / Tuition fee', align: 'right', className: '!text-[10px] whitespace-pre-line leading-tight' },
+    ],
+    rows,
+    totalsRow: null,
+    charts: [],
+    secondaryTables: [],
+    insight: {
+      severity: noAttendance || noExams ? 'warning' : 'info',
+      message: `${notes.join('. ')}.`,
+    },
+  };
+}
+
 const CATALOG = [
   {
     key: 'students-master-register',
@@ -1568,9 +1785,35 @@ const CATALOG = [
       { key: 'reason', label: 'Reason', type: 'text', placeholder: 'Filter by reason...' },
     ],
   },
+  {
+    key: 'students-performance',
+    pageNumber: 57,
+    module: 'Students',
+    categoryKey: 'Students',
+    rbacModule: 'Students',
+    rbacSubModule: 'reports',
+    title: 'Students — Performance & Scholarship Standing',
+    purpose: 'Rank students by attendance since they started, exam results and combined health, to decide continuity and scholarships.',
+    filterSchema: [
+      { key: 'sessionId', label: 'Academic Session', type: 'session' },
+      {
+        key: 'classSection',
+        label: 'Program / Class / Section',
+        type: 'classSection',
+        searchable: true,
+        multi: false,
+      },
+      ...PERFORMANCE_PCT_FILTERS.flatMap(f => [
+        { key: `${f.key}Criteria`, label: `${f.label} criteria`, type: 'select', multi: false, defaultValue: 'all', options: [{ value: 'all', label: 'All' }, ...PCT_CRITERIA] },
+        { key: `${f.key}Pct`, label: `${f.label} % (0–100)`, type: 'number', placeholder: 'e.g. 50' },
+      ]),
+    ],
+    signatures: ['Class Advisor', 'Principal'],
+  },
 ];
 
 const HANDLERS = {
+  'students-performance': runStudentPerformance,
   'students-master-register': runMasterRegister,
   'students-class-strength': runClassStrength,
   'students-profile-360': runStudentProfile360,
@@ -1579,4 +1822,4 @@ const HANDLERS = {
 
 const ACTIONS = {};
 
-module.exports = { CATALOG, HANDLERS, ACTIONS };
+module.exports = { CATALOG, HANDLERS, ACTIONS, studentPerformance };

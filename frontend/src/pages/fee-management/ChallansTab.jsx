@@ -1856,12 +1856,11 @@ export const ChallansTab = ({
                 ) : feeChallans.length === 0 ? (
                   <TableRow><TableCell colSpan={13} className="text-center py-8 text-muted-foreground italic">No challans found.</TableCell></TableRow>
                 ) : feeChallans.map((challan, idx) => {
+                  // The challan's own flag: the student may have gone on / off scholarship after it was generated
                   const isScholarshipChallan = Boolean(
                     challan.isScholarship100 ||
                     challan.paidBy === '100% Scholarship' ||
-                    challan.paymentMode === 'Scholarship' ||
-                    challan.studentId?.isScholarship100 ||
-                    challan.student?.isScholarship100
+                    challan.paymentMode === 'Scholarship'
                   );
                   return (
                     <TableRow
@@ -3116,9 +3115,7 @@ export const ChallansTab = ({
                   const isScholarship = Boolean(editingChallan && (
                     editingChallan.isScholarship100 ||
                     editingChallan.paidBy === '100% Scholarship' ||
-                    editingChallan.paymentMode === 'Scholarship' ||
-                    editingChallan.studentId?.isScholarship100 ||
-                    editingChallan.student?.isScholarship100
+                    editingChallan.paymentMode === 'Scholarship'
                   ));
                   const editable = canGiveDiscount && !isScholarship;
                   const changed = Math.round(Number(challanForm.discount) || 0) !== Math.round(Number(challanForm.originalDiscount) || 0);

@@ -74,6 +74,7 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
       'students-class-strength',
       'students-profile-360',
       'students-status-movement',
+      'students-performance',
     ];
 
     assert.deepStrictEqual(admissionsReports.CATALOG.map((d) => d.key), expectedAdmissions);
@@ -85,7 +86,7 @@ describe('Admissions & Students Report Builders (Pages 2–10)', () => {
     });
     expectedStudents.forEach((k, idx) => {
       assert.strictEqual(typeof studentsReports.HANDLERS[k], 'function');
-      assert.strictEqual(studentsReports.CATALOG[idx].pageNumber, idx + 7);
+      assert.strictEqual(studentsReports.CATALOG[idx].pageNumber, k === 'students-performance' ? 57 : idx + 7);
       assert(!JSON.stringify(studentsReports.CATALOG[idx]).toLowerCase().includes('campus'));
     });
 

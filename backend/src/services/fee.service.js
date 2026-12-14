@@ -3513,8 +3513,7 @@ class FeeService {
       const isScholarship100 = Boolean(
         c.isScholarship100 === true ||
         c.isScholarship100 === 'true' ||
-        String(c.scholarshipCategory || '').toLowerCase().includes('100%') ||
-        (c.studentId && typeof c.studentId === 'object' && (c.studentId.isScholarship100 === true || c.studentId.isScholarship100 === 'true'))
+        String(c.scholarshipCategory || '').toLowerCase().includes('100%')
       );
       const total = isScholarship100 ? 0 : Number(c.netPayable ?? c.totalAmount ?? c.amount ?? 0);
       if (paid > 0 && matchesDate(c)) {

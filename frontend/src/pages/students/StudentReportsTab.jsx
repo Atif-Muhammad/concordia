@@ -528,7 +528,7 @@ export const StudentReportsTab = ({
 
               <div className="flex items-center gap-2 shrink-0">
                 <Badge variant="outline" className="font-mono text-xs bg-white dark:bg-card px-3 py-1 border-[#eae8df]">
-                  {(canViewDocReport ? 1 : 0) + (canViewDataExport ? 1 : 0) + (canViewIndividualReport ? 1 : 0) + (canViewConversionReport ? 1 : 0) + (canViewStudentReports ? 4 : 0)} Report Modules Available
+                  {(canViewDocReport ? 1 : 0) + (canViewDataExport ? 1 : 0) + (canViewIndividualReport ? 1 : 0) + (canViewConversionReport ? 1 : 0) + (canViewStudentReports ? 5 : 0)} Report Modules Available
                 </Badge>
               </div>
             </div>
@@ -808,6 +808,44 @@ export const StudentReportsTab = ({
                 <span className="flex items-center gap-2">
                   <UserMinus className="w-4 h-4 text-amber-700" />
                   Launch Movement Report
+                </span>
+                <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* BOX 9: Performance & Scholarship Standing */}
+        {canViewStudentReports && (
+          <div
+            onClick={() => {
+              setActiveReportKey("students-performance");
+              setActiveView("report");
+            }}
+            className="group relative overflow-hidden rounded-2xl bg-[#fdfcf8] dark:bg-card border border-[#eae8df] dark:border-border p-5 flex flex-col justify-between shadow-xs hover:border-sky-600/80 transition-all duration-200 cursor-pointer"
+          >
+            <div>
+              <div className="w-11 h-11 rounded-xl bg-[#2b5b7a] flex items-center justify-center text-white shadow-sm shrink-0 mb-4">
+                <Sparkles className="w-5 h-5 text-white" strokeWidth={2.2} />
+              </div>
+
+              <h3 className="font-bold text-base text-[#22211f] dark:text-foreground tracking-tight group-hover:text-sky-800 transition-colors mb-1">
+                Performance &amp; Scholarship Standing
+              </h3>
+
+              <p className="mt-2 text-xs text-[#6e6b62] dark:text-muted-foreground leading-relaxed">
+                Attendance since each student started (admission or session start), exam results and combined health, ranked to decide continuity and scholarships.
+              </p>
+            </div>
+
+            <div className="mt-6 pt-3 border-t border-[#f0eee6] dark:border-border/60">
+              <Button
+                type="button"
+                className="w-full justify-between bg-white hover:bg-sky-50 text-slate-800 border border-slate-200 font-semibold text-xs shadow-xs"
+              >
+                <span className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-sky-700" />
+                  Launch Performance Report
                 </span>
                 <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
               </Button>

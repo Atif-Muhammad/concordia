@@ -25,6 +25,8 @@ const {
 } = require('../utils/studentStatus');
 const { validateSubjectSelection, setClassSubjects, subjectsForClass, enrolledSet, badRequest } = require('./studentSubjects');
 const { studentFilter } = require('../utils/teacherScope');
+const { billedInstallmentIds, mergeInstallmentPlan } = require('./studentInstallmentPlan');
+const { syncStudentInstallments } = require('./fee.installments.sync');
 const {
   buildFlexibleWhitespaceRegex,
   buildStudentSearchCondition,
@@ -231,7 +233,7 @@ class StudentService {
 
   async getStudentById(id) {
     if (!id || !mongoose.Types.ObjectId.isValid(id)) return null;
-    return Student.findById(id)
+    const student = await Student.findById(id)
       .populate('programId')
       .populate('classId')
       .populate('sectionId')
@@ -240,6 +242,14 @@ class StudentService {
       .populate('academicRecords.sectionId')
       .populate('academicRecords.programId')
       .populate('academicRecords.sessionId');
+    if (!student) return null;
+    // hasChallan: the instalment is billed, so the fee form keeps its amount and dates fixed
+    const obj = student.toObject();
+    const challans = await FeeChallan.find({ studentId: student._id, status: { $ne: 'VOID' } })
+      .select('installmentId installmentNumber sessionId status arrearAllocations').lean();
+    const billed = billedInstallmentIds(obj.installments || [], challans);
+    obj.installments = (obj.installments || []).map(i => ({ ...i, hasChallan: billed.has(String(i._id)) }));
+    return obj;
   }
 
   async verifyStudent(id) {
@@ -315,22 +325,23 @@ class StudentService {
           data.scholarshipStaffName = staff.name ? `${staff.name} (${staff.staffId})` : staff.name;
         }
       }
-      if (Array.isArray(data.installments)) {
-        data.installments = data.installments.map(inst => {
-          const amt = Number(inst.amount ?? inst.basePayable ?? 0);
-          return {
-            ...inst,
-            discount: amt,
-            discountAmount: amt,
-            pendingAmount: 0,
-            status: 'PAID',
-          };
-        });
-      }
+    }
+    const current = await Student.findById(id).select('classId sessionId classSubjects installments isScholarship100').lean();
+    if (!current) return null;
+    // Fee plan: billed instalments (and their challans) stay as they are; only the not-yet-generated ones change
+    if (Array.isArray(data.installments)) {
+      const challans = await FeeChallan.find({ studentId: id, status: { $ne: 'VOID' } })
+        .select('installmentId installmentNumber sessionId status arrearAllocations').lean();
+      const isScholarship = data.isScholarship100 !== undefined ? Boolean(data.isScholarship100) : Boolean(current.isScholarship100);
+      data.installments = mergeInstallmentPlan({
+        stored: current.installments || [],
+        incoming: data.installments,
+        billedIds: billedInstallmentIds(current.installments || [], challans),
+        isScholarship,
+        classId: data.classId || current.classId,
+      });
     }
     // Subjects: a class change needs the new class's subjects; a changed list re-grades that class's exams
-    const current = await Student.findById(id).select('classId sessionId classSubjects').lean();
-    if (!current) return null;
     const classId = String(data.classId || current.classId);
     let subjectsChanged = false;
     if (data.subjectIds !== undefined || classId !== String(current.classId)) {
@@ -341,7 +352,10 @@ class StudentService {
       data.classSubjects = setClassSubjects({ classSubjects: current.classSubjects || [] }, classId, picked).classSubjects;
     }
     delete data.subjectIds;
-    const updated = await Student.findByIdAndUpdate(id, data, { new: true });
+    let updated = await Student.findByIdAndUpdate(id, data, { new: true });
+    if (Array.isArray(data.installments) && await syncStudentInstallments([id])) {
+      updated = await Student.findById(id);
+    }
     if (subjectsChanged) {
       const examinationService = require('./examination.service');
       for (const examId of await Exam.find({ classId }).distinct('_id')) {

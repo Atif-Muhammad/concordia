@@ -52,3 +52,19 @@ export const subjectSelectionError = (subjects, selected) => {
   const missing = subjects.filter((s) => !s.isOptional && !selected.includes(String(s.id)));
   return missing.length ? `Compulsory subjects missing: ${missing.map((s) => s.name).join(", ")}.` : "";
 };
+
+/**
+ * An installment that is already billed (its challan exists, it was carried as arrears, or money is on it).
+ * A fee or scholarship change never touches it: only the not-generated installments change.
+ * Mirrors backend services/studentInstallmentPlan.js (hasChallan comes from there).
+ */
+export const isLockedInstallment = (inst) => Boolean(
+    inst?.hasChallan ||
+    inst?.challanGenerated ||
+    (Number(inst?.paidAmount) || 0) > 0 ||
+    ["PARTIAL", "SETTLED", "SUPERSEDED"].includes(String(inst?.status || "").toUpperCase())
+);
+
+/** Planned tuition already fixed on billed installments. */
+export const lockedInstallmentsTotal = (installments) =>
+    (installments || []).reduce((sum, inst) => sum + (isLockedInstallment(inst) ? Number(inst.amount) || 0 : 0), 0);

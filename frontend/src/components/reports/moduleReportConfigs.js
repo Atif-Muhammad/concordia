@@ -116,6 +116,13 @@ export const MODULE_REPORT_LISTS = {
       icon: UserMinus,
       badge: "#10",
     },
+    {
+      key: "students-performance",
+      title: "Performance & Scholarship Standing",
+      description: "Attendance since each student started, exam results and combined health, ranked.",
+      icon: TrendingUp,
+      badge: "#57",
+    },
   ],
   "Fee Management": [
     {

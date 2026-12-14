@@ -769,7 +769,8 @@ async function collectActiveStudentObligations(query = {}, { includeExtraChallan
 
         const gross = Number(inst.totalAmount ?? inst.amount ?? inst.basePayable ?? 0);
         const disc = Number(inst.discountAmount ?? inst.discount ?? 0);
-        const amountDue = student.isScholarship100 ? 0 : Math.max(0, gross - disc);
+        // A generated instalment carries its own discount; only a not-generated one follows the student's scholarship now
+        const amountDue = (student.isScholarship100 && !inst.challanGenerated) ? 0 : Math.max(0, gross - disc);
         const directPaid = Number(inst.paidAmount || 0);
         const dueDate = inst.dueDate;
         const overdueDays = dueDate ? dayDiff(asOfRefDate, dueDate) : 0;
@@ -2336,7 +2337,7 @@ async function buildStudentLedger(query = {}, ctx = null) {
       discount: formatRs(c.discount),
       paidAmount: formatRs(c.paid),
       pendingAmount: formatRs(c.pending),
-      status: student.isScholarship100 && c.kind === 'TUITION' ? '100% Scholarship' : standingStatus(c),
+      status: c.kind === 'TUITION' && c.billed > 0 && c.discount >= c.billed ? '100% Scholarship' : standingStatus(c),
       _raw: { billed: c.billed, discount: c.discount, paid: c.paid, pending: c.pending, unrecorded: c.unrecorded },
     }));
   // Approved concessions given outside a challan reduce what is owed (scholarship already on the challans is not repeated)

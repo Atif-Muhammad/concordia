@@ -37,7 +37,7 @@ import { resolveFileUrl } from "@/lib/utils";
 import { getRequiredDocumentsForLevel } from "@/pages/students/studentDocumentUtils";
 import StepIndicator, { VerticalStepIndicator } from "@/components/ui/step-indicator";
 import SubjectPicker, { useClassSubjects } from "./SubjectPicker";
-import { STUDENT_FORM_STEPS, STUDENT_FORM_STEP_META, errorsForStep, firstErrorStep, savedSubjectsFor, subjectSelectionError } from "./studentFormSteps";
+import { STUDENT_FORM_STEPS, STUDENT_FORM_STEP_META, errorsForStep, firstErrorStep, savedSubjectsFor, subjectSelectionError, isLockedInstallment, lockedInstallmentsTotal } from "./studentFormSteps";
 
 const extractId = (val) => {
     if (!val) return "";
@@ -586,7 +586,7 @@ const StudentForm = ({
                 let toRemove = currentInstallments.length - count;
                 while (toRemove > 0 && currentInstallments.length > count) {
                     const last = currentInstallments[currentInstallments.length - 1];
-                    if ((last.paidAmount || 0) > 0 || last.status === 'PAID' || last.status === 'PARTIAL') break;
+                    if (isLockedInstallment(last)) break;
                     currentInstallments.pop();
                     toRemove--;
                 }
@@ -595,17 +595,9 @@ const StudentForm = ({
 
         if (!currentInstallments.length) return [];
 
-        // Separate locked (paid/partial) and unlocked installments
-        const lockedSum = currentInstallments.reduce((sum, inst) => {
-            if ((inst.paidAmount || 0) > 0 || inst.status === 'PAID' || inst.status === 'PARTIAL') {
-                return sum + (Number(inst.amount) || 0);
-            }
-            return sum;
-        }, 0);
-
-        const unlocked = currentInstallments.filter(inst =>
-            (inst.paidAmount || 0) === 0 && inst.status !== 'PAID' && inst.status !== 'PARTIAL'
-        );
+        // Billed installments keep their amounts; the agreed fee is spread over the rest
+        const lockedSum = lockedInstallmentsTotal(currentInstallments);
+        const unlocked = currentInstallments.filter(inst => !isLockedInstallment(inst));
 
         const remainingToDistribute = Math.max(0, totalAmount - lockedSum);
         const unlockedCount = unlocked.length;
@@ -616,8 +608,8 @@ const StudentForm = ({
             let unlockedIdx = 0;
 
             return currentInstallments.map((inst, index) => {
-                // Keep paid installments locked
-                if ((inst.paidAmount || 0) > 0 || inst.status === 'PAID' || inst.status === 'PARTIAL') {
+                // Billed installments stay exactly as they are
+                if (isLockedInstallment(inst)) {
                     return applySelectedSessionToInstallment({ ...inst, installmentNumber: index + 1 });
                 }
                 // Distribute to unlocked
@@ -746,6 +738,7 @@ const StudentForm = ({
         const standardFee = fee?.totalAmount || selectedClass?.feeStructures?.[0]?.totalAmount || 0;
         const totalInstallmentsAmount = (formData.installments || []).reduce((sum, inst) => sum + (Number(inst.amount) || 0), 0);
         const agreedTuitionFee = Number(formData.tuitionFee) || 0;
+        const billedTotal = lockedInstallmentsTotal(formData.installments || []);
         const hasInvalidDates = (formData.installments || []).some(inst => !inst.dueDate || isNaN(new Date(inst.dueDate).getTime()));
         const validationErrors = {
             fName: firstError(validateRequired(formData.fName, "First name"), validateMaxLength(formData.fName, INPUT_LIMITS.name, "First name")),
@@ -788,6 +781,8 @@ const StudentForm = ({
                 ? "Please define at least one installment."
                 : hasInvalidDates
                     ? "All installments must have a valid due date."
+                    : (!formData.isScholarship100 && agreedTuitionFee < billedTotal)
+                        ? `Agreed tuition fee cannot be less than Rs. ${billedTotal}, already on generated challans.`
                     : (!formData.isScholarship100 && totalInstallmentsAmount !== agreedTuitionFee)
                         ? `Installment total must equal agreed tuition fee (Rs. ${agreedTuitionFee}).`
                         : "",
@@ -1310,14 +1305,20 @@ const StudentForm = ({
                                 onChange={(e) => {
                                     const is100 = e.target.checked;
                                     const stdFee = (currentClassFeeStructure || selectedClass?.feeStructures?.[0])?.totalAmount || 0;
-                                    setFormData(prev => ({
+                                    setFormData(prev => {
+                                        const fee = is100 ? "0" : (stdFee ? stdFee.toString() : (prev.tuitionFee === "0" ? "" : prev.tuitionFee));
+                                        return {
                                         ...prev,
                                         isScholarship100: is100,
-                                        tuitionFee: is100 ? "0" : (stdFee ? stdFee.toString() : (prev.tuitionFee === "0" ? "" : prev.tuitionFee)),
+                                        tuitionFee: fee,
+                                        // Ticking keeps the plan (the not-generated installments are discounted in full);
+                                        // unticking spreads the agreed fee again over them. Generated ones never change.
+                                        installments: is100 ? prev.installments : redistributeInstallments(fee, prev.installments || []),
                                         scholarshipStaffId: is100 ? prev.scholarshipStaffId : "",
                                         scholarshipAuthority: is100 ? prev.scholarshipAuthority : "",
                                         scholarshipAuthorityOther: is100 ? prev.scholarshipAuthorityOther : ""
-                                    }));
+                                        };
+                                    });
                                     clearFieldError("tuitionFee");
                                     clearFieldError("installments");
                                 }}
@@ -1477,12 +1478,15 @@ const StudentForm = ({
                                 </tr>
                             </thead>
                             <tbody className="divide-y">
-                                {formData.installments.map((inst, index) => (
-                                    <tr key={index}>
+                                {formData.installments.map((inst, index) => {
+                                    const locked = isLockedInstallment(inst);
+                                    return (
+                                    <tr key={index} className={locked ? "bg-muted/30" : ""} title={locked ? "Challan already generated: this installment cannot change." : undefined}>
                                         <td className="px-4 py-2">
                                             <Input
                                                 type="number"
                                                 className="w-20"
+                                                disabled={locked}
                                                 value={inst.installmentNumber}
                                                 onChange={e => handleInstallmentChange(index, "installmentNumber", Number(e.target.value))}
                                             />
@@ -1493,16 +1497,16 @@ const StudentForm = ({
                                                     type="number"
                                                     value={inst.amount}
                                                     onChange={e => handleInstallmentChange(index, "amount", Number(e.target.value))}
-                                                    disabled={inst.status === 'PAID'}
-                                                    className={inst.status === 'PAID' ? 'bg-muted/50 text-muted-foreground' : ''}
+                                                    disabled={locked}
+                                                    className={locked ? 'bg-muted/50 text-muted-foreground' : ''}
                                                 />
-                                                {inst.status === 'PAID' && <span className="text-[10px] font-bold text-green-600 bg-green-50 px-1.5 py-0.5 rounded">PAID</span>}
-                                                {inst.status === 'PARTIAL' && <span className="text-[10px] font-bold text-amber-600 bg-amber-50 px-1.5 py-0.5 rounded">PARTIAL</span>}
+                                                {locked && <span className="text-[10px] font-bold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded whitespace-nowrap">{String(inst.status || 'GENERATED').toUpperCase()}</span>}
                                             </div>
                                         </td>
                                         <td className="px-4 py-2">
                                             <Input
                                                 type="date"
+                                                disabled={locked}
                                                 value={inst.dueDate ? inst.dueDate.split('T')[0] : ""}
                                                 onChange={e => {
                                                     const dateVal = e.target.value;
@@ -1522,6 +1526,7 @@ const StudentForm = ({
                                         <td className="px-4 py-2">
                                             <Select
                                                 value={inst.month || ""}
+                                                disabled={locked}
                                                 onValueChange={(month) => handleInstallmentChange(index, "month", month)}
                                             >
                                                 <SelectTrigger className="w-[130px]"><SelectValue placeholder="Month" /></SelectTrigger>
@@ -1548,12 +1553,15 @@ const StudentForm = ({
                                             </Select>
                                         </td>
                                         <td className="px-4 py-2 text-right">
-                                            <Button type="button" variant="ghost" size="sm" onClick={() => handleRemoveInstallment(index)} className="text-destructive">
-                                                <Trash2 className="w-4 h-4" />
-                                            </Button>
+                                            {!locked && (
+                                                <Button type="button" variant="ghost" size="sm" onClick={() => handleRemoveInstallment(index)} className="text-destructive">
+                                                    <Trash2 className="w-4 h-4" />
+                                                </Button>
+                                            )}
                                         </td>
                                     </tr>
-                                ))}
+                                    );
+                                })}
                             </tbody>
                             <tfoot className="bg-muted/40">
                                 <tr>

@@ -1955,13 +1955,15 @@ export const StudentProfileDialog = ({
                                 const rawStatus = challanStatus || instStatus || "PENDING";
                                 const planAmount = Number(inst.basePayable ?? inst.amount ?? matchingChallan?.basePayable ?? matchingChallan?.amount ?? matchingChallan?.totalAmount ?? 0);
 
-                                const isScholarshipStudent = Boolean(
-                                  student?.isScholarship100 ||
-                                  studentDetails?.isScholarship100 ||
-                                  viewStudent?.isScholarship100 ||
-                                  matchingChallan?.isScholarship100 ||
-                                  (inst.discountAmount > 0 && inst.discountAmount === planAmount)
-                                );
+                                // A generated challan keeps its own scholarship flag; only a not-generated one follows the student now
+                                const isScholarshipStudent = matchingChallan
+                                  ? Boolean(matchingChallan.isScholarship100)
+                                  : Boolean(
+                                    student?.isScholarship100 ||
+                                    studentDetails?.isScholarship100 ||
+                                    viewStudent?.isScholarship100 ||
+                                    (inst.discountAmount > 0 && inst.discountAmount === planAmount)
+                                  );
 
                                 const advApplied = Number(matchingChallan?.advanceApplied || matchingChallan?.advanceAmount || inst.advanceApplied || 0);
                                 const directPaid = Number(

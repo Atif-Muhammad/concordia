@@ -48,7 +48,6 @@ import { extractId } from "@/lib/utils.jsx";
 import { formatNormalizedFullName, matchesSearchTokens } from "@/lib/studentSearch";
 import { hasExplicitModuleAccess, isDualRoleStaff } from "@/lib/navigation.jsx";
 import usePermissions from "@/hooks/usePermissions";
-import SearchableSelect from "@/components/ui/SearchableSelect";
 
 const formatDateDisplay = (dateString) => {
   if (!dateString) return "";
@@ -75,12 +74,13 @@ export const ResultsTab = () => {
   const { canCreate, canUpdate } = usePermissions("Examination", "results");
 
   const [resultDialog, setResultDialog] = useState(false);
-  const [resultsExamId, setResultsExamId] = useState("");
   const [resultsSectionId, setResultsSectionId] = useState("");
   const [selectedProgramIds, setSelectedProgramIds] = useState([]);
   const [selectedClassIds, setSelectedClassIds] = useState([]);
   const [selectedSectionIds, setSelectedSectionIds] = useState([]);
   const [selectedExamIds, setSelectedExamIds] = useState([]);
+  // Several exams can be ticked; the section filter applies when exactly one is
+  const resultsExamId = selectedExamIds.length === 1 ? selectedExamIds[0] : "";
   const [resultsSessionFilter, setResultsSessionFilter] = useState("");
   const [resultsStudentSearch, setResultsStudentSearch] = useState("");
   const [showResultsFilters, setShowResultsFilters] = useState(true);
@@ -852,7 +852,7 @@ export const ResultsTab = () => {
                     value={resultsSessionFilter || "__all__"}
                     onValueChange={(v) => {
                       setResultsSessionFilter(v === "__all__" ? "" : v);
-                      setResultsExamId("");
+                      setSelectedExamIds([]);
                       setResultsSectionId("");
                     }}
                   >
@@ -881,17 +881,17 @@ export const ResultsTab = () => {
                 </div>
                 <div className="flex-1">
                   <Label>Filter by Exam</Label>
-                  <SearchableSelect
+                  <CheckboxMultiSelect
+                    title="Exams"
+                    placeholder={isLoadingExams ? "Loading exams..." : "Select exams"}
+                    allLabel="All Exams"
                     options={examOptions}
-                    value={resultsExamId}
-                    onChange={(v) => {
-                      setResultsExamId(v);
+                    selected={selectedExamIds}
+                    disabled={isLoadingExams}
+                    onChange={(ids) => {
+                      setSelectedExamIds(ids);
                       setResultsSectionId("");
                     }}
-                    placeholder="All Exams"
-                    allLabel="All Exams"
-                    isLoading={isLoadingExams}
-                    searchPlaceholder="Search exam name, class, program..."
                   />
                 </div>
                 <div className="flex-1">
@@ -904,7 +904,9 @@ export const ResultsTab = () => {
                     <SelectTrigger>
                       <SelectValue
                         placeholder={
-                          !resultsExamId || resultsExamId === "*"
+                          selectedExamIds.length > 1
+                            ? "Select one exam to filter"
+                            : !resultsExamId || resultsExamId === "*"
                             ? "Select exam first"
                             : !allowSections
                             ? "Not Applicable"
@@ -913,9 +915,7 @@ export const ResultsTab = () => {
                       />
                     </SelectTrigger>
                     <SelectContent>
-                      {!allowSections ? (
-                        <SelectItem value="">Not Applicable</SelectItem>
-                      ) : (
+                      {!allowSections ? null : (
                         <>
                           <SelectItem value="*">All Sections</SelectItem>
                           {availableSections.map((section) => (
@@ -948,10 +948,10 @@ export const ResultsTab = () => {
               <div className="text-center py-16">
                 <Award className="w-12 h-12 mx-auto text-muted-foreground/60 mb-3" />
                 <p className="text-lg font-medium text-muted-foreground">
-                  Select an Exam to View Results
+                  Select Exams to View Results
                 </p>
                 <p className="text-sm text-muted-foreground mt-2">
-                  Choose an exam from "Filter by Exam" above to see its results
+                  Tick one or more exams in "Filter by Exam" above to see their results
                 </p>
               </div>
             ) : isLoadingResults ? (
@@ -979,9 +979,7 @@ export const ResultsTab = () => {
                 {resultsSessionFilteredExams
                   ?.filter((exam) => {
                     const examIdStr = extractId(exam.id || exam._id);
-                    if (resultsExamId && resultsExamId !== "*") {
-                      if (examIdStr !== resultsExamId) return false;
-                    }
+                    if (selectedExamIds.length > 0 && !selectedExamIds.includes(examIdStr)) return false;
                     if (selectedProgramIds.length > 0) {
                       const examProgId = extractId(exam.programId || exam.program);
                       if (examProgId && !selectedProgramIds.includes(examProgId)) return false;

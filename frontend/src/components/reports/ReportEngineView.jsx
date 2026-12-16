@@ -51,7 +51,7 @@ import {
   userWho,
 } from "../../../config/apis";
 import { hasPermission } from "@/lib/navigation.jsx";
-import ResultCardsView from "./ResultCardsView";
+import ResultCardsView, { ResultCardSkeleton } from "./ResultCardsView";
 import ComplaintListDialog from "./ComplaintListDialog";
 import {
   applyCellNotes,
@@ -1787,7 +1787,12 @@ export const ReportEngineView = ({
         </CardContent>
       </Card>
 
-      {isLoading ? (
+      {isLoading && reportKey === "exam-student-result-card" ? (
+        <div className="space-y-4">
+          <ResultCardSkeleton />
+          <ResultCardSkeleton />
+        </div>
+      ) : isLoading ? (
         <Card>
           <CardContent className="py-16 flex flex-col items-center justify-center text-muted-foreground gap-2">
             <Loader2 className="w-6 h-6 animate-spin text-primary" />
@@ -2030,7 +2035,11 @@ export const ReportEngineView = ({
 
           {/* Student result cards replace the details table */}
           {payload?.resultCards ? (
-            <ResultCardsView cards={payload.resultCards} />
+            <ResultCardsView
+              cards={payload.resultCards}
+              emptyMessage={payload?.insight?.message}
+              onPrintCard={(card) => printOrExportPdfReport({ ...payload, resultCards: [card] }, { format: "PRINT", toast })}
+            />
           ) : (
           <Card className="shadow-sm">
             <CardHeader className="py-3 px-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b">

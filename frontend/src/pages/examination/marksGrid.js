@@ -27,10 +27,15 @@ export const buildBulkMarksRecords = ({ students, examSubjects, classId, marksDa
       const typedAbsent = absentees[studentId]?.[subjectId];
       const isAbsent = typedAbsent !== undefined ? !!typedAbsent : !!existing?.isAbsent;
       const typed = marksData[studentId]?.[subjectId];
-      const value = typed !== undefined && typed !== "" ? typed : existing?.obtainedMarks;
+      const hasTyped = typed !== undefined && typed !== "";
+      // A saved "absent" turned off with no mark typed is left as it was (it must not become a present 0)
+      if (!isAbsent && !hasTyped && existing?.isAbsent) return;
+      const value = hasTyped ? typed : existing?.obtainedMarks;
       if (!isAbsent && (value === undefined || value === null || value === "")) return;
       records.push({
         ...base,
+        // Each mark keeps its student's own section ("All Sections" used to save every mark with no section)
+        sectionId: extractId(student.sectionId) || base?.sectionId || null,
         studentId,
         subjectId,
         subject: subj.name,

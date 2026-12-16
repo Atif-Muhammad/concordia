@@ -225,9 +225,33 @@ class ExaminationService {
     return Exam.findByIdAndUpdate(id, cleanData, { returnDocument: 'after' });
   }
 
+  /** What deleting an exam also deletes: its marks and results, and how many students they belong to. */
+  async getExamDeleteImpact(id) {
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) return null;
+    const exam = await Exam.findById(id).select('examName').lean();
+    if (!exam) return null;
+    const [marks, results, markStudents, resultStudents] = await Promise.all([
+      ExamMarks.countDocuments({ examId: id }),
+      ExamResult.countDocuments({ examId: id }),
+      ExamMarks.distinct('studentId', { examId: id }),
+      ExamResult.distinct('studentId', { examId: id }),
+    ]);
+    const students = new Set([...markStudents, ...resultStudents].map(String)).size;
+    return { examName: exam.examName, marks, results, students };
+  }
+
+  /**
+   * Deletes an exam with its marks and results (left behind, they showed up in student profiles as a nameless
+   * "Exam"). The exam goes last, so a failure part way leaves it in the list to delete again.
+   */
   async deleteExam(id) {
     if (!id || !mongoose.Types.ObjectId.isValid(id)) return null;
-    return Exam.findByIdAndDelete(id);
+    const impact = await this.getExamDeleteImpact(id);
+    if (!impact) return null;
+    await ExamMarks.deleteMany({ examId: id });
+    await ExamResult.deleteMany({ examId: id });
+    await Exam.findByIdAndDelete(id);
+    return impact;
   }
 
   // Marks
@@ -1268,16 +1292,19 @@ class ExaminationService {
         isPass,
         absenteesCount,
         remarks,
+        hasMarks: studentMarks.length > 0, // not stored: decides who gets a position
       });
     }
 
+    // Only students with marks entered get a position (no marks = all zeros: ranking them would order by attendance)
     calculatedResults.sort(compareForPosition);
-    calculatedResults.forEach((r, idx) => {
-      r.position = idx + 1;
+    let rank = 0;
+    calculatedResults.forEach((r) => {
+      r.position = r.hasMarks ? ++rank : null;
     });
 
     const savedResults = [];
-    for (const resData of calculatedResults) {
+    for (const { hasMarks, ...resData } of calculatedResults) { // eslint-disable-line no-unused-vars
       const saved = await ExamResult.findOneAndUpdate(
         { examId: resData.examId, studentId: resData.studentId },
         { $set: resData },
@@ -1492,6 +1519,15 @@ class ExaminationService {
 
     if (filters.includeInactive !== true && filters.includeInactive !== 'true') {
       results = results.filter(r => !r.studentId || typeof r.studentId !== 'object' || isStudentActive(r.studentId));
+    }
+
+    // Only students with marks entered are ranked (a result with no marks is all zeros of the scheduled total; ranking it would order
+    // students by attendance alone). With no marks entered for the exam there are no positions at all.
+    if (mongoose.connection.readyState === 1) { // mock-only unit tests have no database
+      const examIdsOf = [...new Set(results.map(r => String(r.examId?._id || r.examId)))];
+      const marked = new Set((await ExamMarks.find({ examId: { $in: examIdsOf } }).select('examId studentId').lean())
+        .map(m => `${m.examId}_${m.studentId}`));
+      results = results.filter(r => marked.has(`${r.examId?._id || r.examId}_${r.studentId?._id || r.studentId}`));
     }
 
     if (filters.classId) {

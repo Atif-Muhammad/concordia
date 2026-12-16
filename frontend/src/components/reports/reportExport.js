@@ -604,6 +604,11 @@ export function applyCellNotes(payload, include) {
 }
 
 export async function printOrExportPdfReport(payload, { format = "PRINT", toast } = {}) {
+  // A result-card report with no cards has nothing to print (it used to print empty sheets)
+  if (Array.isArray(payload?.resultCards) && payload.resultCards.length === 0) {
+    toast?.({ title: "Nothing to print", description: payload?.insight?.message || "No result card to print.", variant: "destructive" });
+    return false;
+  }
   const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "";
   const logoUrl = origin ? `${origin}/logo.png` : "/logo.png";
   // Student result cards print as the card design, one card per page

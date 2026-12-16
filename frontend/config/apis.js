@@ -3013,6 +3013,17 @@ export const updateExam = async (id, payload) => {
     throw { message, status: error.response?.status || 500 };
   }
 };
+/** What deleting an exam also deletes: { examName, marks, results, students }. */
+export const getExamDeleteImpact = async (id) => {
+  try {
+    const { data } = await axios.get(`${base_url}/exams/${id}/delete-impact`, { withCredentials: true });
+    return data;
+  } catch (error) {
+    const message = error.response?.data?.message || error.response?.data?.error || error.message || "Something went wrong";
+    throw { message, status: error.response?.status || 500 };
+  }
+};
+
 export const delExam = async (id) => {
   try {
     const { data } = await axios.delete(

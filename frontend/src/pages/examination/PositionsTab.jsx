@@ -679,9 +679,9 @@ export const PositionsTab = () => {
         ) : positions.length === 0 ? (
           <div className="text-center py-16">
             <Award className="w-12 h-12 mx-auto text-muted-foreground/60 mb-3" />
-            <p className="text-lg font-medium text-muted-foreground">No Positions Found</p>
+            <p className="text-lg font-medium text-muted-foreground">No Positions Yet</p>
             <p className="text-sm text-muted-foreground mt-2">
-              Click "Generate Positions" to calculate rankings from results
+              Positions appear once marks are entered for this exam (Examination → Marks Entry). Students without marks are not ranked.
             </p>
           </div>
         ) : (

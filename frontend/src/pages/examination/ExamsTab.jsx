@@ -59,6 +59,7 @@ import {
   createExam as createExamApi,
   updateExam,
   delExam,
+  getExamDeleteImpact,
   getExamsPage,
   getClasses,
   getProgramNames,
@@ -395,17 +396,34 @@ export function ExamsTab() {
 
   const isSubmitting = createExamMutation?.isPending || updateExamMutation?.isPending;
 
-  const deleteExamMutation = useMutation({
-    mutationFn: delExam,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["exams"] }),
+  // What deleting the exam also deletes, shown in the confirmation before anything is removed
+  const { data: deleteImpact, isLoading: isLoadingDeleteImpact, error: deleteImpactError } = useQuery({
+    queryKey: ["exam-delete-impact", deleteTarget?.id],
+    queryFn: () => getExamDeleteImpact(deleteTarget.id),
+    enabled: deleteDialog && !!deleteTarget?.id,
+    staleTime: 0,
+    gcTime: 0,
   });
 
-  const handleDelete = () => {
-    if (!deleteTarget) return;
+  const deleteExamMutation = useMutation({
+    mutationFn: delExam,
+    onSuccess: (data) => {
+      ["exams", "marks", "results", "positions"].forEach((key) => queryClient.invalidateQueries({ queryKey: [key] }));
+      toast({
+        title: "Exam deleted",
+        description: `${data?.examName || "The exam"} was deleted with ${data?.marks ?? 0} marks and ${data?.results ?? 0} results.`,
+      });
+      setDeleteDialog(false);
+      setDeleteTarget(null);
+    },
+    onError: (err) =>
+      toast({ title: "Failed to delete exam", description: err.message || "Something went wrong", variant: "destructive" }),
+  });
+
+  const handleDelete = (e) => {
+    e?.preventDefault(); // keep the dialog open until the delete is done
+    if (!deleteTarget || !deleteImpact) return;
     deleteExamMutation.mutate(deleteTarget.id);
-    toast({ title: "Exam deleted" });
-    setDeleteDialog(false);
-    setDeleteTarget(null);
   };
 
   const handleExamSubmit = () => {
@@ -1564,7 +1582,7 @@ export function ExamsTab() {
                                   variant="ghost"
                                   className="text-destructive hover:bg-destructive/10"
                                   onClick={() => {
-                                    setDeleteTarget({ type: "exam", id: exam.id });
+                                    setDeleteTarget({ type: "exam", id: exam.id, name: exam.examName });
                                     setDeleteDialog(true);
                                   }}
                                 >
@@ -1608,17 +1626,55 @@ export function ExamsTab() {
         </div>
       </CardContent>
 
-      <AlertDialog open={deleteDialog} onOpenChange={setDeleteDialog}>
+      <AlertDialog
+        open={deleteDialog}
+        onOpenChange={(open) => {
+          if (deleteExamMutation.isPending) return;
+          setDeleteDialog(open);
+          if (!open) setDeleteTarget(null);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Are you sure?</AlertDialogTitle>
-            <AlertDialogDescription>
-              This action cannot be undone. This will permanently delete this exam.
+            <AlertDialogTitle>Delete {deleteTarget?.name ? `"${deleteTarget.name}"` : "this exam"}?</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-3 text-sm text-muted-foreground">
+                {isLoadingDeleteImpact ? (
+                  <div className="space-y-2">
+                    <Skeleton className="h-4 w-3/4" />
+                    <Skeleton className="h-4 w-1/2" />
+                  </div>
+                ) : deleteImpactError ? (
+                  <p className="text-destructive">Could not check what this exam has: {deleteImpactError.message}</p>
+                ) : deleteImpact && (deleteImpact.marks > 0 || deleteImpact.results > 0) ? (
+                  <>
+                    <p>This also permanently deletes everything entered for this exam:</p>
+                    <ul className="rounded-md border bg-destructive/5 border-destructive/20 px-4 py-2 space-y-1 text-foreground">
+                      <li><strong>{deleteImpact.marks}</strong> subject marks</li>
+                      <li><strong>{deleteImpact.results}</strong> results (with positions and remarks)</li>
+                      <li>belonging to <strong>{deleteImpact.students}</strong> students</li>
+                    </ul>
+                  </>
+                ) : (
+                  <p>No marks or results have been entered for this exam.</p>
+                )}
+                <p className="font-medium text-foreground">This cannot be undone.</p>
+              </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDelete}>Delete</AlertDialogAction>
+            <AlertDialogCancel disabled={deleteExamMutation.isPending}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleDelete}
+              disabled={!deleteImpact || deleteExamMutation.isPending}
+              className="bg-destructive hover:bg-destructive/90 text-white"
+            >
+              {deleteExamMutation.isPending
+                ? "Deleting..."
+                : deleteImpact && (deleteImpact.marks > 0 || deleteImpact.results > 0)
+                ? "Delete exam, marks & results"
+                : "Delete exam"}
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

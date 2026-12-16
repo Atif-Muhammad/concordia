@@ -42,10 +42,21 @@ class ExaminationController {
     }
   }
 
+  async getExamDeleteImpact(req, res, next) {
+    try {
+      const impact = await examinationService.getExamDeleteImpact(req.params.id);
+      if (!impact) return res.status(404).json({ message: 'Exam not found' });
+      res.json(impact);
+    } catch (err) {
+      next(err);
+    }
+  }
+
   async deleteExam(req, res, next) {
     try {
-      await examinationService.deleteExam(req.params.id);
-      res.json({ message: 'Exam deleted' });
+      const deleted = await examinationService.deleteExam(req.params.id);
+      if (!deleted) return res.status(404).json({ message: 'Exam not found' });
+      res.json({ message: 'Exam deleted', ...deleted });
     } catch (err) {
       next(err);
     }

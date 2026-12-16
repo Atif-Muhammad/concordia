@@ -563,6 +563,17 @@ async function loadSubjectTeachers(exams) {
   return out;
 }
 
+/** Breaks a long label into short lines at spaces (report cells show line breaks), so a name column stays narrow. */
+function wrapWords(text, width = 16) {
+  const lines = [];
+  for (const word of String(text || '').split(/\s+/).filter(Boolean)) {
+    const last = lines[lines.length - 1];
+    if (last !== undefined && (last + ' ' + word).length <= width) lines[lines.length - 1] = last + ' ' + word;
+    else lines.push(word);
+  }
+  return lines.join('\n') || '—';
+}
+
 async function buildClassGazette(query = {}) {
   const exams = await findExamsForQuery(query);
   const entries = filterByResultStatus(
@@ -595,8 +606,13 @@ async function buildClassGazette(query = {}) {
     }
   }
 
+  // Several exams: newest created first, then class, then roll number
+  const examOrder = new Map([...exams]
+    .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0) || String(b._id).localeCompare(String(a._id)))
+    .map((ex, i) => [String(ex._id), i]));
   const rows = entries
     .sort((a, b) =>
+      (examOrder.get(String(a.exam._id)) ?? 0) - (examOrder.get(String(b.exam._id)) ?? 0) ||
       String(a.exam.classId?.name || '').localeCompare(String(b.exam.classId?.name || '')) ||
       String(a.student.rollNumber || '').localeCompare(String(b.student.rollNumber || ''), undefined, { numeric: true }))
     .map(e => {
@@ -604,6 +620,7 @@ async function buildClassGazette(query = {}) {
       const row = {
         id: `${ex._id}_${e.student._id}`,
         student: studentCell(e.student),
+        exam: wrapWords(ex.examName),
         classSection: [ex.classId?.name, e.student.sectionId?.name].filter(Boolean).join(' - ') || '—',
         cellNotes: {},
       };
@@ -646,6 +663,7 @@ async function buildClassGazette(query = {}) {
     kpiLimit: 6,
     columns: [
       { key: 'student', label: 'Student', align: 'left' },
+      { key: 'exam', label: 'Exam', align: 'left' },
       { key: 'classSection', label: 'Class / Section', align: 'left' },
       ...[...subjects.entries()].map(([key, label]) => ({ key, label, align: 'center' })),
       { key: 'total', label: 'Total', align: 'right' },
@@ -715,19 +733,22 @@ async function buildStudentResultCard(query = {}) {
   if (exams.length === 0) return empty(`${fullName(student)} has no exam marks yet.`);
 
   const resultCards = [];
+  const skipped = [];
   for (const exam of exams) {
     // Same scheme and rules as official results and the Class Result Gazette
+    const taken = enrolledSet(student, exam.classId);
+    const marks = (await fetchExamMarks([exam._id], { studentIds: [student._id] })).filter(m => taken.has(m.subjectIdStr));
+    // No marks entered for this student in this exam: no card (it would print as an empty sheet)
+    if (marks.length === 0) { skipped.push(exam.examName); continue; }
     const scheme = await requireGradeScheme(exam);
     const level = exam.programId?.level || null;
     const isUg = level === 'UNDERGRADUATE' || scheme.level === 'UNDERGRADUATE';
-    const taken = enrolledSet(student, exam.classId);
-    const marks = (await fetchExamMarks([exam._id], { studentIds: [student._id] })).filter(m => taken.has(m.subjectIdStr));
     const allAbsent = marks.length > 0 && marks.every(m => m.isAbsent);
     const official = marks.length > 0 && !allAbsent ? examinationService.evaluateStudentMarks(marks, exam, scheme, level) : null;
     const failed = new Set(official?.failedSubjectIds || []);
     const [stored, resultCount] = await Promise.all([
       ExamResult.findOne({ examId: exam._id, studentId: student._id }).select('position').lean(),
-      ExamResult.countDocuments({ examId: exam._id }),
+      ExamResult.countDocuments({ examId: exam._id, position: { $ne: null } }),
     ]);
 
     const schedule = new Map((exam.schedule || []).map(s => [extractId(s.subjectId), s]));
@@ -773,6 +794,9 @@ async function buildStudentResultCard(query = {}) {
     });
   }
 
+  if (resultCards.length === 0) {
+    return empty(`No marks have been entered for ${fullName(student)} in ${skipped.length === 1 ? `"${skipped[0]}"` : 'the selected exams'} yet.`);
+  }
   const passed = resultCards.filter(c => c.summary.result === 'Pass').length;
   return {
     selectedFilters: [
@@ -786,7 +810,7 @@ async function buildStudentResultCard(query = {}) {
     resultCards,
     insight: {
       severity: passed === resultCards.length ? 'success' : 'warning',
-      message: `${resultCards.length} result card(s) for ${fullName(student)}: passed ${passed}, not passed ${resultCards.length - passed}. Graded with the Grading Setup scheme, same as official results.`,
+      message: `${resultCards.length} result card(s) for ${fullName(student)}: passed ${passed}, not passed ${resultCards.length - passed}. Graded with the Grading Setup scheme, same as official results.${skipped.length ? ` No marks entered yet for: ${skipped.join(', ')}.` : ''}`,
     },
   };
 }
@@ -949,15 +973,25 @@ async function buildPositionHolders(query = {}) {
 
   // Positions are worked out over the whole class (all sections), exactly as official results do; the section and
   // gender filters only choose which students are listed.
-  // Everyone official results rank: students with no marks too (0%, failed), as generateResults does
-  const entries = await loadExamOutcomes([exam]);
+  // Only students with marks entered are ranked, as in the official results; with no marks there are no positions
+  const entries = (await loadExamOutcomes([exam])).filter(e => e.status !== 'NOT_ENTERED');
+  if (entries.length === 0) {
+    return {
+      selectedFilters: [{ label: 'Exam', value: `${exam.examName} (${exam.programId?.name || ''} - ${exam.classId?.name || ''})` }],
+      kpis: [],
+      columns,
+      rows: [],
+      totalsRow: null,
+      insight: { severity: 'warning', message: 'No marks have been entered for this exam yet, so there are no positions. Enter marks in Examination → Marks Entry first.' },
+    };
+  }
   const absentees = await examinationService.getStudentAbsenteesMap(
     entries.map(e => e.student._id),
     ...Object.values(await examinationService.getExamAttendanceWindow(exam))
   );
   const ranked = entries
     .map(e => {
-      // Absent / no marks: graded like official results (0 of the scheduled total, fail)
+      // Absent in every paper: graded like official results (0 of the scheduled total, fail)
       const r = e.result || examinationService.evaluateStudentMarks(e.marks, exam, e.scheme, exam.programId?.level || null);
       return { e, studentId: e.student._id, isPass: e.status === 'PASS', percentage: r.percentage, obtainedMarks: r.obtainedMarks, totalMarks: r.totalMarks, absenteesCount: absentees.get(String(e.student._id)) || 0 };
     })
@@ -1005,7 +1039,7 @@ async function buildPositionHolders(query = {}) {
     totalsRow: null,
     insight: {
       severity: 'info',
-      message: 'Positions are the official result positions for the whole class: passed students first, then by percentage, then marks, then fewer absences (class attendance). Absent students and students with no marks fail with 0%. Click a student to open their result card.',
+      message: 'Positions are the official result positions for the whole class: passed students first, then by percentage, then marks, then fewer absences (class attendance). Students with no marks entered are not ranked; students absent in every paper fail with 0%. Click a student to open their result card.',
     },
   };
 }

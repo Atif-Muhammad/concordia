@@ -46,6 +46,7 @@ router.delete('/grade-schemes/:id', authMiddleware, examinationController.delete
 router.get('/', examinationController.getExams);
 router.get('/all', examinationController.getExams);
 router.post('/', authMiddleware, examinationController.createExam);
+router.get('/:id/delete-impact', authMiddleware, examinationController.getExamDeleteImpact);
 router.get('/:id', examinationController.getExamById);
 router.patch('/:id', authMiddleware, examinationController.updateExam);
 router.put('/:id', authMiddleware, examinationController.updateExam);

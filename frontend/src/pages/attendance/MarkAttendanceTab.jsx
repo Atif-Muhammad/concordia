@@ -96,8 +96,10 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
   const [fetchedStudents, setFetchedStudents] = useState([]);
   const [hasLoadedStudents, setHasLoadedStudents] = useState(false);
   const [attendanceChanges, setAttendanceChanges] = useState({});
-  // Why the loaded date cannot be marked / changed / undone ('' = open); from the server, which enforces it
+  // From the server, which enforces both ('' = open): why nothing can be marked on the loaded date, and why its
+  // saved days cannot be changed / undone (students not marked yet can still be marked)
   const [lockReason, setLockReason] = useState("");
+  const [savedLockReason, setSavedLockReason] = useState("");
   const [undoingId, setUndoingId] = useState(null);
   const [showMarkFilters, setShowMarkFilters] = useState(true);
 
@@ -112,19 +114,23 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
     statusAlertTimerRef.current = setTimeout(() => setStatusAlert(null), 1800);
   }, []);
 
+  // Teachers pick only from their own class-teacher classes (below), so the full lists are not fetched for them
   const { data: programs = [] } = useQuery({
     queryKey: ["programs"],
     queryFn: getProgramNames,
+    enabled: !isTeacherScoped,
   });
 
   const { data: classesData = [] } = useQuery({
     queryKey: ["classes"],
     queryFn: getClasses,
+    enabled: !isTeacherScoped,
   });
 
   const { data: sectionsData = [] } = useQuery({
     queryKey: ["sections"],
     queryFn: getSections,
+    enabled: !isTeacherScoped,
   });
 
   const { data: academicSessions = [] } = useQuery({
@@ -188,21 +194,18 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
   }, [isGlobalHoliday, isClassHoliday, holidays, classSkips, markDate, fetchedStudents]);
 
   const teacherStaffId = currentUser?.refId || currentUser?.staffDbId || currentUser?.id;
+  // Server returns only the classes / sections this teacher is class teacher of in the active session,
+  // the same rule the attendance endpoints enforce
   const { data: rawTeacherClassMappings = [], isLoading: isClassesLoading } = useQuery({
-    queryKey: ["teacherClasses", teacherStaffId],
-    queryFn: () => getTeacherClasses(teacherStaffId),
+    queryKey: ["teacherClasses", teacherStaffId, "classTeacher", activeSessionId],
+    queryFn: () => getTeacherClasses(teacherStaffId, { sessionId: activeSessionId, classTeacherOnly: true }),
     enabled: isTeacherScoped && !!teacherStaffId
   });
 
-  const teacherClassMappings = useMemo(() => {
-    const raw = Array.isArray(rawTeacherClassMappings)
-      ? rawTeacherClassMappings
-      : rawTeacherClassMappings?.data || [];
-    if (isTeacherScoped) {
-      return raw.filter((m) => Boolean(m.isClassTeacher));
-    }
-    return raw;
-  }, [rawTeacherClassMappings, isTeacherScoped]);
+  const teacherClassMappings = useMemo(
+    () => (Array.isArray(rawTeacherClassMappings) ? rawTeacherClassMappings : rawTeacherClassMappings?.data || []),
+    [rawTeacherClassMappings]
+  );
 
   // Selected class object to inspect allowSections
   const selectedClass = useMemo(() => {
@@ -412,6 +415,7 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
     const data = result?.data;
     setFetchedStudents(data?.attendance || (Array.isArray(data) ? data : []));
     setLockReason(data?.lockReason || "");
+    setSavedLockReason(data?.savedLockReason || "");
     setHasLoadedStudents(true);
   };
 
@@ -536,10 +540,14 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
 
   const stats = calculateStats();
 
+  if (isTeacherScoped && isClassesLoading) {
+    return <p className="py-12 text-center text-sm text-muted-foreground">Loading your classes...</p>;
+  }
+
   return (
     <div className="space-y-6">
-      {/* Teacher notice if not assigned as Class Teacher for any class */}
-      {isTeacherScoped && !isClassesLoading && teacherClassMappings.length === 0 && (
+      {/* Teacher notice if not assigned as Class Teacher for any class; nothing else is shown */}
+      {isTeacherScoped && teacherClassMappings.length === 0 ? (
         <Card className="border border-amber-200 bg-amber-50/60 dark:bg-amber-950/20 shadow-xs">
           <CardContent className="p-4 flex items-start gap-3">
             <AlertCircle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
@@ -548,12 +556,12 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
                 Not Assigned as Class Teacher
               </p>
               <p className="text-xs text-amber-800/90 dark:text-amber-300/80 leading-relaxed">
-                Attendance marking in the teacher portal is available for designated Class Teachers. You are currently not assigned as a Class Teacher for any class. Please contact your administrator to assign you as Class Teacher under <strong>Academics &gt; Teacher-Class Assignments</strong>.
+                Attendance marking in the teacher portal is available for designated Class Teachers. You are currently not assigned as a Class Teacher for any class in the active session. Please contact your administrator to assign you as Class Teacher under <strong>Academics &gt; Teacher-Class Assignments</strong>.
               </p>
             </div>
           </CardContent>
         </Card>
-      )}
+      ) : (<>
 
       {/* Filters Card */}
       <Card>
@@ -632,7 +640,7 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
                   <SelectContent>
                     {isSectionApplicable && (
                       <>
-                        <SelectItem value="*">All Sections</SelectItem>
+                        {(!isTeacherScoped || selectedClassHasWideTeacherMapping) && <SelectItem value="*">All Sections</SelectItem>}
                         {availableSections.map(s => (
                           <SelectItem key={extractId(s)} value={extractId(s)}>{s.name}</SelectItem>
                         ))}
@@ -735,7 +743,7 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
           >
             Mark All Absent
           </Button>
-          <Button
+          {!isTeacherScoped && <Button
             size="sm"
             variant="outline"
             className="text-xs h-7 sm:h-8 px-2 sm:px-3 text-amber-600 hover:text-amber-700 hover:bg-amber-50"
@@ -749,7 +757,7 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
             }}
           >
             Mark All Leave
-          </Button>
+          </Button>}
           {isDateHoliday && (
             <Badge
               variant="outline"
@@ -758,9 +766,9 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
               {activeHolidayTitle || "Holiday"} · Actions Blocked
             </Badge>
           )}
-          {lockReason && (
+          {(lockReason || savedLockReason) && (
             <Badge variant="outline" className="text-xs bg-amber-50 text-amber-800 border-amber-300 gap-1">
-              <LockKeyhole className="w-3 h-3" /> {lockReason}
+              <LockKeyhole className="w-3 h-3" /> {lockReason || `${savedLockReason} Students not marked yet can still be marked.`}
             </Badge>
           )}
         </div>
@@ -776,7 +784,7 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
             <Table>
               <TableHeader>
                 <TableRow className="bg-muted/50 hover:bg-muted/50">
-                  <TableHead className="py-2 px-2 sm:px-3 text-xs font-semibold w-[300px]">Student</TableHead>
+                  <TableHead className="py-2 px-2 sm:px-3 text-xs font-semibold sm:w-[320px]">Student</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs font-semibold hidden md:table-cell">Class / Section</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs font-semibold hidden sm:table-cell">Current Status</TableHead>
                   <TableHead className="py-2 px-2 sm:px-3 text-xs font-semibold text-right sm:text-left">Actions</TableHead>
@@ -800,27 +808,23 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
                     const studentId = extractId(student.id || student._id);
                     const att = student.attendance?.[0];
                     const isSaved = Boolean(att?.id);
+                    const rowLock = lockReason || (isSaved ? savedLockReason : "");
                     const fatherName = student.fatherOrguardian || "—";
                     const effectiveStatus = attendanceChanges[studentId] || normalizeAttendanceStatus(att?.status) || "not_marked";
 
                     return (
                       <TableRow key={studentId} className="hover:bg-muted/40 transition-colors">
-                        {/* Roll, name and father in one fixed-size cell: two lines, long text cut with … (full text on hover) */}
-                        <TableCell className="py-2 px-2 sm:px-3 w-[300px] max-w-[300px]">
-                          <div className="flex items-center gap-2.5 min-w-0 h-9">
-                            <span
-                              className="shrink-0 w-[76px] truncate rounded bg-muted px-1.5 py-0.5 text-center font-mono text-[11px] font-semibold"
-                              title={student.rollNumber || ""}
-                            >
-                              {student.rollNumber || "—"}
-                            </span>
-                            <div className="min-w-0 leading-tight">
-                              <div className="truncate text-[13px] font-medium text-foreground" title={getFullName(student)}>
-                                {getFullName(student)}
-                              </div>
-                              <div className="truncate text-[11px] text-muted-foreground" title={`Father: ${fatherName}`}>
-                                Father: {fatherName}
-                              </div>
+                        {/* Name on top; full roll number and father below (only names are cut with …, full text on hover) */}
+                        <TableCell className="py-1.5 sm:py-2 px-2 sm:px-3 max-w-[190px] sm:max-w-[320px]">
+                          <div className="min-w-0 leading-tight space-y-0.5">
+                            <div className="truncate text-xs sm:text-[13px] font-medium text-foreground" title={getFullName(student)}>
+                              {getFullName(student)}
+                            </div>
+                            <div className="flex items-center gap-1.5 min-w-0 text-[10px] sm:text-[11px] text-muted-foreground">
+                              <span className="shrink-0 whitespace-nowrap rounded bg-muted px-1 py-px font-mono text-foreground/80">
+                                {student.rollNumber || "—"}
+                              </span>
+                              <span className="truncate" title={`Father: ${fatherName}`}>Father: {fatherName}</span>
                             </div>
                           </div>
                         </TableCell>
@@ -848,14 +852,25 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
                           )}
                         </TableCell>
                         <TableCell className="py-2 px-2 sm:px-3 text-xs sm:text-sm">
-                          {lockReason ? (
+                          {isSaved && att?.leaveId ? (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span className="flex justify-end sm:justify-start cursor-help">
+                                  <Badge variant="outline" className="text-[10px] sm:text-xs bg-amber-50 text-amber-700 border-amber-200">
+                                    On leave
+                                  </Badge>
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent>This day comes from an approved leave. Cancel the leave in Leave Management to change it.</TooltipContent>
+                            </Tooltip>
+                          ) : rowLock ? (
                             <Tooltip>
                               <TooltipTrigger asChild>
                                 <span className="flex items-center gap-1 text-xs text-muted-foreground cursor-help justify-end sm:justify-start">
                                   <LockKeyhole className="w-3.5 h-3.5 text-amber-500" /> Locked
                                 </span>
                               </TooltipTrigger>
-                              <TooltipContent>{lockReason}</TooltipContent>
+                              <TooltipContent>{rowLock}</TooltipContent>
                             </Tooltip>
                           ) : isDateHoliday || att?.isHoliday ? (
                             <Tooltip>
@@ -867,17 +882,6 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
                                 </span>
                               </TooltipTrigger>
                               <TooltipContent>Attendance actions are blocked on holidays</TooltipContent>
-                            </Tooltip>
-                          ) : isSaved && att?.leaveId ? (
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <span className="flex justify-end sm:justify-start cursor-help">
-                                  <Badge variant="outline" className="text-[10px] sm:text-xs bg-amber-50 text-amber-700 border-amber-200">
-                                    Approved leave
-                                  </Badge>
-                                </span>
-                              </TooltipTrigger>
-                              <TooltipContent>This day comes from an approved leave. Cancel the leave in Leave Management to change it.</TooltipContent>
                             </Tooltip>
                           ) : isSaved ? (
                             <div className="flex justify-end sm:justify-start">
@@ -929,6 +933,7 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
                               >
                                 A
                               </Button>
+                              {!isTeacherScoped && (<>
                               <Button
                                 size="sm"
                                 variant={effectiveStatus === STATUS.LEAVE ? "default" : "outline"}
@@ -945,6 +950,7 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
                               >
                                 SL
                               </Button>
+                              </>)}
                             </div>
                           )}
                         </TableCell>
@@ -957,6 +963,8 @@ export default function MarkAttendanceTab({ isTeacherPortal = false }) {
           </div>
         </CardContent>
       </Card>
+
+      </>)}
 
       {/* Transient Status Alert */}
       {statusAlert && (

@@ -1,5 +1,6 @@
 const { Staff, TeacherMapping, Class, Program, Leave } = require('../models');
 const { toObjectIds, applyMultiIdFilter } = require('../utils/filterHelpers');
+const mongoose = require('mongoose');
 
 class TeacherService {
   async getTeachers(filters = {}) {
@@ -85,8 +86,14 @@ class TeacherService {
     });
   }
 
-  async getTeacherClasses(teacherIds) {
+  /**
+   * classTeacherOnly: only the class / sections the teacher is class teacher of (attendance marking).
+   * sessionId: only that session's mappings; a mapping without a session still counts (same rule as canMarkAttendance).
+   */
+  async getTeacherClasses(teacherIds, { sessionId, classTeacherOnly = false } = {}) {
     let filter = {};
+    if (classTeacherOnly) Object.assign(filter, { mappingType: 'CLASS', isClassTeacher: true });
+    if (mongoose.Types.ObjectId.isValid(String(sessionId || ''))) filter.sessionId = { $in: [sessionId, null] };
     if (teacherIds && teacherIds.length > 0) {
       if (Array.isArray(teacherIds)) {
         filter.teacherId = { $in: teacherIds };

@@ -9,9 +9,12 @@ const same = (a, b) => idOf(a) !== null && idOf(a) === idOf(b);
 const coversSection = (m, classId, sectionId) =>
   same(m.classId, classId) && (!m.sectionId || same(m.sectionId, sectionId));
 
-/** Attendance: class teacher of the class (or of that section). */
-const canMarkAttendance = (scope, classId, sectionId) =>
-  scope === null || scope.some(m => m.isClassTeacher && coversSection(m, classId, sectionId));
+/** A mapping without a session (legacy) covers every session; no sessionId given means any session. */
+const coversSession = (m, sessionId) => !sessionId || !m.sessionId || same(m.sessionId, sessionId);
+
+/** Attendance: class teacher of the class (or of that section), in that session. */
+const canMarkAttendance = (scope, classId, sectionId, sessionId = null) =>
+  scope === null || scope.some(m => m.isClassTeacher && coversSection(m, classId, sectionId) && coversSession(m, sessionId));
 
 /** Marks entry: teaches this subject in the class (or in that section). */
 const canEnterMarks = (scope, classId, sectionId, subjectId) =>

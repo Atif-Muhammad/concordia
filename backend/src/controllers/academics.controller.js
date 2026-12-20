@@ -299,7 +299,7 @@ class AcademicsController {
   // TCM
   async getTCM(req, res, next) {
     try {
-      const mappings = await academicsService.getTeacherClassMappings(req.query.sessionId);
+      const mappings = await academicsService.getTeacherClassMappings(req.query.sessionId, req.query.teacherId);
       res.json(mappings);
     } catch (err) {
       next(err);

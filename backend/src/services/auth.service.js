@@ -208,6 +208,8 @@ class AuthService {
         userObj.staffDbId = staff._id;
         if (!userObj.refId) {
           userObj.refId = staff._id;
+          // Save the link: teacher scope, RBAC and other server checks read User.refId only
+          await User.updateOne({ _id: user._id, refId: null }, { $set: { refId: staff._id } });
         }
 
         const staffPerms = staff.toObject ? staff.toObject().permissions : staff.permissions;

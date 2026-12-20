@@ -774,10 +774,11 @@ export const deleteTeacher = async (teacherID) => {
 
 // student attendance
 // Get teacher's assigned classes (requires authentication)
-export const getTeacherClasses = async (teacherId) => {
+// options: { sessionId, classTeacherOnly } narrow the list on the server (attendance marking)
+export const getTeacherClasses = async (teacherId, { sessionId, classTeacherOnly } = {}) => {
   try {
-    const params = teacherId ? `?teacherId=${teacherId}` : "";
-    const { data } = await axios.get(`${base_url}/teacher/get/classes${params}`, {
+    const { data } = await axios.get(`${base_url}/teacher/get/classes`, {
+      params: { teacherId: teacherId || undefined, sessionId: sessionId || undefined, classTeacherOnly: classTeacherOnly || undefined },
       withCredentials: true,
     });
     return data;
@@ -1467,12 +1468,11 @@ export const getTeacherSubjectMappings = async () => {
     throw { message, status: error.response?.status || 500 };
   }
 };
-export const getTeacherClassMappings = async (sessionId) => {
+// teacherId (optional): only that teacher's classes
+export const getTeacherClassMappings = async (sessionId, teacherId) => {
   try {
-    const url = sessionId
-      ? `${base_url}/academics/tcm/get/all?sessionId=${sessionId}`
-      : `${base_url}/academics/tcm/get/all`;
-    const response = await axios.get(url, {
+    const response = await axios.get(`${base_url}/academics/tcm/get/all`, {
+      params: { sessionId: sessionId || undefined, teacherId: teacherId || undefined },
       withCredentials: true,
     });
     return response.data;

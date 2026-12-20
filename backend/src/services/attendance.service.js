@@ -20,7 +20,7 @@ const {
   ACTIVE_STUDENT_FILTER,
   isStudentActive,
 } = require('../utils/studentStatus');
-const { attendanceDateError } = require('../utils/attendanceWindow');
+const { attendanceMarkError, attendanceDateError } = require('../utils/attendanceWindow');
 const { canMarkAttendance, forbidden } = require('../utils/teacherScope');
 const { isValidDate, datesBetween, holidayCovers, loadCalendar, loadSessions } = require('./workingDays');
 const { STATUS, STUDENT_STATUSES, STAFF_STATUSES, tally } = require('../utils/attendanceStatus');
@@ -65,20 +65,6 @@ class AttendanceService {
   // Student Attendance
   // scope: req.teacherScope (null = no limit); a teacher only reaches their class-teacher classes / sections
   async fetchStudentAttendance({ classId, sectionId, subjectId, date, sessionId }, scope = null) {
-    if (!canMarkAttendance(scope, classId, sectionId && sectionId !== '*' && sectionId !== 'all' ? sectionId : null)) {
-      throw forbidden('You can only open attendance for the classes and sections you are class teacher of.');
-    }
-    let classDoc = null;
-    if (classId) {
-      classDoc = await Class.findById(classId);
-    }
-    const allowSections = classDoc ? classDoc.allowSections !== false : true;
-
-    const filter = { classId, ...ACTIVE_STUDENT_FILTER };
-    // If class does NOT allow sections, ignore sectionId completely (direct link to class and student)
-    if (allowSections && sectionId && sectionId !== '*' && sectionId !== 'all') {
-      filter.sectionId = sectionId;
-    }
     let effectiveSessionId = sessionId && sessionId !== '*' && sessionId !== 'all' ? sessionId : null;
     if (!effectiveSessionId) {
       const activeSession = await AcademicSession.findOne({
@@ -88,7 +74,22 @@ class AttendanceService {
         effectiveSessionId = activeSession._id;
       }
     }
+    if (!canMarkAttendance(scope, classId, sectionId && sectionId !== '*' && sectionId !== 'all' ? sectionId : null, effectiveSessionId)) {
+      throw forbidden('You can only open attendance for the classes and sections you are class teacher of in this session.');
+    }
+
+    let classDoc = null;
+    if (classId) {
+      classDoc = await Class.findById(classId);
+    }
+    const allowSections = classDoc ? classDoc.allowSections !== false : true;
+
+    const filter = { classId, ...ACTIVE_STUDENT_FILTER };
     if (effectiveSessionId) filter.sessionId = effectiveSessionId;
+    // If class does NOT allow sections, ignore sectionId completely (direct link to class and student)
+    if (allowSections && sectionId && sectionId !== '*' && sectionId !== 'all') {
+      filter.sectionId = sectionId;
+    }
 
     const students = await Student.find(filter)
       .populate('classId')
@@ -153,8 +154,9 @@ class AttendanceService {
       };
     });
 
-    // lockReason: why this date cannot be marked / changed / undone ('' = open); the server enforces it too
-    return { attendance: studentRows, lockReason: attendanceDateError(date) };
+    // lockReason: why nothing can be marked on this date; savedLockReason: why saved days cannot be changed or
+    // undone (unsaved students can still be marked). '' = open; the server enforces both.
+    return { attendance: studentRows, lockReason: attendanceMarkError(date), savedLockReason: attendanceDateError(date) };
   }
 
   /**
@@ -167,12 +169,16 @@ class AttendanceService {
     const { rows, students, date, classId } = data;
     const studentList = students || rows || [];
 
-    const dateError = attendanceDateError(date);
+    const dateError = attendanceMarkError(date);
     if (dateError) throw httpError(400, dateError);
     if (!classId) throw httpError(400, 'Select a class before saving attendance.');
     if (studentList.length === 0) throw httpError(400, 'No students to save.');
     const badStatus = studentList.find(item => !STUDENT_STATUSES.includes(String(item.status || '').toUpperCase()));
     if (badStatus) throw httpError(400, `Invalid attendance status "${badStatus.status ?? ''}".`);
+    // Teachers mark Present / Absent only: leave comes from approved leave requests, short leave from admin staff
+    if (scope !== null && studentList.some(item => ![STATUS.PRESENT, STATUS.ABSENT].includes(String(item.status).toUpperCase()))) {
+      throw forbidden('Teachers can mark Present or Absent only. Leave and short leave are entered by the admin office.');
+    }
 
     const requestedIds = studentList.map(item => item.studentId || item.id).filter(Boolean);
     const docs = await Student.find({ _id: { $in: requestedIds }, ...ACTIVE_STUDENT_FILTER })
@@ -182,7 +188,7 @@ class AttendanceService {
     if (outside.length > 0) {
       throw httpError(400, `${outside.map(studentLabel).join(', ')} ${outside.length === 1 ? 'is' : 'are'} not in this class. Reload the students.`);
     }
-    const notMine = docs.filter(d => !canMarkAttendance(scope, classId, d.sectionId));
+    const notMine = docs.filter(d => !canMarkAttendance(scope, classId, d.sectionId, d.sessionId));
     if (notMine.length > 0) {
       throw forbidden(`You are not the class teacher of ${notMine.map(studentLabel).join(', ')}.`);
     }
@@ -213,6 +219,14 @@ class AttendanceService {
       .map(item => docById.get(String(item.studentId || item.id)));
     if (onLeave.length > 0) {
       throw httpError(400, `${onLeave.map(studentLabel).join(', ')} ${onLeave.length === 1 ? 'has' : 'have'} an approved leave on ${date}. Cancel the leave in Leave Management to change it.`);
+    }
+    // Past the edit window only students with no saved day can still be marked
+    const savedLock = attendanceDateError(date);
+    const alreadySaved = savedLock
+      ? targetList.filter(item => priorMap.has(String(item.studentId || item.id))).map(item => docById.get(String(item.studentId || item.id)))
+      : [];
+    if (alreadySaved.length > 0) {
+      throw httpError(400, `${savedLock} Already saved: ${alreadySaved.map(studentLabel).join(', ')}.`);
     }
 
     const ops = targetList.map(item => {
@@ -279,7 +293,9 @@ class AttendanceService {
       : await Attendance.findOne({ studentId, date, role: 'STUDENT' }).lean();
     if (!rec) throw httpError(404, 'Attendance record not found. Reload the students.');
     if (classId && String(rec.classId) !== String(classId)) throw httpError(400, 'This attendance record belongs to another class.');
-    if (!canMarkAttendance(scope, rec.classId, rec.sectionId)) throw forbidden('You are not the class teacher of this student.');
+    // Same session rule as fetch / save: the student's session (the record's sessionId follows the date)
+    const studentSessionId = scope === null ? null : (await Student.findById(rec.studentId).select('sessionId').lean())?.sessionId;
+    if (!canMarkAttendance(scope, rec.classId, rec.sectionId, studentSessionId)) throw forbidden('You are not the class teacher of this student.');
     if (rec.leaveId) throw httpError(400, 'This day comes from an approved leave and cannot be undone. Cancel the leave in Leave Management to change it.');
     const dateError = attendanceDateError(rec.date);
     if (dateError) throw httpError(400, dateError);

@@ -390,9 +390,11 @@ class AcademicsService {
       .populate('sessionId');
   }
 
-  async getTeacherClassMappings(sessionId) {
+  // teacherId (optional): only that teacher's classes, for the Teacher Classes overview
+  async getTeacherClassMappings(sessionId, teacherId) {
     const filter = { mappingType: { $ne: 'SUBJECT' } };
     if (sessionId && sessionId !== 'all') filter.sessionId = sessionId;
+    if (mongoose.Types.ObjectId.isValid(String(teacherId || ''))) filter.teacherId = teacherId;
     const classMappings = await TeacherMapping.find(filter)
       .populate('teacherId')
       .populate({ path: 'classId', populate: { path: 'programId' } })
@@ -402,6 +404,7 @@ class AcademicsService {
 
     const subjectFilter = { mappingType: 'SUBJECT' };
     if (sessionId && sessionId !== 'all') subjectFilter.sessionId = sessionId;
+    if (filter.teacherId) subjectFilter.teacherId = filter.teacherId;
     const subjectMappings = await TeacherMapping.find(subjectFilter).populate('subjectId');
 
     const subjectMap = new Map();

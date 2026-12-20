@@ -122,7 +122,10 @@ class TeacherController {
   async getClasses(req, res, next) {
     try {
       const teacherIds = await resolveTeacherIds(req.query.teacherId, req.user);
-      const classes = await teacherService.getTeacherClasses(teacherIds);
+      const classes = await teacherService.getTeacherClasses(teacherIds, {
+        sessionId: req.query.sessionId,
+        classTeacherOnly: req.query.classTeacherOnly === 'true',
+      });
       res.json(classes);
     } catch (err) {
       next(err);

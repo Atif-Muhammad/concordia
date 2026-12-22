@@ -202,8 +202,8 @@ describe('Academic, Examination, Attendance & Fee Reports + All Actions (Pages 1
     assert.strictEqual(reqDoc.status, 'REJECTED');
 
     // P18 Cashier Reconciliation + save-cashier-reconciliation action
-    stubMethod(models.FeePaymentReceipt, 'find', () =>
-      makeChain([
+    stubMethod(models.FeePaymentReceipt, 'find', (q) =>
+      makeChain(q.status === 'VOID' ? [] : [
         { _id: OID('rcp1'), amountPaid: 8000, paymentMode: 'Cash', recordedBy: { _id: cshId, name: 'Cashier One' } },
         { _id: OID('rcp2'), amountPaid: 4000, paymentMode: 'Online', recordedBy: { _id: cshId, name: 'Cashier One' } },
       ])

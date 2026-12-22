@@ -10,6 +10,11 @@ const {
   WalletTransaction,
   User,
   ExtraChallan,
+  FinanceIncome,
+  FeePaymentReceipt,
+  FeePayment,
+  ExtraFeePayment,
+  HostelFeePayment,
 } = require('../../models');
 const {
   parseMulti,
@@ -1067,8 +1072,79 @@ const BALANCE_COLUMNS = [
   { key: 'closingBalance', label: 'Closing balance', align: 'right' },
 ];
 
+// Challan ids / numbers of extra challans among the fee movements (older extra payments carry no sourceModule)
+async function loadExtraChallanSet(events) {
+  const feeTx = events.map(ev => ev.tx).filter(tx => tx.transactionType === 'FEE' || tx.transactionType === 'FEE_REVERSAL');
+  const ids = feeTx.map(tx => tx.challanId).filter(Boolean);
+  const nos = feeTx.map(tx => tx.challanNumber).filter(Boolean);
+  const extras = feeTx.length
+    ? await ExtraChallan.find({ $or: [{ _id: { $in: ids } }, { challanNo: { $in: nos } }] }).select('_id challanNo').lean()
+    : [];
+  return new Set(extras.flatMap(c => [String(c._id), String(c.challanNo || '')]).filter(Boolean));
+}
+
+/**
+ * Receipt no. and category of each wallet movement (by transaction id).
+ * - Fee / extra / hostel payments (flow v2): the payment's receipt (its reversal shows the same receipt).
+ * - Older fee payments: the receipt of the same challan, amount and day.
+ *   ponytail: matched by challan + amount + date (no stored link); two equal payments on one challan the same day
+ *   show both receipt numbers. A stored walletTransactionId on receipts would make it exact.
+ * - Finance income / expense: their category (and sub category); they have no receipt of their own.
+ * - Anything else: the movement's source (salary, transfer, ...).
+ */
+async function loadVoucherDetails(events, nameOf) {
+  const txIds = [...new Set(events.map(ev => String(ev.tx._id)))].map(id => new mongoose.Types.ObjectId(id));
+  const byTx = { walletTransactionId: { $in: txIds } };
+  const byReversal = { 'reversal.walletTransactionId': { $in: txIds } };
+  const payFields = 'paymentNo legacyReceiptId walletTransactionId reversal.walletTransactionId';
+  const [payments, incomes, expenses, extraChallans] = await Promise.all([
+    Promise.all([FeePayment, ExtraFeePayment, HostelFeePayment].map(M => M.find({ $or: [byTx, byReversal] }).select(payFields).lean())).then(r => r.flat()),
+    FinanceIncome.find({ transactionId: { $in: txIds } }).select('transactionId category subCategory').lean(),
+    FinanceExpense.find({ transactionId: { $in: txIds } }).select('transactionId category subCategory').lean(),
+    loadExtraChallanSet(events),
+  ]);
+
+  const receiptIds = payments.map(p => p.legacyReceiptId).filter(Boolean);
+  const linkedTx = new Set(payments.flatMap(p => [String(p.walletTransactionId || ''), String(p.reversal?.walletTransactionId || '')]));
+  const legacyFee = events.map(ev => ev.tx).filter(tx => tx.transactionType === 'FEE' && !tx.isReversal && Number(tx.amount) > 0
+    && tx.challanId && !linkedTx.has(String(tx._id)));
+  const receipts = await FeePaymentReceipt.find({
+    $or: [
+      { _id: { $in: receiptIds } },
+      ...(legacyFee.length ? [{ challanId: { $in: legacyFee.map(tx => tx.challanId) }, receiptType: { $nin: ['ADVANCE_SETTLEMENT', 'ARREARS_SETTLEMENT'] } }] : []),
+    ],
+  }).select('receiptNo challanId amountPaid paidDate createdAt').lean();
+  const receiptNoById = new Map(receipts.map(r => [String(r._id), r.receiptNo]));
+  const legacyKey = (challanId, amount, date) => `${challanId}|${Math.round(Number(amount))}|${String(date).slice(0, 10)}`;
+  const legacyReceipts = new Map();
+  for (const r of receipts) {
+    const key = legacyKey(r.challanId, r.amountPaid, toLocalDateStr(r.paidDate || r.createdAt));
+    legacyReceipts.set(key, [...(legacyReceipts.get(key) || []), r.receiptNo]);
+  }
+
+  const receiptOf = new Map();
+  for (const p of payments) {
+    const no = receiptNoById.get(String(p.legacyReceiptId || '')) || p.paymentNo || '';
+    if (p.walletTransactionId) receiptOf.set(String(p.walletTransactionId), no);
+    if (p.reversal?.walletTransactionId) receiptOf.set(String(p.reversal.walletTransactionId), no);
+  }
+  for (const tx of legacyFee) {
+    const nos = legacyReceipts.get(legacyKey(tx.challanId, tx.amount, tx.date));
+    if (nos && !receiptOf.has(String(tx._id))) receiptOf.set(String(tx._id), nos.join(', '));
+  }
+  const financeCategory = new Map([...incomes, ...expenses].map(f => [
+    String(f.transactionId), f.subCategory ? `${f.category} / ${f.subCategory}` : f.category,
+  ]));
+
+  return (ev) => ({
+    receiptNo: receiptOf.get(String(ev.tx._id)) || '—',
+    category: financeCategory.get(String(ev.tx._id)) || walletSourceOf(ev, nameOf, extraChallans),
+  });
+}
+
 async function buildFinanceCashBankBook(query = {}) {
-  const { startStr, endStr, wallets, events, balances, totals, typeLine } = await loadWalletPeriod(query);
+  const { startStr, endStr, wallets, events, balances, nameOf, totals, typeLine } = await loadWalletPeriod(query);
+  const detailsOf = await loadVoucherDetails(events, nameOf);
   const totalOpening = totals.opening;
   const totalCredit = totals.credit;
   const totalDebit = totals.debit;
@@ -1078,6 +1154,7 @@ async function buildFinanceCashBankBook(query = {}) {
     txDate: ev.txDate,
     createdAt: ev.createdAt,
     voucherNo: ev.tx.referenceNo || ev.tx.challanNumber || `TX-${String(ev.tx._id).slice(-6).toUpperCase()}`,
+    ...detailsOf(ev),
     description: ev.tx.description || ev.tx.sourceCategory || ev.tx.transactionType || 'Transaction',
     account: ev.wallet.name,
     credit: ev.credit,
@@ -1093,6 +1170,8 @@ async function buildFinanceCashBankBook(query = {}) {
     return {
       date: formatDate(ev.txDate),
       voucherNo: ev.voucherNo,
+      receiptNo: ev.receiptNo,
+      category: ev.category,
       description: ev.description,
       account: ev.account,
       credit: ev.credit > 0 ? formatRs(ev.credit) : '—',
@@ -1122,6 +1201,8 @@ async function buildFinanceCashBankBook(query = {}) {
     columns: [
       { key: 'date', label: 'Date', align: 'left' },
       { key: 'voucherNo', label: 'Voucher', align: 'left' },
+      { key: 'receiptNo', label: 'Receipt #', align: 'left' },
+      { key: 'category', label: 'Category', align: 'left', className: 'max-w-[180px] whitespace-normal break-words leading-tight' },
       { key: 'description', label: 'Description', align: 'left', className: 'max-w-[240px] whitespace-normal break-words leading-tight' },
       { key: 'account', label: 'Account', align: 'left' },
       { key: 'credit', label: 'Credit', align: 'right' },
@@ -1194,14 +1275,7 @@ function walletSourceOf(ev, nameOf, extraChallans) {
 
 async function buildFinanceWalletReport(query = {}) {
   const { startStr, endStr, events, balances, nameOf, totals, typeLine } = await loadWalletPeriod(query);
-
-  const feeTx = events.map(ev => ev.tx).filter(tx => tx.transactionType === 'FEE' || tx.transactionType === 'FEE_REVERSAL');
-  const ids = feeTx.map(tx => tx.challanId).filter(Boolean);
-  const nos = feeTx.map(tx => tx.challanNumber).filter(Boolean);
-  const extras = feeTx.length
-    ? await ExtraChallan.find({ $or: [{ _id: { $in: ids } }, { challanNo: { $in: nos } }] }).select('_id challanNo').lean()
-    : [];
-  const extraChallans = new Set(extras.flatMap(c => [String(c._id), String(c.challanNo || '')]).filter(Boolean));
+  const extraChallans = await loadExtraChallanSet(events);
 
   // One row per wallet and source, in wallet order then largest movement first
   const groups = new Map();

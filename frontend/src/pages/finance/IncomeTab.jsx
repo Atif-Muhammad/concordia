@@ -90,6 +90,9 @@ export default function IncomeTab() {
   const [incomeDateFrom, setIncomeDateFrom] = useState(() => getCurrentMonthRange().dateFrom);
   const [incomeDateTo, setIncomeDateTo] = useState(() => getCurrentMonthRange().dateTo);
   const [appliedIncomeFilter, setAppliedIncomeFilter] = useState(() => getCurrentMonthRange());
+  const [incomeSearch, setIncomeSearch] = useState("");
+  const applyIncomeFilter = () =>
+    setAppliedIncomeFilter({ dateFrom: incomeDateFrom, dateTo: incomeDateTo, search: incomeSearch.trim() });
 
   const [incomeFormData, setIncomeFormData] = useState({
     date: formatLocalDate(new Date()),
@@ -120,12 +123,14 @@ export default function IncomeTab() {
       "financeIncome",
       appliedIncomeFilter.dateFrom,
       appliedIncomeFilter.dateTo,
+      appliedIncomeFilter.search,
       incomeFilterCategory,
     ],
     queryFn: () =>
       getFinanceIncomes({
         dateFrom: appliedIncomeFilter.dateFrom,
         dateTo: appliedIncomeFilter.dateTo,
+        search: appliedIncomeFilter.search,
         category: incomeFilterCategory,
       }),
     enabled: !!appliedIncomeFilter.dateFrom && !!appliedIncomeFilter.dateTo,
@@ -242,12 +247,7 @@ export default function IncomeTab() {
               <Button
                 size="sm"
                 className="w-full h-8 text-xs"
-                onClick={() =>
-                  setAppliedIncomeFilter({
-                    dateFrom: incomeDateFrom,
-                    dateTo: incomeDateTo,
-                  })
-                }
+                onClick={applyIncomeFilter}
               >
                 Apply
               </Button>
@@ -261,6 +261,7 @@ export default function IncomeTab() {
                   const current = getCurrentMonthRange();
                   setIncomeDateFrom(current.dateFrom);
                   setIncomeDateTo(current.dateTo);
+                  setIncomeSearch("");
                   setAppliedIncomeFilter(current);
                   setIncomeFilterCategory("all");
                 }}
@@ -269,6 +270,14 @@ export default function IncomeTab() {
               </Button>
             </div>
           </div>
+          <Input
+            className="h-8 text-xs mt-2 sm:max-w-md"
+            aria-label="Search income"
+            placeholder="Search voucher #, category, description, account or amount, then press Enter"
+            value={incomeSearch}
+            onChange={(e) => setIncomeSearch(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && applyIncomeFilter()}
+          />
         </CardHeader>
         <CardContent>
           <div className="overflow-x-auto border rounded-md">
@@ -276,6 +285,7 @@ export default function IncomeTab() {
               <TableHeader>
                 <TableRow>
                   <TableHead className="py-2.5 px-3 text-xs sm:text-sm">Date & Category</TableHead>
+                  <TableHead className="hidden sm:table-cell py-2.5 px-3 text-sm">Voucher #</TableHead>
                   <TableHead className="hidden sm:table-cell py-2.5 px-3 text-sm">Deposit Account</TableHead>
                   <TableHead className="hidden md:table-cell py-2.5 px-3 text-sm">Description</TableHead>
                   <TableHead className="py-2.5 px-3 text-xs sm:text-sm text-right">Amount</TableHead>
@@ -286,7 +296,7 @@ export default function IncomeTab() {
                 {incomeLoading ? (
                   <TableRow>
                     <TableCell
-                      colSpan={5}
+                      colSpan={6}
                       className="text-center py-12 text-muted-foreground"
                     >
                       Loading income data...
@@ -295,7 +305,7 @@ export default function IncomeTab() {
                 ) : incomeData.length === 0 ? (
                   <TableRow>
                     <TableCell
-                      colSpan={5}
+                      colSpan={6}
                       className="text-center py-12 text-muted-foreground"
                     >
                       No income records found for selected filters.
@@ -319,7 +329,11 @@ export default function IncomeTab() {
                         </div>
                         <div className="text-[11px] text-muted-foreground mt-0.5">
                           {new Date(item.date).toLocaleDateString()}
+                          {item.voucherNo && <span className="sm:hidden font-mono"> • {item.voucherNo}</span>}
                         </div>
+                      </TableCell>
+                      <TableCell className="hidden sm:table-cell py-2 px-3 text-xs font-mono whitespace-nowrap">
+                        {item.voucherNo || "—"}
                       </TableCell>
                       <TableCell className="hidden sm:table-cell py-2 px-3 text-sm">
                         {item.walletName ? (

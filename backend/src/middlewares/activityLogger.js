@@ -287,6 +287,10 @@ const preFetchBeforeDoc = async (req) => {
   else if (cleanPath.startsWith('/api/student')) Model = Student;
   else if (cleanPath.startsWith('/api/fee-management/extra-challan') || cleanPath.startsWith('/api/fee/challans/extra') || cleanPath.startsWith('/api/fee/extra-challan')) Model = ExtraChallan;
   else if (cleanPath.startsWith('/api/fee-management/challan') || cleanPath.startsWith('/api/fee/challan')) Model = FeeChallan;
+  // Payment flow v2: /api/fee/v2/<kind>-challans/:id/payments
+  else if (cleanPath.startsWith('/api/fee/v2/extra-challans')) Model = ExtraChallan;
+  else if (cleanPath.startsWith('/api/fee/v2/hostel-challans')) Model = HostelChallan;
+  else if (cleanPath.startsWith('/api/fee/v2/challans')) Model = FeeChallan;
   else if (cleanPath.startsWith('/api/fee/head')) Model = FeeHead;
   else if (cleanPath.startsWith('/api/fee/structure')) Model = FeeStructure;
   else if (cleanPath.startsWith('/api/fee/settings')) Model = FeeSettings;
@@ -858,7 +862,9 @@ const formatFeeLog = async (method, cleanPath, body, respDoc, beforeDoc, userNam
   // Single Challan / Extra Challan: mention studentname/fathername, challan month
   const isExtra = cleanPath.includes('extra');
   const doc = beforeDoc || respDoc || body;
-  const st = await resolveStudent(doc.studentId || doc.student || body.studentId);
+  // Payment flow v2 answers { payment: { studentId, cashAmount, advanceUsed, discount, ... } }
+  const payment = respDoc?.payment || null;
+  const st = await resolveStudent(doc.studentId || doc.student || payment?.studentId || body.studentId);
   const stName = st?.name || 'Student';
   const father = st?.fatherName || 'N/A';
   const roll = st?.roll || '';
@@ -866,15 +872,28 @@ const formatFeeLog = async (method, cleanPath, body, respDoc, beforeDoc, userNam
   const month = formatMonthStr(rawMonth);
   const chNo = doc.challanNo || doc.challanNumber || body.challanNo ? ` (Challan: #${doc.challanNo || doc.challanNumber || body.challanNo})` : '';
 
+  if (cleanPath.includes('/reverse')) {
+    return {
+      module: 'Fee Management',
+      subModule: 'Challans',
+      action: 'Payment Reversed',
+      actionType: 'UPDATE',
+      details: `User: ${userName}, Action: Fee Payment Reversed for '${stName}', Father: '${father}'${roll}, Amount: PKR ${fmtAmt(payment?.cashAmount)}, Reason: ${body.reason || 'N/A'}`,
+    };
+  }
+
   if (cleanPath.includes('/pay') || cleanPath.includes('/payments')) {
-    const amt = fmtAmt(body.paidAmount || body.amount || doc.paidAmount);
-    const mode = body.paymentMode || body.paymentMethod || 'Cash';
+    const amt = fmtAmt(body.paidAmount || body.amount || payment?.cashAmount || body.cash || doc.paidAmount);
+    const advance = Number(payment?.advanceUsed || body.advanceToUse || 0);
+    const discount = Number(payment?.discount?.amount || body.discountAmount || 0);
+    const extras = `${advance > 0 ? `, Advance Used: PKR ${fmtAmt(advance)}` : ''}${discount > 0 ? `, Discount: PKR ${fmtAmt(discount)}` : ''}`;
+    const mode = payment?.paymentMode || body.paymentMode || body.paymentMethod || 'Cash';
     return {
       module: 'Fee Management',
       subModule: isExtra ? 'Extra Challans' : 'Challans',
       action: 'Challan Paid',
       actionType: 'PAYMENT',
-      details: `User: ${userName}, Action: Fee Challan Paid for '${stName}', Father: '${father}'${roll}, Month: ${month}${chNo}, Paid Amount: PKR ${amt}, Mode: ${mode}`,
+      details: `User: ${userName}, Action: Fee Challan Paid for '${stName}', Father: '${father}'${roll}, Month: ${month}${chNo}, Paid Amount: PKR ${amt}${extras}, Mode: ${mode}`,
     };
   }
 

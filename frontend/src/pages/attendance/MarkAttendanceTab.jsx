@@ -53,7 +53,6 @@ import {
   getHolidays,
   getAttendanceSkips,
 } from "../../../config/apis";
-import { hasExplicitModuleAccess, isDualRoleStaff } from "@/lib/navigation.jsx";
 import { STATUS, STATUS_LABEL, tally, formatRate } from "@/lib/attendanceStatus";
 import { holidayCoversDate } from "@/pages/hr-payroll/holidayCalendar";
 import { openManagedPrintWindow } from "@/lib/managedPrint";
@@ -73,21 +72,22 @@ const localToday = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 };
 
-export default function MarkAttendanceTab({ isTeacherPortal = false }) {
+export default function MarkAttendanceTab() {
   const { toast } = useToast();
   const [searchParams] = useSearchParams();
   const initialClassId = searchParams.get("classId") || "";
   const initialSectionId = searchParams.get("sectionId") || "";
   const initialDate = searchParams.get("date") || "";
 
-  const { canCreate, canUpdate, canDelete, isSuperAdmin, currentUser } = usePermissions("Attendance", "mark");
-  const isTeacher = currentUser?.role === "TEACHER" || currentUser?.role === "Teacher" || !!currentUser?.isTeaching;
-  const dualRoleStaff = isDualRoleStaff(currentUser);
-  const hasAttendancePermission = hasExplicitModuleAccess(currentUser, "Attendance");
-  const canUseAllClasses = isSuperAdmin || (!isTeacher && hasAttendancePermission) || (dualRoleStaff && hasAttendancePermission);
-  const isTeacherScoped = isTeacherPortal || (isTeacher && !canUseAllClasses);
-  const canMarkAttendance = isTeacherPortal || isTeacher || isSuperAdmin || canCreate || canUpdate;
-  const canUndoAttendance = isTeacherPortal || isTeacher || isSuperAdmin || canDelete;
+  // Same rule as the server (teacherScope with teachersByMapping): a teaching-only staff member always works on
+  // their class-teacher classes; dual-role and non-teaching staff reach every class with the Attendance > Mark
+  // permission, and only their class-teacher classes without it. The server checks every load / save / undo.
+  const { canRead, canCreate, canUpdate, canDelete, isSuperAdmin, currentUser } = usePermissions("Attendance", "mark");
+  const isTeachingOnly = !isSuperAdmin && !currentUser?.isNonTeaching
+    && Boolean(currentUser?.isTeaching || ["TEACHER", "Teacher"].includes(currentUser?.role));
+  const isTeacherScoped = isTeachingOnly || !(isSuperAdmin || canRead || canCreate || canUpdate);
+  const canMarkAttendance = isTeacherScoped || isSuperAdmin || canCreate || canUpdate;
+  const canUndoAttendance = isTeacherScoped || isSuperAdmin || canDelete;
 
   const [markDate, setMarkDate] = useState(initialDate || localToday());
   const [selectedProgramId, setSelectedProgramId] = useState("");

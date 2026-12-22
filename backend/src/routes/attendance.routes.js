@@ -5,10 +5,11 @@ const { authMiddleware } = require('../middlewares/auth');
 const { checkPermission, anyPermission } = require('../middlewares/rbac');
 const { teacherScope } = require('../middlewares/teacherScope');
 
-// Staff with the permission reach every class; a teacher only their class-teacher classes / sections
-const MARK_READ = teacherScope([['Attendance', 'mark', 'read']]);
-const MARK_SAVE = teacherScope([['Attendance', 'mark', 'create'], ['Attendance', 'mark', 'update']]);
-const MARK_UNDO = teacherScope([['Attendance', 'mark', 'delete']]);
+// Dual-role / non-teaching staff with the permission reach every class; a teaching-only staff member and anyone
+// without the permission only their class-teacher classes / sections
+const MARK_READ = teacherScope([['Attendance', 'mark', 'read']], { teachersByMapping: true });
+const MARK_SAVE = teacherScope([['Attendance', 'mark', 'create'], ['Attendance', 'mark', 'update']], { teachersByMapping: true });
+const MARK_UNDO = teacherScope([['Attendance', 'mark', 'delete']], { teachersByMapping: true });
 // Same report permissions the Attendance Reports page checks for its cards
 const REPORT_READ = anyPermission(['reports', 'class-reports', 'individual-reports', 'most-absent', 'regular-students'].map(sub => ['Attendance', sub, 'read']));
 const MISSING_READ = anyPermission(['reports', 'missing-attendance'].map(sub => ['Attendance', sub, 'read']));

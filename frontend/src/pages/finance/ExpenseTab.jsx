@@ -99,6 +99,9 @@ export default function ExpenseTab() {
   const [expenseDateFrom, setExpenseDateFrom] = useState(() => getCurrentMonthRange().dateFrom);
   const [expenseDateTo, setExpenseDateTo] = useState(() => getCurrentMonthRange().dateTo);
   const [appliedExpenseFilter, setAppliedExpenseFilter] = useState(() => getCurrentMonthRange());
+  const [expenseSearch, setExpenseSearch] = useState("");
+  const applyExpenseFilter = () =>
+    setAppliedExpenseFilter({ dateFrom: expenseDateFrom, dateTo: expenseDateTo, search: expenseSearch.trim() });
 
   const [expenseFormData, setExpenseFormData] = useState({
     date: formatLocalDate(new Date()),
@@ -143,6 +146,7 @@ export default function ExpenseTab() {
       "financeExpense",
       appliedExpenseFilter.dateFrom,
       appliedExpenseFilter.dateTo,
+      appliedExpenseFilter.search,
       expenseFilterCategory,
       expenseFilterSubCategory,
       expenseFilterStatus,
@@ -151,6 +155,7 @@ export default function ExpenseTab() {
       getFinanceExpenses({
         dateFrom: appliedExpenseFilter.dateFrom,
         dateTo: appliedExpenseFilter.dateTo,
+        search: appliedExpenseFilter.search,
         category: expenseFilterCategory,
         subCategory: expenseFilterSubCategory,
         status: expenseFilterStatus,
@@ -391,12 +396,7 @@ export default function ExpenseTab() {
               <Button
                 size="sm"
                 className="w-full h-8 text-xs"
-                onClick={() =>
-                  setAppliedExpenseFilter({
-                    dateFrom: expenseDateFrom,
-                    dateTo: expenseDateTo,
-                  })
-                }
+                onClick={applyExpenseFilter}
               >
                 Apply
               </Button>
@@ -410,6 +410,7 @@ export default function ExpenseTab() {
                   const current = getCurrentMonthRange();
                   setExpenseDateFrom(current.dateFrom);
                   setExpenseDateTo(current.dateTo);
+                  setExpenseSearch("");
                   setAppliedExpenseFilter(current);
                   setExpenseFilterCategory("all");
                   setExpenseFilterSubCategory("all");
@@ -420,6 +421,14 @@ export default function ExpenseTab() {
               </Button>
             </div>
           </div>
+          <Input
+            className="h-8 text-xs mt-2 sm:max-w-md"
+            aria-label="Search expense"
+            placeholder="Search voucher #, category, description, account or amount, then press Enter"
+            value={expenseSearch}
+            onChange={(e) => setExpenseSearch(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && applyExpenseFilter()}
+          />
         </CardHeader>
         <CardContent>
           <div className="overflow-x-auto border rounded-md">
@@ -427,6 +436,7 @@ export default function ExpenseTab() {
               <TableHeader>
                 <TableRow>
                   <TableHead className="py-2.5 px-3 text-xs sm:text-sm">Date & Category</TableHead>
+                  <TableHead className="hidden sm:table-cell py-2.5 px-3 text-sm">Voucher #</TableHead>
                   <TableHead className="hidden md:table-cell py-2.5 px-3 text-sm">Sub Category</TableHead>
                   <TableHead className="hidden lg:table-cell py-2.5 px-3 text-sm">Paid From Account</TableHead>
                   <TableHead className="hidden lg:table-cell py-2.5 px-3 text-sm">Description</TableHead>
@@ -440,7 +450,7 @@ export default function ExpenseTab() {
                 {expenseLoading ? (
                   <TableRow>
                     <TableCell
-                      colSpan={8}
+                      colSpan={9}
                       className="text-center py-12 text-muted-foreground"
                     >
                       Loading expense data...
@@ -449,7 +459,7 @@ export default function ExpenseTab() {
                 ) : expenseData.length === 0 ? (
                   <TableRow>
                     <TableCell
-                      colSpan={8}
+                      colSpan={9}
                       className="text-center py-12 text-muted-foreground"
                     >
                       No expense records found for selected filters.
@@ -479,8 +489,12 @@ export default function ExpenseTab() {
                           <div className="font-semibold text-foreground">{item.category}</div>
                           <div className="text-[11px] text-muted-foreground mt-0.5">
                             {new Date(item.date).toLocaleDateString()}
+                            {item.voucherNo && <span className="sm:hidden font-mono"> • {item.voucherNo}</span>}
                             {item.subCategory && <span className="text-muted-foreground/80"> • {item.subCategory}</span>}
                           </div>
+                        </TableCell>
+                        <TableCell className="hidden sm:table-cell py-2 px-3 text-xs font-mono whitespace-nowrap">
+                          {item.voucherNo || "—"}
                         </TableCell>
                         <TableCell className="hidden md:table-cell py-2 px-3 text-sm">
                           {item.subCategory || "-"}

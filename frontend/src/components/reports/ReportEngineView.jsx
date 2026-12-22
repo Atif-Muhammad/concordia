@@ -549,6 +549,37 @@ export function transformCollectionRegisterPayload(rawPayload, appliedFilters = 
  * - Sortable REPORT DETAILS table with totals, drill-down, & inline actions
  * - Export PDF | Export Excel | Print toolbar & Confidential footer
  */
+/**
+ * Quick search for a secondary table. A "group" heading row (_tone: "group") stays when it or any row under it
+ * matches; a matching heading keeps all its rows.
+ */
+export const searchSecondaryRows = (rows = [], columns = [], query = "") => {
+  const q = query.trim().toLowerCase();
+  if (!q) return rows;
+  const hit = (r) => columns.some((c) => String(r[c.key] ?? "").toLowerCase().includes(q));
+  const out = [];
+  let group = null;
+  let groupHit = false;
+  let groupAdded = false;
+  for (const r of rows) {
+    if (r._tone === "group") {
+      group = r;
+      groupHit = hit(r);
+      groupAdded = groupHit;
+      if (groupHit) out.push(r);
+      continue;
+    }
+    if (groupHit || hit(r)) {
+      if (group && !groupAdded) {
+        out.push(group);
+        groupAdded = true;
+      }
+      out.push(r);
+    }
+  }
+  return out;
+};
+
 export const ReportEngineView = ({
   reportKey,
   initialFilters = {},
@@ -574,6 +605,7 @@ export const ReportEngineView = ({
   const [rowDialog, setRowDialog] = useState(null);
   const [childScreen, setChildScreen] = useState(null);
   const [childSearch, setChildSearch] = useState("");
+  const [secondarySearch, setSecondarySearch] = useState({}); // secondary table index -> quick search text
 
   useEffect(() => {
     setFilters({ ...initialFilters });
@@ -582,6 +614,7 @@ export const ReportEngineView = ({
     setSortConfig({ key: null, dir: "asc" });
     setChildScreen(null);
     setChildSearch("");
+    setSecondarySearch({});
   }, [reportKey]);
 
   const { data: rawPayload, isLoading, isFetching, error, refetch } = useQuery({
@@ -599,6 +632,16 @@ export const ReportEngineView = ({
     return rawPayload;
   }, [reportKey, rawPayload, appliedFilters]);
 
+  // "session-start" / "session-end" defaults need the active session's dates
+  const usesSessionDates = (payload?.report?.filterSchema || []).some((f) => ["session-start", "session-end"].includes(f.defaultValue));
+  const { data: sessionList = [], isFetched: sessionsFetched } = useQuery({
+    queryKey: ["ref-sessions"],
+    queryFn: () => getAcademicSessions().then((r) => toArray(r)),
+    enabled: usesSessionDates,
+    staleTime: 5 * 60_000,
+  });
+  const activeSessionDoc = sessionList.find((x) => x.isActive === true || x.isActive === "true");
+
   // The report's default filter values, shown in the filters (the server applies the same ones when a filter is
   // empty). "today" / "this-month" / "this-year" are this computer's local date, so the report opens on the real current day.
   const schemaDefaults = useMemo(() => {
@@ -614,14 +657,18 @@ export const ReportEngineView = ({
         "this-year": ymd.slice(0, 4),
         "month-start": `${ymd.slice(0, 7)}-01`,
         "month-end": `${ymd.slice(0, 7)}-${String(monthEnd).padStart(2, "0")}`,
+        "session-start": activeSessionDoc?.startDate ? String(activeSessionDoc.startDate).slice(0, 10) : "",
+        "session-end": activeSessionDoc?.endDate ? String(activeSessionDoc.endDate).slice(0, 10) : "",
       };
-      out[f.key] = tokens[f.defaultValue] ?? f.defaultValue;
+      const value = tokens[f.defaultValue] ?? f.defaultValue;
+      if (value !== "") out[f.key] = value;
     });
     return out;
-  }, [payload?.report?.filterSchema]);
+  }, [payload?.report?.filterSchema, activeSessionDoc]);
   const defaultsAppliedFor = useRef(null);
   useEffect(() => {
     if (!payload?.report?.filterSchema || defaultsAppliedFor.current === reportKey) return;
+    if (usesSessionDates && !sessionsFetched) return; // wait for the session dates
     defaultsAppliedFor.current = reportKey;
     if (Object.keys(schemaDefaults).length === 0) return;
     const fill = (prev) => {
@@ -631,7 +678,7 @@ export const ReportEngineView = ({
     };
     setFilters(fill);
     setAppliedFilters(fill);
-  }, [payload?.report?.filterSchema, schemaDefaults, reportKey]);
+  }, [payload?.report?.filterSchema, schemaDefaults, reportKey, usesSessionDates, sessionsFetched]);
 
   const schemaTypes = useMemo(() => {
     const set = new Set();
@@ -774,7 +821,7 @@ export const ReportEngineView = ({
   });
   const { data: wallets = [] } = useQuery({
     queryKey: ["ref-wallets"],
-    queryFn: () => getWallets().then((r) => toArray(r)),
+    queryFn: () => getWallets().then((r) => toArray(r, "wallets")), // GET /wallets answers { wallets, stats }
     enabled: schemaTypes.has("wallet"),
     staleTime: 5 * 60_000,
   });
@@ -2221,12 +2268,21 @@ export const ReportEngineView = ({
           )}
 
           {/* Optional Secondary Audit / Breakdown Tables */}
-          {secondaryTables.map((st, sIdx) => (
+          {secondaryTables.map((st, sIdx) => {
+            const search = secondarySearch[sIdx] || "";
+            const rows = searchSecondaryRows(st.rows || [], st.columns || [], search);
+            return (
             <Card key={`${st.title}-${sIdx}`} className="shadow-sm">
-              <CardHeader className="py-2.5 px-4 border-b bg-slate-50">
+              <CardHeader className="py-2.5 px-4 border-b bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 space-y-0">
                 <CardTitle className="text-xs font-bold uppercase tracking-wider text-slate-700">
                   {st.title}
                 </CardTitle>
+                <Input
+                  value={search}
+                  onChange={(e) => setSecondarySearch((prev) => ({ ...prev, [sIdx]: e.target.value }))}
+                  placeholder="Quick search within results..."
+                  className="h-8 w-full sm:w-64 text-xs bg-background"
+                />
               </CardHeader>
               <CardContent className="p-0 overflow-x-auto">
                 <Table>
@@ -2243,15 +2299,15 @@ export const ReportEngineView = ({
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {(st.rows || []).length === 0 ? (
+                    {rows.length === 0 ? (
                       <TableRow>
                         <TableCell colSpan={st.columns?.length || 1} className="text-center text-xs py-4 text-muted-foreground">
-                          No entries.
+                          {search.trim() ? "No entries match the search." : "No entries."}
                         </TableCell>
                       </TableRow>
                     ) : (
                       <>
-                        {st.rows.map((r, ri) => (
+                        {rows.map((r, ri) => (
                           // _tone "group": a bold heading row for the rows under it (e.g. a staff member and their totals)
                           <TableRow key={ri} className={r._tone === "group" ? "bg-slate-100 font-bold border-t-2 border-slate-300 hover:bg-slate-100" : ""}>
                             {(st.columns || []).map((c) => (
@@ -2268,7 +2324,8 @@ export const ReportEngineView = ({
                             ))}
                           </TableRow>
                         ))}
-                        {st.totalsRow && (
+                        {/* Totals are for the whole table, so they are hidden while searching */}
+                        {st.totalsRow && !search.trim() && (
                           <TableRow className="border-t-2 border-primary/20 bg-primary/5 font-bold">
                             {(st.columns || []).map((c) => (
                               <TableCell
@@ -2288,7 +2345,8 @@ export const ReportEngineView = ({
                 </Table>
               </CardContent>
             </Card>
-          ))}
+            );
+          })}
         </>
       )}
 

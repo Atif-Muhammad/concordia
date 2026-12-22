@@ -4971,6 +4971,7 @@ export const getFinanceIncomes = async (filters = {}) => {
     if (filters.dateFrom) params.append('dateFrom', filters.dateFrom);
     if (filters.dateTo) params.append('dateTo', filters.dateTo);
     if (filters.category && filters.category !== 'all') params.append('category', filters.category);
+    if (filters.search) params.append('search', filters.search);
 
     const url = params.toString()
       ? `${base_url}/finance/income?${params.toString()}`
@@ -5017,6 +5018,7 @@ export const getFinanceExpenses = async (filters = {}) => {
     if (filters.dateFrom) params.append('dateFrom', filters.dateFrom);
     if (filters.dateTo) params.append('dateTo', filters.dateTo);
     if (filters.category && filters.category !== 'all') params.append('category', filters.category);
+    if (filters.search) params.append('search', filters.search);
     if (filters.subCategory && filters.subCategory !== 'all') params.append('subCategory', filters.subCategory);
     if (filters.status) params.append('status', filters.status);
 

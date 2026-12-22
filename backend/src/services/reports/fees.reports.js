@@ -1318,21 +1318,22 @@ const CATALOG = [
     altRbacModule: 'Finance',
     altRbacSubModule: 'closing',
     title: 'Fees — Cashier & Payment Method Reconciliation',
-    purpose: 'Reconcile receipts by cashier and payment method for a selected day.',
+    purpose: 'Reconcile receipts by cashier and payment method for a selected period.',
     signatures: ['Admin & Accounts Manager', 'Accounts Officer', 'Principal / Director'],
     filterSchema: [
-      { key: 'dateFrom', label: 'Date from', type: 'date' },
-      { key: 'dateTo', label: 'Date to', type: 'date' },
+      // Empty dates = the active session (the server applies the same default)
+      { key: 'dateFrom', label: 'Date from', type: 'date', defaultValue: 'session-start' },
+      { key: 'dateTo', label: 'Date to', type: 'date', defaultValue: 'session-end' },
       { key: 'cashierId', label: 'Staff / Cashier', type: 'select', options: [] },
       {
         key: 'receiptStatus',
         label: 'Receipt status',
         type: 'select',
-        defaultValue: 'POSTED',
+        defaultValue: 'ALL',
         options: [
-          { value: 'POSTED', label: 'Posted receipts (active)' },
-          { value: 'ALL', label: 'All receipts' },
-          { value: 'VOID', label: 'Void receipts only' },
+          { value: 'ALL', label: 'All receipts (reversals as negative)' },
+          { value: 'POSTED', label: 'Active receipts only' },
+          { value: 'VOID', label: 'Reversals only (negative)' },
         ],
       },
     ],
@@ -3564,28 +3565,25 @@ async function buildScholarships(query = {}, ctx = null) {
 
 // Page 18: Cashier & Payment Method Reconciliation
 async function buildCashierReconciliation(query = {}, ctx = null) {
-  await normalizeContext(ctx, query);
-  const { start, end, startStr, endStr } = resolveDayBounds(query.dateFrom, query.dateTo, 0);
-  const receiptStatus = String(query.receiptStatus || 'POSTED').trim().toUpperCase();
+  const { sessionCtx } = await normalizeContext(ctx, query);
+  // No dates: the active session's start to end
+  const sessionDoc = sessionCtx?.sessionDoc;
+  const { start, end, startStr, endStr } = resolveDayBounds(
+    query.dateFrom || (sessionDoc?.startDate ? new Date(sessionDoc.startDate).toISOString().slice(0, 10) : ''),
+    query.dateTo || (sessionDoc?.endDate ? new Date(sessionDoc.endDate).toISOString().slice(0, 10) : ''),
+    0,
+  );
+  // ALL: every receipt paid in the period, plus a negative row for each one reversed in the period (net)
+  const receiptStatus = String(query.receiptStatus || 'ALL').trim().toUpperCase();
   const [cashierIds, cashierOptions] = await Promise.all([
     resolveCashierUserIds(query.cashierId),
     buildCashierOptions(),
   ]);
   const cashierSet = cashierIds ? new Set(cashierIds.map(String)) : null;
 
-  const statusCond = receiptStatus === 'VOID'
-    ? { status: 'VOID' }
-    : receiptStatus === 'ALL'
-      ? {}
-      : { status: { $ne: 'VOID' } };
-
-  const receipts = await FeePaymentReceipt.find({
-    ...statusCond,
+  const loadReceipts = (cond) => FeePaymentReceipt.find({
     receiptType: { $nin: ['ADVANCE_SETTLEMENT', 'ARREARS_SETTLEMENT'] },
-    $or: [
-      { paidDate: { $gte: start, $lte: end } },
-      { paidDate: null, createdAt: { $gte: start, $lte: end } },
-    ],
+    ...cond,
   })
     .populate('recordedBy', 'name role email')
     .populate({
@@ -3598,6 +3596,28 @@ async function buildCashierReconciliation(query = {}, ctx = null) {
     })
     .sort({ paidDate: -1, createdAt: -1 })
     .lean();
+
+  const [paid, reversed] = await Promise.all([
+    receiptStatus === 'VOID' ? [] : loadReceipts({
+      ...(receiptStatus === 'POSTED' ? { status: { $ne: 'VOID' } } : {}),
+      $or: [
+        { paidDate: { $gte: start, $lte: end } },
+        { paidDate: null, createdAt: { $gte: start, $lte: end } },
+      ],
+    }),
+    receiptStatus === 'POSTED' ? [] : loadReceipts({
+      status: 'VOID',
+      $or: [
+        { voidedAt: { $gte: start, $lte: end } },
+        { voidedAt: null, updatedAt: { $gte: start, $lte: end } },
+      ],
+    }),
+  ]);
+  // A reversal is its own negative row on the day it was reversed, under the cashier who took the receipt
+  const receipts = [
+    ...paid.map(r => ({ ...r, _sign: 1, _date: r.paidDate || r.createdAt })),
+    ...reversed.map(r => ({ ...r, _sign: -1, _date: r.voidedAt || r.updatedAt })),
+  ].sort((a, b) => new Date(b._date) - new Date(a._date));
 
   const groupMap = new Map();
   for (const r of receipts) {
@@ -3617,10 +3637,10 @@ async function buildCashierReconciliation(query = {}, ctx = null) {
       });
     }
     const g = groupMap.get(recId);
-    const amt = Number(r.amountPaid || 0);
+    const amt = r._sign * Number(r.amountPaid || 0);
     const bucket = classifyPaymentMethod(r.paymentMode);
     g[bucket] += amt;
-    g.receiptCount += 1;
+    if (r._sign > 0) g.receiptCount += 1; // reversals are not new receipts
     g.total += amt;
 
     const studentInfo = r.studentId
@@ -3628,15 +3648,16 @@ async function buildCashierReconciliation(query = {}, ctx = null) {
       : 'Unknown Student';
     const challanNo = r.challanId?.challanNo || '—';
 
+    const isReversal = r._sign < 0;
     g.receipts.push({
       receiptNo: r.receiptNo || '—',
-      paidDate: formatDate(r.paidDate || r.createdAt),
+      paidDate: formatDate(r._date),
       student: studentInfo,
       challanNo,
       paymentMode: r.paymentMode || 'Cash',
       amount: formatRs(amt),
-      status: String(r.status || 'POSTED').toUpperCase(),
-      remarks: r.remarks || r.transactionId || '—',
+      status: isReversal ? 'REVERSAL' : String(r.status || 'POSTED').toUpperCase() === 'VOID' ? 'POSTED (reversed later)' : 'POSTED',
+      remarks: isReversal ? `Reversed${r.voidReason ? `: ${r.voidReason}` : ''}` : (r.remarks || r.transactionId || '—'),
       _raw: { amt, paymentMode: r.paymentMode },
     });
   }

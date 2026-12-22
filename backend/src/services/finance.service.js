@@ -13,6 +13,23 @@ const {
 const { loadCashFlows, sumFlows, FEE_CATEGORY } = require('./financeFlows');
 const { pktDateString } = require('./fee.payment.service');
 
+// Voucher no. of an income / expense = its wallet transaction, as the Cash & Bank Book shows it (TX- + last 6 of the id)
+const voucherNoOf = (txId) => (txId ? `TX-${String(txId._id || txId).slice(-6).toUpperCase()}` : '');
+
+// Server-side search: category, sub category, description, account, entered by, exact amount, or voucher no.
+const searchCondition = (search) => {
+  const q = String(search || '').trim();
+  if (!q) return null;
+  const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+  const or = ['category', 'subCategory', 'description', 'walletName', 'createdByName'].map(f => ({ [f]: rx }));
+  if (/^\d+(\.\d+)?$/.test(q)) or.push({ amount: Number(q) });
+  const hex = q.replace(/^tx-?/i, '');
+  if (/^[0-9a-f]{1,24}$/i.test(hex)) {
+    or.push({ $expr: { $regexMatch: { input: { $ifNull: [{ $toString: '$transactionId' }, ''] }, regex: `${hex}$`, options: 'i' } } });
+  }
+  return { $or: or };
+};
+
 const httpError = (status, message) => Object.assign(new Error(message), { status });
 // A flow without its source document, for API responses
 const flowView = ({ doc, payment, ...f }) => f;
@@ -76,13 +93,15 @@ class FinanceService {
   // INCOME
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  async getIncomes({ dateFrom, dateTo, category }) {
+  async getIncomes({ dateFrom, dateTo, category, search }) {
     const query = {};
     if (dateFrom || dateTo) query.date = { ...(dateFrom && { $gte: dateFrom }), ...(dateTo && { $lte: dateTo }) };
     if (category && category !== 'all') {
       query.category = category;
     }
-    return FinanceIncome.find(query).sort({ date: -1 });
+    Object.assign(query, searchCondition(search));
+    const incomes = await FinanceIncome.find(query).sort({ date: -1 });
+    return incomes.map(i => ({ ...i.toObject({ virtuals: true }), voucherNo: voucherNoOf(i.transactionId) }));
   }
 
   async createIncome(data, userId) {
@@ -154,8 +173,8 @@ class FinanceService {
   // EXPENSE
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  async getExpenses({ dateFrom, dateTo, category, subCategory, status }) {
-    const query = {};
+  async getExpenses({ dateFrom, dateTo, category, subCategory, status, search }) {
+    const query = { ...searchCondition(search) };
     if (dateFrom || dateTo) query.date = { ...(dateFrom && { $gte: dateFrom }), ...(dateTo && { $lte: dateTo }) };
     if (category && category !== 'all') query.category = category;
     if (subCategory && subCategory !== 'all') query.subCategory = subCategory;
@@ -217,6 +236,7 @@ class FinanceService {
         rejectedByName: rejectedByName || '',
         rejectedAt,
         createdByName: createdByName || '',
+        voucherNo: voucherNoOf(obj.transactionId),
       };
     });
   }

@@ -14,13 +14,13 @@ export default function TeacherAttendance() {
               <UserCheck className="w-7 h-7 sm:w-8 sm:h-8 text-primary" /> Class Attendance
             </h1>
             <p className="text-xs sm:text-sm text-muted-foreground mt-1">
-              Mark and record daily student attendance for your designated Class Teacher classes.
+              Mark and record daily student attendance for your classes.
             </p>
           </div>
         </div>
 
-        {/* Mark Attendance Tab in Teacher Portal Mode */}
-        <MarkAttendanceTab isTeacherPortal={true} />
+        {/* Teaching-only staff get their class-teacher classes; dual-role staff with the permission get every class */}
+        <MarkAttendanceTab />
       </div>
     </DashboardLayout>
   );

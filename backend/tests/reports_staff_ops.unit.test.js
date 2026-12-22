@@ -340,7 +340,16 @@ test('Page 37 finance-cash-bank-book: computes chronological running balance & C
     { _id: OID('13'), sourceWallet: cashW._id, transactionType: 'EXPENSE', amount: 10000, date: '2026-10-08', referenceNo: 'PV-02', description: 'Stationery payment' },
   ]));
 
+  stubMethod(models.FeePayment, 'find', () => makeChain([{ walletTransactionId: OID('12'), legacyReceiptId: OID('e1'), paymentNo: 'PAY-1' }]));
+  stubMethod(models.ExtraFeePayment, 'find', () => makeChain([]));
+  stubMethod(models.HostelFeePayment, 'find', () => makeChain([]));
+  stubMethod(models.FeePaymentReceipt, 'find', () => makeChain([{ _id: OID('e1'), receiptNo: 'REC-1' }]));
+  stubMethod(models.FinanceIncome, 'find', () => makeChain([]));
+  stubMethod(models.FinanceExpense, 'find', () => makeChain([{ transactionId: OID('13'), category: 'Office Expenses', subCategory: 'Stationery' }]));
+
   const res = await staffHrMod.HANDLERS['finance-cash-bank-book']({ dateFrom: '2026-10-01', dateTo: '2026-10-31' }, ADMIN_USER);
+  assert.equal(res.rows[0].receiptNo, 'REC-1');
+  assert.deepEqual([res.rows[1].receiptNo, res.rows[1].category], ['—', 'Office Expenses / Stationery']);
   assert.equal(res.rows.length, 2);
   assert.equal(res.kpis[0].value, 'Rs 130,000'); // Opening
   assert.equal(res.kpis[1].value, 'Rs 25,000');  // Receipts
